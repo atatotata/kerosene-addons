@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Small string helpers shared by the Loot ESP addon. Header-only so the addon stays a handful of files.
 #pragma once
 

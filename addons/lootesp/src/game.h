@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Guarded ViceHook access for the Loot ESP addon: player, coordinates, world-to-screen, camera and line of sight.
 // Every native call carries its own SEH guard. A fault switches that one native off for the session; the third
 // distinct fault switches every native off, so a broken game build cannot keep faulting once per frame.

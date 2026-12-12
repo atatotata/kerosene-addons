@@ -1,150 +1,181 @@
 # Loot ESP — a standalone Kerosene addon
 
-`LootEsp.asi` carries Kerosene's Loot ESP as an addon, so it runs on **stock Kerosene 0.11.0-alpha** with no core
-patches and keeps working across new alphas. It builds only against the stock addon header
-(`include/kerosene_addon.h`, ABI 1.1) and the ViceHook SDK; it includes no Kerosene internal header and links nothing
-from `Kerosene.exe`.
+> **Untested pre-release (v0.1.0).** Nobody has run this build in the game yet. It compiles
+> cleanly and exports the right addon entry points, but the drawing, the memory offsets and the
+> menu rows have only been checked against Kerosene 0.11.0-alpha's source and the ViceHook SDK.
+> Expect rough edges; treat it as a test build, not a finished mod.
+
+> **Game build requirement.** This addon reads game memory at **fixed offsets for GTA VI build
+> 1.0.2.1 (title build `1794606036`)**. It refuses to scan on any other game build and shows
+> "Unavailable: needs game build 1.0.2.1" instead of reading the wrong memory. It will need a code
+> update, not a config change, when the game patches.
+
+LootEsp carries Kerosene's Loot ESP as an addon, so it runs on **stock Kerosene 0.11.0-alpha** with
+no core patches and keeps working across new alphas. It builds only against the stock addon header
+(`include/kerosene_addon.h`, ABI 1.1) and the vendored ViceHook SDK; it includes no Kerosene
+internal header and links nothing from `Kerosene.exe`. It draws a marker and a label over weapon
+pickups and the props listed in its own editable `loot.txt`, around the player, with categories,
+marker styles and a Tools page for finding new object names.
 
 - Addon id: `io.github.atatotata.lootesp`
 - ABI: 1.1 (exports `kerosene_addon_info`, `kerosene_addon_init`, `kerosene_addon_shutdown`)
+- Binary: `LootEsp.asi`
 - Author: otattemita <otakun@outlook.com>
+- Licence: GPL-3.0-or-later (see `LICENSE` and `THIRD-PARTY.md`)
+
+## Requirements
+
+- **GTA VI build 1.0.2.1** (title build `1794606036`), story mode, running under a supported
+  emulator (VIctory, foxhound, Ocean Drive, darner, larp and its forks, Vodka). Offline only.
+- **Kerosene 0.11.0-alpha or newer** with **addon ABI 1.1**. An older Kerosene ignores the file or
+  logs an unsupported-ABI error.
+- **ViceHook**, which Kerosene already loads. This addon talks to the game only through ViceHook.
+- No other requirements: no SDK, no compiler and no extra files are needed to *run* it.
 
 ## Install
 
-```
-mods\
-  Kerosene.asi
-  LootEsp.asi
-  Kerosene\
-    addons\
-      io.github.atatotata.lootesp\
-        loot.txt
-```
+1. Close the game.
+2. Unzip the release into your game folder so the files land like this:
 
-`LootEsp.asi` goes next to `Kerosene.asi`. The addon's data folder is created by Kerosene; if `loot.txt` is missing
-there, the addon writes a small default one on first load. The release folder in this repo has that layout ready.
+   ```
+   mods\
+     Kerosene.asi
+     LootEsp.asi                                  <- from the zip
+     Kerosene\
+       addons\
+         io.github.atatotata.lootesp\
+           loot.txt                               <- from the zip
+   ```
 
-**Keep only one Loot ESP on.** If you also run a custom Kerosene core that still has Loot ESP, turn one of them off:
-two overlays will double-draw markers (and scan the pool twice).
+   `LootEsp.asi` goes next to `Kerosene.asi`, not inside `Kerosene\`.
+3. Start the game. If `loot.txt` is missing, the addon writes a small default one on first load.
 
-## Menu
+## Uninstall
 
-The addon's first page is its entry on the **Addons** page.
+Delete `mods\LootEsp.asi` and, if you want your settings gone, the folder
+`mods\Kerosene\addons\io.github.atatotata.lootesp\` (it holds `loot.txt` and your `values.ini`).
+Nothing else is touched.
+
+## Where the menu appears
+
+**Kerosene menu → Addons → Loot ESP**. The addon adds two pages: **Loot ESP** and **Tools**.
+It can be switched off entirely in **Settings → Advanced → Addon Settings**.
+
+## Features
 
 **Loot ESP page**
 
-- Loot ESP (toggle), Loot range (20–200 m, step 10), Marker style (Dot / Corners / Frame / Label only),
-  Marker opacity (20–100 %)
-- Hide looted containers, Grey out instead of hide — shown as unavailable: the game call they need faulted in
-  0.11.0 (`_IS_ENTITY_FULLY_LOOTED`), so these rows are informational and default off.
+- Loot ESP (toggle), Loot range (20–200 m, step 10), Marker style (Dot / Corners / Frame / Label
+  only), Marker opacity (20–100 %)
+- Hide looted containers, Grey out instead of hide — shown as unavailable (see limits)
 - Hide items on me, Off-screen arrows, Show distance, Status
 - Weapon / Ammo / Cash / Drugs / Pickup / Container / Other category toggles
 - Link to Tools
 
 **Tools page**
 
-- Log nearby objects — walks the object pool within 200 m and writes the 30 nearest to `ViceHook.log` (hash, weapon
-  flag, distance, relative position, vtable RVA, `+0x30` type byte, loot.txt label). Also reloads `loot.txt`.
-- Log what I'm looking at — uses `GET_PLAYER_INTERACTION_TARGET_ENTITY`, the handle-to-entity function, the archetype
-  hash, model id, distance and line of sight. Writes one line to the log.
-- Object Finder (toggle) — draws a dot and the 64-bit model hash of every object in range, loot or not. Works with
-  Loot ESP off.
+- Log nearby objects — walks the object pool within 200 m and writes the 30 nearest to
+  `mods\ViceHook.log` (hash, weapon flag, distance, relative position, vtable RVA, `+0x30` type
+  byte, `loot.txt` label). Also reloads `loot.txt`.
+- Log what I'm looking at — uses `GET_PLAYER_INTERACTION_TARGET_ENTITY`, the handle-to-entity
+  function, the archetype hash, model id, distance and line of sight; writes one line to the log.
+- Object Finder (toggle) — draws a dot and the 64-bit model hash of every object in range, loot or
+  not. Works with Loot ESP off.
 - Model List — the number of names loaded from the addon's `loot.txt`.
 
-Defaults match the current core page: Loot ESP off, range 60, all seven categories on, hide items on me on, off-screen
-arrows off, show distance on, style Dot, opacity 60. Settings persist with `item_set_saved` in the addon's
-`values.ini` (Kerosene's per-addon save store, in the addon data folder).
+Defaults: Loot ESP off, range 60 m, all seven categories on, hide items on me on, off-screen arrows
+off, show distance on, style Dot, opacity 60 %. Settings persist in the addon's `values.ini`
+(Kerosene's per-addon save store, in the addon data folder).
 
-## Behaviour
+## Known limits and differences from the built-in Kerosene feature
 
-- Scanning is pure memory work and runs on `post_job`, never on the render tick. The tick only schedules a pass and
-  draws the last snapshot.
-- Markers are drawn by the addon with ViceHook `drawRect` / `drawText` from `register_tick`: Dot, Corners, Frame or
-  Label only, a per-item distance fade, the opacity row, labels with distance, off-screen edge markers, and grey
-  markers for a future "looted" state.
-- Nothing is drawn while Kerosene's clean recording mode or hidden-from-capture state is on, and `EFFECTS_OFF` turns
-  both Loot ESP and Object Finder off.
-- Carried items are hidden without natives: within 1.2 m of the player, or moved more than 0.5 m since the previous
-  pass (items on other peds/vehicles). The Object Finder ignores those filters on purpose.
+- **Game build locked.** The object-pool, archetype and vtable offsets are for build 1.0.2.1 only.
+  A new game build disables the scan with "Unavailable: needs game build 1.0.2.1" rather than
+  reading wrong memory. The built-in feature in your Kerosene build has the same problem, but this
+  addon will not be fixed by a Kerosene update — it needs a rebuild.
+- **Hide looted / grey out looted are informational.** The game call they need
+  (`_IS_ENTITY_FULLY_LOOTED`) faulted in 0.11.0, and no native replaces it. The rows show an NA
+  badge and default off.
+- **Scanning is one synchronous pass on `post_job`**, not a 0.30 ms/tick time slice. The render tick
+  never walks the pool, but a full 40,000-slot pool can cost a few milliseconds in one go.
+- **Drawing uses raw ViceHook helpers** (`drawRect` / `drawText`) instead of Kerosene's
+  `visuals::look()` / `ui::*`. Text size, outline and distance fade are fixed to the core's
+  small/text defaults, and there is no Visuals page integration from inside an addon.
+- **Settings live in the addon's `values.ini`** through `item_set_saved`, not in `settings.ini`.
+- **English only.** Addons cannot ship locales in Kerosene 0.11.0, so every label is English.
+- **Carried items are hidden without natives:** within 1.2 m of the player, or moved more than
+  0.5 m since the previous pass (items on other peds/vehicles). The Object Finder ignores those
+  filters on purpose.
+- **Untested runtime assumptions:** drawing from an addon tick, the own-projection fallback (it
+  needs a correct camera rotation unit, learned at runtime, and the game window's aspect), and the
+  `loot.txt` model hashes (MurmurHash3 lo64 of the lower-case name; the seed names have not been
+  checked against a live game).
 
-## Build
+## Coexistence with the built-in Loot ESP
+
+**Keep only one Loot ESP on.** If your Kerosene build still has its own Loot ESP, turn the built-in
+one off before enabling this addon: two overlays draw every marker twice and walk the object pool
+twice per pass. Switching this addon off in **Settings → Advanced → Addon Settings** is the other
+option.
+
+## Troubleshooting
+
+- **Menu entry missing.** Check `mods\ViceHook.log` for the addon load line. A healthy start logs:
+
+  ```
+  Loot ESP 0.1.0 ready (ABI 1.1); loot.txt: <n> names
+  ```
+
+  An unsupported-ABI error means Kerosene is older than 0.11.0-alpha. If the file is not mentioned
+  at all, it is not in `mods\` next to `Kerosene.asi`.
+- **"loot.txt: <error>"** in that line means the data file could not be read; delete it and restart
+  to get the default one back.
+- **Nothing drawn.** Check Status on the page. "Unavailable: needs game build 1.0.2.1 (this one is
+  …)" means the game build is not the one this addon was built for.
+- **Markers flicker or stick.** Drawing from an addon tick is one of the untested assumptions; note
+  it in a report.
+- **Repeat crashes / kill switch.** Kerosene disables an addon that keeps crashing, for that session
+  and in Addon Settings. Turning on Clean Recording Mode or hiding the overlay (`EFFECTS_OFF`)
+  stops all drawing, and the addon's own three-strike native guard disables a native that faults
+  (three distinct faults disable every native until restart).
+
+## Building from source
+
+Requirements: Visual Studio 2022 (or the Build Tools) with **Desktop development with C++**, x64.
+Nothing else: the Kerosene addon header and the ViceHook SDK are vendored in this repo.
 
 ```
 build.bat
 ```
 
-The script finds `cl.exe` through vswhere, generates `ViceHook.lib` from `ViceHook.def` when the SDK has no import
-library, and compiles with `/W4`. Paths are environment-overridable:
+It finds `cl.exe` through vswhere, compiles with `/W4`, and writes `build\LootEsp.asi`. The link
+uses `/Brepro`, so the same sources give a byte-identical binary and a matching zip SHA-256.
+Overrides:
 
-- `KEROSENE_INCLUDE` — folder containing `kerosene_addon.h`
-  (default `C:\TMP\opencode\kerosene-pr-mapesp\include`)
-- `VICEHOOK_SDK` — ViceHook SDK root with `inc\natives.h`
-  (default `C:\TMP\opencode\kerosene-0110\sdk\vicehook`)
-- `KEROSENE_DIR` — convenience fallback for both (`%KEROSENE_DIR%\include`, `%KEROSENE_DIR%\sdk\vicehook`)
+- `KEROSENE_INCLUDE` — folder containing `kerosene_addon.h` (default `include\` in this repo)
+- `VICEHOOK_SDK` — ViceHook SDK root with `inc\natives.h` and `lib\ViceHook.lib` or
+  `ViceHook.def` (default `third_party\vicehook\`). The import library is regenerated from
+  `ViceHook.def` if it is missing.
 
-The build copies the result and `loot.txt` into `release\` in the layout above. `build.bat` itself is the same pattern
-as the MapContrib addon.
+To make the release zip (build + `dist\kerosene-lootesp-v0.1.0.zip` + `.sha256`):
 
-## Native hashes
+```
+powershell -ExecutionPolicy Bypass -File package.ps1
+```
 
-All calls are made through the ViceHook SDK (`vh::invoke`), each in its own `__try`/`__except`. A fault disables that
-native for the session; the third distinct fault disables every native.
+## Credits and licence
 
-| Native | Hash | Used by |
-| --- | --- | --- |
-| `PLAYER::PLAYER_PED_ID` | `0x6471F11FF69D8A77` | player position every active tick |
-| `ENTITY::GET_ENTITY_COORDS` | `0x6C660BB25792A0F9` | same |
-| `GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD` | `0x3374F13934AF2850` | marker projection |
-| `CAM::GET_FINAL_RENDERED_CAM_COORD` | `0x13D4BE90ACAD1FDA` | fallback projection, edge arrows |
-| `CAM::GET_FINAL_RENDERED_CAM_ROT` | `0x7A22D9359FD97A42` | fallback projection, edge arrows |
-| `CAM::GET_FINAL_RENDERED_CAM_FOV` | `0xE1AF7095FB508868` | fallback projection |
-| `ENTITY::HAS_ENTITY_CLEAR_LOS_TO_COORD` | `0x394591B3F36240B7` | Log what I'm looking at |
-| `PLAYER::GET_PLAYER_INTERACTION_TARGET_ENTITY` | `0x3CD0DB1EC11E0857` | Log what I'm looking at |
-| `ENTITY::GET_ENTITY_MODEL` | `0x6DEF2C9A2589560C` | Log what I'm looking at |
-
-Game functions / layout constants (memory only, no native):
-
-- object pool `Kerosene.exe+0x0ABBE7C0+0x20`; weapon vtable `+0x06505580`; handle→entity `+0x050AB0D0`
-- entity position `+0x70/+0x74/+0x78`, int16 `+0x7C/+0x7E`, archetype `+0x20`, type byte `+0x30`, hash `archetype+0x60`
-- game build guard: `getGameVersion() == 1794606036` (1.0.2.1)
-
-## Ported, dropped, changed
-
-Ported from `src/loot.cpp`:
-
-- The whole pure-memory pool walk with the same memo, archetype cache, VirtualQuery region cache, block copy, range
-  and nearest-40 logic.
-- `loot.txt` parsing, the worldsmith label rules (`weaponLabel`, `propLabel`), categories, colours and defaults.
-- Carry/hide-on-me heuristics (1.2 m, 0.5 m moved, bounded seen map).
-- Marker styles, fade, alpha, labels, off-screen edge markers and the distance row.
-- Status, the Object Finder and both logging actions.
-
-Dropped or changed:
-
-- The hide/grey looted rows are informational. `_IS_ENTITY_FULLY_LOOTED` faulted in the core too; no native replaces it.
-- Scanning is one synchronous pass on `post_job` instead of a 0.30 ms/tick time slice. The tick never walks the pool;
-  the worker may take a few milliseconds for a full 40,000-slot pool.
-- Drawing uses the raw ViceHook helpers instead of `visuals::look()` / `ui::*`. Text size, outline and distance fade
-  are fixed to the core's small/text defaults; there is no Visuals page integration from inside an addon.
-- Settings live in the addon's `values.ini` through `item_set_saved` rather than `settings.ini` keys.
-- The addons API has no per-row `.na()`/disable: the unavailable rows use the NA badge plus a text row.
-- English only: **addons cannot ship locales** in Kerosene 0.11.0, so all labels are English. Kerosene translates its
-  own pages, not addon text.
-
-## Untested runtime assumptions
-
-- Drawing from an addon tick works: ViceHook's draw list is cleared each frame and the addon tick runs every frame, but
-  this build has not been run in game. If markers flicker or persist, that assumption is the first to check.
-- The object-pool and archetype offsets are copied from 0.11.0 and guarded by the exact game build (1.0.2.1). A new
-  game build disables the scan with "Unavailable: needs game build 1.0.2.1" instead of reading wrong memory.
-- `GET_SCREEN_COORD_FROM_WORLD_COORD` is tried first; the own-projection fallback needs a correct camera rotation unit
-  (learned at runtime) and the game window's client aspect. Active-window aspect is used when the game is focused.
-- The handle→entity function is called only by "Log what I'm looking at", trying both 32-bit halves of the handle, as
-  the core did. A fault disables the row's data for the session.
-- `loot.txt` model keys are the MurmurHash3 lo64 of the lower-case name, matching `util::modelKey`; seed names remain
-  unverified against a live game.
-
-## Credits
-
-`loot.txt`, its format and the weapon/prop label rules come from worldsmith by worldsmithh (GPL-3.0-or-later); this
-addon is a port of Kerosene's own Loot ESP module.
+- **LootEsp is licensed GPL-3.0-or-later**, copyright (c) 2026 atatotata. The full licence text is
+  in `LICENSE`; third-party notices are in `THIRD-PARTY.md`.
+- **Source:** <https://github.com/atatotata/kerosene-lootesp>. The source for every release is
+  published there, which satisfies the GPL's source-offer requirement for the release zip.
+- Code ported from **worldsmith** by worldsmithh
+  (<https://github.com/worldsmithh/WorldSmithTrainerVI>, GPL-3.0-or-later): the object-pool scan,
+  the `loot.txt` model-key/label rules and the looted-container check. This is why the addon is
+  GPL-3.0-or-later.
+- Code ported from **Kerosene** by ACDevkit and the Kerosene contributors (MIT): the marker
+  styles, the menu and Tools page wiring, and the addon API header (by NaVAWU). The full MIT
+  notice is kept in `THIRD-PARTY.md`.
+- **ViceHook** by Ethan Aldrich (MIT) and its generated `natives.h` from the GTA VI NativeDB via
+  ScriptHook VI (CC BY 4.0), vendored under `third_party\vicehook\`.
+- Not affiliated with Rockstar Games or Take-Two. Story mode only; no online play.

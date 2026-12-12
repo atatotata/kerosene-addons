@@ -1,7 +1,16 @@
+# Build output
 build/
-release/mods/*.asi
 *.obj
-*.lib
 *.exp
 *.pdb
 *.ilk
+build.log
+release.log
+
+# Vendored ViceHook import library is committed on purpose (third_party/vicehook/lib/ViceHook.lib);
+# every other import library is generated.
+*.lib
+!third_party/vicehook/lib/ViceHook.lib
+
+# Release zips and their checksums are build artefacts; they belong in GitHub releases.
+dist/

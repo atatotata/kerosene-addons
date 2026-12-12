@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // The pure-memory half of the Loot ESP: one pass over the game's object pool, loot.txt label rules, the carried-item
 // heuristics and the finder list. No native is called here; the addon runs scan() on a post_job worker.
 #pragma once
