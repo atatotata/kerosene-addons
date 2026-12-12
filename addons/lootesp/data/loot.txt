@@ -1,0 +1,30 @@
+# Loot ESP addon model list (mods\Kerosene\addons\io.github.atatotata.lootesp\loot.txt). One model per line, # starts a comment.
+#
+#   model_name                      a bare model name (hashed with the game's 64-bit model key, MurmurHash3 lo64)
+#   0xHASH|label                    the exact 64-bit model hash, and the label to show for it
+#   0xHASH|label|category           the same, with a category; model_name|label|category works too
+#
+# Categories: weapon, ammo, cash, drugs, pickup, container, other.
+# Each has its own colour (weapon orange, ammo pale yellow, cash green, drugs magenta, pickup cyan,
+# container gold, other white) and its own show/hide toggle on the addon's Loot ESP page.
+# Without a category it is inferred from the label: cash/money/dollar/banknote -> cash,
+# coke/weed/meth/drug/molly/heroin/crack/pills -> drugs, anything with "pickup" -> pickup, else other.
+#
+# Weapon pickups (objects on the weapon model) are always shown: their label comes from the model name here,
+# by worldsmith's rules ("w_pi_duke_01" -> "pistol (duke)", "w_ammo_9mm_01" -> "ammo"); an unknown one shows
+# "weapon". Other objects are shown only when their hash is in this list.
+#
+# Use Loot ESP > Tools > Log nearby objects, or the Object Finder overlay, to see the hashes and labels of
+# what's around you, then add lines here and press Log nearby objects again to reload the file.
+#
+# Ported seed list: worldsmith by worldsmithh (GPL-3.0-or-later, see its NOTICE.md). These names are
+# unverified against this build: the model-key hash of a name should equal the object's archetype hash, but
+# that hasn't been checked in game yet.
+
+prop_am_com_cash_pile_pocket_01d
+prop_am_com_drugs_coke_bagged_07a
+w_pi_duke_01
+w_ammo_9mm_01
+w_me_knife_01
+
+# containers: add model names here after logging them (with "|label|container" to give a label)

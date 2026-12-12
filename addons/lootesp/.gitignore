@@ -1,0 +1,7 @@
+build/
+release/mods/*.asi
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
