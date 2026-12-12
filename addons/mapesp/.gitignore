@@ -1,7 +1,22 @@
+# Build output and packaged releases
 build/
+dist/
 *.obj
 *.exp
-*.lib
 *.pdb
 *.ilk
 *.log
+*.zip
+*.sha256
+*.asi
+*.dll
+
+# Import libraries are build output, except the vendored ViceHook SDK import library
+*.lib
+!third_party/vicehook/lib/ViceHook.lib
+
+# Local editor and OS noise
+.vs/
+*.user
+Thumbs.db
+desktop.ini

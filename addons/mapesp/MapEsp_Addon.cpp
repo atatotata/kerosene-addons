@@ -1,4 +1,6 @@
 // MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.11.0-alpha and later.
+// Ported from Kerosene's src/mapesp.cpp and src/mapesp_link.h (MIT, (c) 2026 ACDevkit and the Kerosene
+// contributors) and reworked against the public addon API. See THIRD-PARTY.md.
 //
 // Data: Open GTA 6 Map by fbritoferreira, https://fbritoferreira.github.io/gta6/ - CC BY 4.0, and the gtadb.org
 // contributors (CC BY 4.0). A mapmarkers.txt in this addon's data folder uses group|kind|x|y|type|name; the optional
@@ -1256,7 +1258,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->abi_minor = KEROSENE_ADDON_ABI_MINOR;
     std::snprintf(out->id, sizeof out->id, "io.github.atatotata.mapesp");
     std::snprintf(out->name, sizeof out->name, "Map ESP");
-    std::snprintf(out->version, sizeof out->version, "1.0");
+    std::snprintf(out->version, sizeof out->version, "0.1.0");
     return KEROSENE_OK;
 }
 
