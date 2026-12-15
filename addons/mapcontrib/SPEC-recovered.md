@@ -187,7 +187,7 @@ Import list: `ViceHook.dll` (`nativeInit`, `nativePush64`, `nativeCall`),
 
 ```
 plugin MapContrib.asi loaded
-addon io.github.atatotata.mapcontrib: ready, data folder C:\Users\Ota\AppData\Local\CNF-Larp-Community\mods\Kerosene\addons\io.github.atatotata.mapcontrib\
+addon io.github.atatotata.mapcontrib: ready, data folder %LOCALAPPDATA%\CNF-Larp-Community\mods\Kerosene\addons\io.github.atatotata.mapcontrib\
 init took 12.1 ms (limit 5 ms)
 addon io.github.atatotata.mapcontrib 1.0 (MapContrib.asi): loaded, 1 page(s)
 Map ESP Contributor: Updated: +508 / -0 markers
