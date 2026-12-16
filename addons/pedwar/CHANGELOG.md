@@ -5,6 +5,17 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## Unreleased
+
+### Fixed
+
+- Car and air crews that die before they unload no longer leak Kerosene world-ped slots. `convertCarCrew` and
+  `rappelAircraftPassengers` now despawn dead/vanished crew handles instead of marking the vehicle converted and
+  skipping them forever; handed-over passengers are cleared so vehicle cleanup cannot double-despawn a fighter.
+- A `KEROSENE_LIMIT` now reports where the owned slots went: `slotUsageText` appends `unaccounted = cap - listed`
+  so the 33/48 field log no longer hides the gap between Ped War's bookkeeping and Kerosene's real count. Kerosene
+  0.12 writes the matching `world: <addon> ped limit: ...` / `vehicle limit: ...` diagnostic.
+
 ## [0.5.3] - 2026-12-15
 
 Field fixes from the 12/15 session (6 wars, no crashes).
