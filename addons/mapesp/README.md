@@ -1,7 +1,8 @@
 # Map ESP (Kerosene addon)
 
-Map ESP as a standalone `.asi` addon for **stock Kerosene v0.11.0-alpha** and
-later. It needs no core patch: the overlay, the marker scan and the game blips
+Map ESP as a standalone `.asi` addon for **stock Kerosene v0.13.1-alpha** and
+later (also still loads on 0.11.0-alpha and newer; see Requirements). It
+needs no core patch: the overlay, the marker scan and the game blips
 all live in this DLL and are reached only through the public addon API and the
 ViceHook SDK. It draws nearby loot, collectible, weapon, activity and other
 map markers on screen and can mirror them as minimap / pause-map blips.
@@ -13,7 +14,10 @@ map markers on screen and can mirror them as minimap / pause-map blips.
 
 ## Requirements
 
-- Kerosene **0.11.0-alpha or newer** (addon ABI **1.1**).
+- Kerosene **0.13.1-alpha or newer** recommended (addon ABI up to **1.2**);
+  this addon reports ABI **1.1** and still loads on **0.11.0-alpha or newer**,
+  because the 0.13.1 loader accepts any addon minor up to its own and this
+  addon uses no ABI 1.2 additions.
 - **ViceHook**, as shipped with the Kerosene build you use (Kerosene runs on it).
 - The GTA VI build this addon was made against: **1.0.2.1** (build
   `1794606036`). Other builds may work but the native hashes are not verified
@@ -120,7 +124,8 @@ result is duplicated.
 - **Kill switch:** every native call is SEH-guarded. One fault disables that
   native for the session; three faults disable all of them. Blips stop after
   repeated faults. The addon keeps running with whatever still works.
-- If nothing draws, confirm Kerosene is 0.11.0-alpha or newer, the addon shows
+- If nothing draws, confirm Kerosene is 0.13.1-alpha (0.11.0-alpha or newer
+  still loads this addon), the addon shows
   under **Addons**, and **Map ESP** itself is switched on (categories alone do
   not enable it).
 - If markers appear twice or blips flicker, another Map ESP (built-in or
@@ -143,7 +148,7 @@ This finds `cl.exe` through `vswhere`, builds with `/W4`, and writes
 variables:
 
 ```
-set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; ABI 1.1)
+set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; ABI 1.2 header in 0.13.1 - the addon still reports 1.1)
 set VICEHOOK_SDK=C:\path\to\vicehook                  (contains inc\natives.h and lib\ViceHook.lib or ViceHook.def)
 build.bat
 ```
@@ -174,7 +179,8 @@ field (source id) is read and ignored. X/Y are already game-world coordinates.
 - Code: MIT, copyright (c) 2026 atatotata. Ported from **Kerosene** (MIT,
   copyright (c) 2026 ACDevkit and the Kerosene contributors); see `LICENSE` and
   `THIRD-PARTY.md`.
-- Addon API header: Kerosene 0.11.0, by NaVAWU.
+- Addon API header: Kerosene 0.13.1 (ABI 1.2 table, by NaVAWU; 1.2 spawning by
+  Kyuhl). This addon still reports ABI 1.1 - see the Requirements note above.
 - ViceHook SDK: MIT, copyright (c) 2026 Ethan Aldrich; `natives.h` data from the
   ScriptHook VI GTA VI NativeDB, CC BY 4.0. See `third_party/vicehook/`.
 - Marker data: **Open GTA 6 Map** by fbritoferreira

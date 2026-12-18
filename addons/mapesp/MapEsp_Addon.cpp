@@ -1,4 +1,6 @@
-// MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.11.0-alpha and later.
+// MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.13.1-alpha and later (ABI 1.1; also
+// still loads on 0.11.0-alpha+). Rebuilt against the 0.13.1 addon header (ABI 1.2 table) and ViceHook SDK; the addon
+// itself still reports ABI 1.1 - see kerosene_addon_info below.
 // Ported from Kerosene's src/mapesp.cpp and src/mapesp_link.h (MIT, (c) 2026 ACDevkit and the Kerosene
 // contributors) and reworked against the public addon API. See THIRD-PARTY.md.
 //
@@ -1254,8 +1256,11 @@ void fromUtf8(const char* s, std::wstring* out) {
 
 extern "C" {
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* out) {
+    // Deliberately still ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the (now 1.2) header: this addon uses no ABI 1.2
+    // additions, and reporting 1.1 keeps it loadable on Kerosene 0.11.0-alpha+ as well as 0.13.1 (whose loader accepts
+    // any minor <= its own). The structures it touches (KeroseneAddonInfoV1, KeroseneApiV1 head) are unchanged in 1.2.
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
-    out->abi_minor = KEROSENE_ADDON_ABI_MINOR;
+    out->abi_minor = 1u;
     std::snprintf(out->id, sizeof out->id, "io.github.atatotata.mapesp");
     std::snprintf(out->name, sizeof out->name, "Map ESP");
     std::snprintf(out->version, sizeof out->version, "0.1.0");

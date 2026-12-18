@@ -13,9 +13,10 @@ repository.
   - `MapEsp_Addon.cpp` is a port and rework of Kerosene's `src/mapesp.cpp`
     and `src/mapesp_link.h` (the built-in Map ESP feature) against the public
     addon API.
-  - `include/kerosene_addon.h` is the stock Kerosene 0.11.0 addon API header
-    (ABI 1.1), by NaVAWU (https://github.com/NaVAWU), from Kerosene pull
-    request #30.
+  - `include/kerosene_addon.h` is the stock Kerosene 0.13.1-alpha addon API
+    header (ABI 1.2 table), by NaVAWU (https://github.com/NaVAWU), from
+    Kerosene pull request #30 (1.2 spawning by Kyuhl, pull request #102).
+    This addon still reports ABI 1.1 and uses no ABI 1.2 additions.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
