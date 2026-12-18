@@ -47,14 +47,14 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'THIRD-PARTY.md') -Destination $stage
 
 $readme = @"
-LootEsp $Version - Loot ESP for Kerosene 0.11.0-alpha (addon $addonId)
+LootEsp $Version - Loot ESP for Kerosene 0.11.0-alpha and later (verified against 0.13.1-alpha; addon $addonId)
 
 UNTESTED PRE-RELEASE. Nobody has run this build in the game yet.
 
 REQUIRES GTA VI build 1.0.2.1 (title build 1794606036). Other game builds show
 "Unavailable: needs game build 1.0.2.1" and do not scan. It also needs
-Kerosene 0.11.0-alpha or newer (addon ABI 1.1) and ViceHook, both already part
-of a normal Kerosene install.
+Kerosene 0.11.0-alpha or newer (addon ABI 1.1; also accepted by 0.13.1-alpha, ABI 1.2) and
+ViceHook, both already part of a normal Kerosene install.
 
 INSTALL
   Unzip this archive into your game folder (the one that contains mods\), so it
@@ -135,7 +135,7 @@ menu rows are unverified in game. Treat it as a test build.
 REQUIRES GTA VI build 1.0.2.1 (title build 1794606036). The addon reads game
 memory at fixed offsets for that build only; on any other build it shows
 "Unavailable: needs game build 1.0.2.1" and does not scan. It also needs
-Kerosene 0.11.0-alpha or newer (addon ABI 1.1) and ViceHook.
+Kerosene 0.11.0-alpha or newer (addon ABI 1.1; also accepted by 0.13.1-alpha, ABI 1.2) and ViceHook.
 
 INSTALL
   1. Close the game.
@@ -156,7 +156,7 @@ KNOWN LIMITS
   - Markers are drawn with raw ViceHook drawRect/drawText, not Kerosene visuals,
     so text size/outline/fade are fixed to the core defaults.
   - Settings live in the addon's values.ini, not settings.ini.
-  - English only: addons cannot ship locales in Kerosene 0.11.0.
+  - English only: addons cannot ship locales in Kerosene 0.11.0-alpha (unchanged in 0.13.1-alpha).
   - Keep only one Loot ESP on; switch the built-in one (or this addon) off.
 
 LICENCES

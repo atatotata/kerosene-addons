@@ -59,14 +59,15 @@ SOFTWARE.
 
 ## Kerosene addon API header (MIT)
 
-- `include/kerosene_addon.h` is vendored unchanged from Kerosene 0.11.0-alpha. It is the public
-  addon header (ABI 1.1) by NaVAWU (pull request #30), MIT-licensed as part of Kerosene (notice
-  above). Its own header comment is kept intact.
+- `include/kerosene_addon.h` is vendored unchanged from Kerosene 0.13.1-alpha (previously
+  0.11.0-alpha). It is the public addon header (ABI 1.2 as upstreamed; this addon declares and uses
+  only ABI 1.1) by NaVAWU (pull request #30; the 1.2 spawning calls are by Kyuhl, pull request #102),
+  MIT-licensed as part of Kerosene (notice above). Its own header comment is kept intact.
 
 ## ViceHook SDK (MIT; `inc/natives.h` CC BY 4.0)
 
-Vendored under `third_party/vicehook/` from the ViceHook SDK that ships with Kerosene 0.11.0-alpha.
-The SDK's own `LICENSE` and `NOTICE.md` are copied verbatim into that folder.
+Vendored under `third_party/vicehook/` from the ViceHook SDK that ships with Kerosene 0.13.1-alpha
+(previously 0.11.0-alpha). The SDK's own `LICENSE` and `NOTICE.md` are copied verbatim into that folder.
 
 - ViceHook: <https://github.com/0x000NULL/vicehook>, MIT, copyright (c) 2026 Ethan Aldrich. The
   MIT licence covers ViceHook's own code.

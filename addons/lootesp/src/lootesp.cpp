@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Loot ESP: a standalone Kerosene addon (ABI 1.1) for stock Kerosene 0.11.0-alpha.
+// Loot ESP: a standalone Kerosene addon (ABI 1.1; header re-vendored from Kerosene 0.13.1-alpha, which is ABI 1.2) for
+// stock Kerosene 0.11.0-alpha and later. It declares ABI 1.1 and uses only 1.1 calls, so a 1.2 host accepts it.
 //
 // It carries the Loot ESP that used to live in Kerosene's own visuals: the same object-pool walk, loot.txt label rules,
 // carry heuristics, marker styles and Tools page. Nothing here includes or links a Kerosene internal header; the only
@@ -518,7 +519,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     std::memset(out, 0, sizeof(*out));
     out->size = sizeof(*out);
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
-    out->abi_minor = 1;
+    out->abi_minor = KEROSENE_ADDON_ABI_MINOR == 2u ? 1u : KEROSENE_ADDON_ABI_MINOR;
     out->flags = 0;
     std::snprintf(out->id, sizeof(out->id), "%s", kId);
     std::snprintf(out->name, sizeof(out->name), "%s", kName);
