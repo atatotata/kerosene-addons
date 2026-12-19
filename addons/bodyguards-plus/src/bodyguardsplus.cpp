@@ -633,13 +633,21 @@ const Style kStandStyle = {2, 0, 3, 0, kStandFlags, static_cast<int>(sizeof kSta
 const Style kChaseStyle = {2, 2, 3, 0, kChaseFlags, static_cast<int>(sizeof kChaseFlags / sizeof kChaseFlags[0]),
                            kChaseFloats, static_cast<int>(sizeof kChaseFloats / sizeof kChaseFloats[0])};
 
+inline void diagLog(const char* step);  // defined with the DiagCtx below; applyStyle is above it
+
 void applyStyle(const Entity& e, const Style& st) {
+    diagLog("harden/style/ability");
     ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", e, st.ability);
+    diagLog("harden/style/movement");
     ncallv(N_COMBAT_MOVE, "SET_PED_COMBAT_MOVEMENT", e, st.movement);
+    diagLog("harden/style/range");
     ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", e, st.range);
+    diagLog("harden/style/target_loss");
     ncallv(N_TARGET_LOSS, "SET_PED_TARGET_LOSS_RESPONSE", e, st.targetLoss);
+    diagLog("harden/style/attributes");
     for (int i = 0; i < st.nflags; ++i)
         ncallv(N_COMBAT_ATTR, "SET_PED_COMBAT_ATTRIBUTES", e, st.flags[i].id, st.flags[i].on ? 1 : 0);
+    diagLog("harden/style/floats");
     for (int i = 0; i < st.nfloats; ++i)
         ncallv(N_COMBAT_FLOAT, "SET_COMBAT_FLOAT", e, st.floats[i].id, st.floats[i].v);
 }
@@ -704,9 +712,36 @@ bool hasWeaponForFight(const Entity& p) {
 // The item-give native (VI_GIVE_ITEM_TO_PED_ASYNC) takes a 48-byte item block. Its type token is a game-internal
 // value an addon cannot build, so we pass 0: the give may still be queued, and HAS_PED_GOT_WEAPON is the truth.
 // This is the addon's only "maybe" and it is why melee is best-effort (see README).
+// diag: per-step log for the spawn-crash hunt (this build only). Set by spawnJob while it runs the post-create
+// steps for one guard; every helper below logs before each native it makes. Null outside spawnJob.
+struct DiagCtx {
+    int i = 0, n = 0;
+    Entity ped;
+    double t0 = 0.0;  // create time, ms (QPC); the first step logs create->first-native latency
+};
+DiagCtx* g_diagCtx = nullptr;  // not g_diag: that name is the Diagnostics menu
+
+inline void diagLog(const char* step) {
+    if (!g_diagCtx) return;
+    klog(1, "diag %d/%d: %s", g_diagCtx->i + 1, g_diagCtx->n, step);
+}
+
+inline bool diagStep(const char* step) {
+    if (!g_diagCtx) return true;
+    diagLog(step);
+    WAIT(250);  // yield: if the game dies on its own thread right after this step's native, the last diag line names it
+    if (!g_api) return false;  // shutdown cleared it during the wait: stop, touch nothing more
+    if (!isPed(g_diagCtx->ped)) {
+        klog(1, "diag %d/%d: ped gone after %s; stopping", g_diagCtx->i + 1, g_diagCtx->n, step);
+        return false;
+    }
+    return true;
+}
+
 void giveItem(Entity p, uint32_t item) {
     const uint64_t blockCount = 1ull | 0xFFFFFFFF00000000ull;  // count 1, ammo -1
     const uint64_t blockAmmo = 0xE4DF46D5ull << 32;
+    diagLog("arm/give_item");
     ncall<uint64_t>(N_GIVE_ITEM, "GIVE_ITEM_ASYNC", p, 0ull, 0ull, uint64_t(item), blockCount, blockAmmo, 1ull, 0ull,
                     0ull);
 }
@@ -733,10 +768,14 @@ void armNow(Entity p, bool allowItems) {
     if (set == kWeaponNone) {
         if (!hasWeaponForFight(p)) {
             // Own Weapons with nothing held: fall back to the default set so a fresh guard is not unarmed.
+            diagLog("arm/give_collection(fallback)");
             ncallv(N_GIVE_COLLECTION, "GIVE_WEAPON_COLLECTION", p, joaat(kSetCollections[kDefaultWeaponSet]),
                    joaat("loadout"));
             const uint32_t pick = kSetWeapons[kDefaultWeaponSet][0];
-            if (pick) setCurrentWeapon(p, pick);
+            if (pick) {
+                diagLog("arm/set_current(fallback)");
+                setCurrentWeapon(p, pick);
+            }
         }
         return;
     }
@@ -748,11 +787,17 @@ void armNow(Entity p, bool allowItems) {
         else
             for (int i = 2; i < kMeleeCount && !pick; ++i)
                 if (hasWeapon(p, kMelee[i].hash)) pick = kMelee[i].hash;
-        if (pick) setCurrentWeapon(p, pick);
+        if (pick) {
+            diagLog("arm/set_current");
+            setCurrentWeapon(p, pick);
+        }
+        diagLog("arm/combat_ability");
         ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
+        diagLog("arm/combat_range");
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 0);
         return;
     }
+    diagLog("arm/give_collection");
     ncallv(N_GIVE_COLLECTION, "GIVE_WEAPON_COLLECTION", p, joaat(kSetCollections[set]), joaat("loadout"));
     if (allowItems)
         for (int i = 0; i < 3; ++i)
@@ -761,8 +806,11 @@ void armNow(Entity p, bool allowItems) {
                 for (int f = 0; f < 4 && !hasWeapon(p, kSetWeapons[set][i]); ++f) WAIT(0);
             }
     if (gunsHeld(p, set) > 0) {
+        diagLog("arm/set_current");
         setCurrentWeapon(p, kSetWeapons[set][0]);
+        diagLog("arm/combat_ability");
         ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
+        diagLog("arm/combat_range");
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
     }
 }
@@ -876,10 +924,13 @@ bool deleteGuardPed(const Entity& ped);
 // ---------------------------------------------------------------------------------------------------------------
 
 void ignoreEvents(const Entity& p) {
+    diagLog("block_events");
     ncallv(N_BLOCK_EVENTS, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", p, 1);
+    diagLog("keep_task");
     ncallv(N_KEEP_TASK, "SET_PED_KEEP_TASK", p, 1);
 }
 void clearTasks(const Entity& p, bool immediate) {
+    diagLog("clear_tasks");
     if (immediate)
         ncallv(N_CLEAR_TASKS_IMM, "CLEAR_PED_TASKS_IMMEDIATELY", p, 0, 0);
     else
@@ -912,34 +963,47 @@ bool isDown(const Entity& p) {
 }
 
 void setEntityHealth(const Entity& p, int hp) {
+    diagLog("health/max_health");
     ncallv(N_SET_MAX_HEALTH, "SET_PED_MAX_HEALTH", p, hp);
+    diagLog("health/set_health");
     ncallv(N_SET_HEALTH, "SET_ENTITY_HEALTH", p, hp, Entity{}, 0, 0);
 }
 
 void setRagdoll(const Entity& p, bool allowed) {
+    diagLog("brace/ragdoll");
     ncallv(N_CAN_RAGDOLL, "SET_PED_CAN_RAGDOLL", p, allowed ? 1 : 0);
+    diagLog("brace/ragdoll_impact");
     ncallv(N_RAGDOLL_IMPACT, "SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT", p, allowed ? 1 : 0);
 }
 void resistKnockdown(const Entity& p) {
+    diagLog("harden/ragdoll_blocking");
     ncallv(N_RAGDOLL_BLOCK, "SET_RAGDOLL_BLOCKING_FLAGS", p, 1 | 16);
+    diagLog("harden/knocked_off_vehicle");
     ncallv(N_KNOCKED_VEH, "SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE", p, 1);
 }
 void setAim(const Entity& p) {
+    diagLog("harden/accuracy");
     ncallv(N_ACCURACY, "SET_PED_ACCURACY", p, 100);
+    diagLog("harden/shoot_rate");
     ncallv(N_SHOOT_RATE, "SET_PED_SHOOT_RATE", p, 400);
 }
 
 uint32_t playerSide() {
     const Entity me = playerPed();
+    diagLog("makeOurs/player_side");
     return me.valid() ? ncall<uint32_t>(N_REL_GROUP, "GET_PED_RELATIONSHIP_GROUP_HASH", me) : 0;
 }
 
 void makeOurs(const Entity& p) {
+    diagLog("makeOurs/law");
     ncallv(N_LAW, "SET_PED_LAW_BEHAVIOUR", p, 0);
     const uint32_t side = playerSide();
     if (side) {
+        diagLog("makeOurs/set_rel_group");
         ncallv(N_SET_REL_GROUP, "SET_PED_RELATIONSHIP_GROUP_HASH", p, side);
+        diagLog("makeOurs/set_rel_default");
         ncallv(N_SET_REL_DEFAULT, "SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH", p, side);
+        diagLog("makeOurs/can_damage_by_rel");
         ncallv(N_CAN_DAMAGE_BY_REL, "SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP", p, 0, side);
     }
 }
@@ -948,6 +1012,7 @@ void harden(const Entity& p) {
     ignoreEvents(p);
     setAim(p);
     applyStyle(p, kStandStyle);
+    diagLog("harden/clear_defarea");
     ncallv(N_CLEAR_DEFAREA, "REMOVE_PED_DEFENSIVE_AREA", p, 0);
     resistKnockdown(p);
 }
@@ -955,12 +1020,15 @@ void harden(const Entity& p) {
 void brace(const Entity& p) {
     const bool god = g_health == 3;
     ignoreEvents(p);
+    diagLog("brace/invincible");
     ncallv(N_SET_INVINCIBLE, "SET_ENTITY_INVINCIBLE", p, god ? 1 : 0);
     setRagdoll(p, !god);
 }
 
 void applyClimb(const Entity& p) {
+    diagLog("climb/can_climb");
     ncallv(N_CAN_CLIMB, "SET_CAN_CLIMB", p, 1);
+    diagLog("climb/can_vault");
     ncallv(N_CAN_VAULT, "SET_CAN_AUTO_VAULT", p, g_climb ? 1 : 0);
 }
 void applyClimbAll() {
@@ -977,19 +1045,31 @@ void applyHealth() {
 }
 
 void enlist(Entity p, bool arm, bool allowItems) {
+    if (!diagStep("mission")) return;
     ncallv(N_MISSION_ENTITY, "SET_ENTITY_AS_MISSION_ENTITY", p, 1, 1);
+    if (!diagStep("makeOurs")) return;
     makeOurs(p);
     const Entity me = playerPed();
     if (!g_hold && me.valid()) {
+        if (!diagStep("join_group")) return;
         ncallv(N_JOIN_GROUP, "SET_PED_AS_GROUP_MEMBER", p, me);
+        if (!diagStep("teleport_flag")) return;
         ncallv(N_GROUP_TELEPORT, "SET_PED_CAN_TELEPORT_TO_GROUP_LEADER", p, me, 0);
     }
+    if (!diagStep("harden")) return;
     harden(p);
+    if (!diagStep("health")) return;
     setEntityHealth(p, maxHealth());
+    if (!diagStep("brace")) return;
     brace(p);
+    if (!diagStep("clear_tasks")) return;
     clearTasks(p, true);
+    if (!diagStep("climb")) return;
     applyClimb(p);
-    if (arm) armNow(p, allowItems);
+    if (arm) {
+        if (!diagStep("arm")) return;
+        armNow(p, allowItems);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2152,6 +2232,49 @@ void saveSettings() {
     ini.save(settingsPath());
 }
 
+// diag: post-create order (native hashes, game build 1794606036). After a successful create, spawnJob runs:
+//   visible        SET_ENTITY_VISIBLE            0x37B27ED0E86B4B03
+//   relgroup       GET_PED_RELATIONSHIP_GROUP_HASH          0x9D26A0FB82422FB7
+//                  GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH 0xE84E1C71BD022F0F
+//   enlist steps (each preceded by a diagStep yield; sub-steps logged inside the helpers):
+//   mission        SET_ENTITY_AS_MISSION_ENTITY  0xF7D1A79123E63D77
+//   makeOurs       SET_PED_LAW_BEHAVIOUR         0x0E8BD0B87E6522A1
+//                  GET_PED_RELATIONSHIP_GROUP_HASH (player) 0x9D26A0FB82422FB7
+//                  SET_PED_RELATIONSHIP_GROUP_HASH         0x7D62226D37F58B53
+//                  SET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH 0xAE786617524C0DF9
+//                  SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP 0x79B61FEAF10E504E
+//   join_group     SET_PED_AS_GROUP_MEMBER       0x9A24CE4A60CB7F01
+//   teleport_flag  SET_PED_CAN_TELEPORT_TO_GROUP_LEADER     0x4C0DB9B8D1D0BDBF
+//   harden         SET_BLOCKING_OF_NON_TEMPORARY_EVENTS 0x9268240B607556B2
+//                  SET_PED_KEEP_TASK            0xF043FD1068E2C789
+//                  SET_PED_ACCURACY             0xE2B62149851047A3
+//                  SET_PED_SHOOT_RATE           0x66F8AD239EB25FDD
+//                  SET_PED_COMBAT_ABILITY       0xC94D0257389DD3F2 (style ability)
+//                  SET_PED_COMBAT_MOVEMENT      0x65042FA8B2635EFF
+//                  SET_PED_COMBAT_RANGE         0x4DC1B684C39F98B8
+//                  SET_PED_TARGET_LOSS_RESPONSE 0x67DC25B5F8FC46F8
+//                  SET_PED_COMBAT_ATTRIBUTES    0xF86A1FE660886B8C (per flag id, kStandStyle)
+//                  SET_COMBAT_FLOAT             0xBE1267E300BE4B4E (per float id)
+//                  REMOVE_PED_DEFENSIVE_AREA    0xEF8BAF568B2B1FD7
+//                  SET_RAGDOLL_BLOCKING_FLAGS   0x988D727BD996A138
+//                  SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE  0xE4B883B7859ACA96
+//   health         SET_PED_MAX_HEALTH           0xB0CBE62C0A09C873
+//                  SET_ENTITY_HEALTH            0x742054EA53D89812
+//   brace          SET_BLOCKING_OF_NON_TEMPORARY_EVENTS / SET_PED_KEEP_TASK (as above)
+//                  SET_ENTITY_INVINCIBLE        0x3BD903475A3C78C9
+//                  SET_PED_CAN_RAGDOLL          0xA95AB1D54ED7C88F
+//                  SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT 0x16F545DA2066C11A
+//   clear_tasks    CLEAR_PED_TASKS_IMMEDIATELY   0x834CDF67555CB075
+//   climb          SET_CAN_CLIMB                 0xF706C3B3DB512D59
+//                  SET_CAN_AUTO_VAULT           0x057706287F9B98BB
+//   arm            GIVE_WEAPON_COLLECTION        0x338DA2FB7665FB50   (gun sets and the Own-Weapons fallback)
+//                  GIVE_ITEM_ASYNC              0xF6B90B9A3B4F8493   (per missing gun, melee items)
+//                  HAS_PED_GOT_WEAPON           0x770BD74372134FD0   (polls in gunsHeld/hasWeapon)
+//                  SET_CURRENT_PED_WEAPON       0xAB6883F352096D4D
+//                  SET_PED_COMBAT_ABILITY / SET_PED_COMBAT_RANGE (melee and guns, as above)
+//   seat           IS_VEHICLE_SEAT_FREE (0x355B131B1FAD3E4E, freeingSeat loop), then SET_PED_INTO_VEHICLE 0x61E3F9C208A4F29D
+//   save           (no native: state.ini write)
+//
 // ABI 1.2 (Kyuhl PR #102): Kerosene's spawn_ped loads the model itself and releases it once created,
 // and it marks the new ped a mission entity so the game never despawns it. Kerosene tracks the ped in this
 // addon's spawned list, which moves over on reactivate and is not cleared on deactivate; dead or game-removed
@@ -2248,22 +2371,73 @@ void spawnJob(void* user) {
             }
         }
         if (!ok) continue;
-        ncallv(N_SET_VISIBLE, "SET_ENTITY_VISIBLE", ped, 1);
-        const uint32_t side = ncall<uint32_t>(N_REL_GROUP, "GET_PED_RELATIONSHIP_GROUP_HASH", ped);
-        const uint32_t home = ncall<uint32_t>(N_REL_DEFAULT, "GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH", ped);
+        // diag: stepped post-create sequence. The summary comment above spawnJob lists every native in order.
+        // diagStep logs, WAIT(250)s, re-checks g_api and that the ped still exists before the next step, so
+        // the last diag line in ViceHook.log before a crash names the step whose native tripped the game.
+        // api_log is synchronous (Kerosene util::log -> ViceHook logLine, written per call; no flush export),
+        // but Kerosene caps an addon at addon_log_lines lines per 10 s (default 40) and drops the rest:
+        // set addon_log_lines higher (or hire fewer guards) or the last lines may never reach the file.
+        DiagCtx diag;
+        diag.i = i;
+        diag.n = n;
+        diag.ped = ped;
+        {
+            LARGE_INTEGER freq = {}, now = {};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&now);
+            diag.t0 = freq.QuadPart ? double(now.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
+        }
+        g_diagCtx = &diag;
+        bool stop = false;
+        {
+            LARGE_INTEGER freq = {}, now = {};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&now);
+            const double ms = freq.QuadPart ? double(now.QuadPart) * 1000.0 / double(freq.QuadPart) - diag.t0 : 0.0;
+            klog(1, "diag %d/%d: create->first-step %.1f ms", i + 1, n, ms);
+        }
+        if (!diagStep("visible")) stop = true;
+        uint32_t side = 0, home = 0;
+        if (!stop) {
+            ncallv(N_SET_VISIBLE, "SET_ENTITY_VISIBLE", ped, 1);
+            if (!diagStep("relgroup")) stop = true;
+        }
+        if (!stop) {
+            side = ncall<uint32_t>(N_REL_GROUP, "GET_PED_RELATIONSHIP_GROUP_HASH", ped);
+            if (!diagStep("relgroup/default")) stop = true;
+        }
+        if (!stop) home = ncall<uint32_t>(N_REL_DEFAULT, "GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH", ped);
+        if (stop) {
+            g_diagCtx = nullptr;
+            break;  // shutdown or the ped vanished: leave the tail accounting to the loop end, touch nothing more
+        }
         if (side == joaat("COP") || home == joaat("COP")) {
+            diagLog("refuse_law_model");
             deleteGuardPed(ped);
             klog(1, "%s is a law model: refused", name);
+            g_diagCtx = nullptr;
             continue;
         }
         Guard g;
         g.ped = ped;
         g.name = fmt("%s %d", pr.label, int(g_guards.size()) + 1);
         enlist(ped, true, true);
-        if (veh.valid() && g_ride) seat(g, veh);
-        g_guards.push_back(g);
-        ++made;
-        saveState();
+        if (g_api && isPed(ped)) {
+            if (veh.valid() && g_ride) {
+                if (diagStep("seat")) {
+                    diagLog("seat/into_vehicle");
+                    seat(g, veh);
+                }
+            }
+            if (g_api && isPed(ped)) {
+                diagLog("push");
+                g_guards.push_back(g);
+                ++made;
+                diagLog("save");
+                saveState();
+            }
+        }
+        g_diagCtx = nullptr;
     }
     g_pending = std::max(0, g_pending - n);
     if (made == 0) knote("No bodyguard could be spawned");
@@ -2653,7 +2827,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.1");
+    snprintf(out->version, sizeof out->version, "0.1.1-diag");
     return KEROSENE_OK;
 }
 
@@ -2670,7 +2844,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.1",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.1-diag",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
