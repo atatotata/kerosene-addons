@@ -5,6 +5,17 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [Unreleased]
+
+### Added
+
+- Per-faction gender: **Factions > All factions / Faction 1-4 gender** (Mixed / Female only / Male only),
+  saved. A female-only faction spawns from its female pools (gang `g_f_m_*` flavour models, with the generic
+  female gang set for Italian Mafia, which has none in the catalogue; `s_f_x_*_policeambient_00` variants for
+  police; `a_f_*` ambient females for locals). Car, air and boat crews are still spawned by category and are
+  not sex-controlled. A spawn failure advances to the next model in the pool, and a model that fails twice is
+  dropped for the session. Female-only factions only adopt female ambient recruits.
+
 ## [0.5.4] - 2026-12-16
 
 ### Fixed
