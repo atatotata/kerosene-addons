@@ -1,0 +1,25 @@
+Map ESP Contributor (MapContrib) 1.1.0 - install
+================================================
+
+1. Close the game.
+2. Unzip kerosene-mapcontrib-v1.1.0.zip into your game folder (the one with
+   the game executable and the mods\ folder), or copy MapContrib.asi there:
+     mods\MapContrib.asi
+   MapContrib.asi must sit beside Kerosene.asi in mods\.
+3. Start the game and wait for Kerosene to load.
+4. Open the Kerosene menu -> Addons -> Map ESP Contributor.
+5. Press "Update markers" once. It downloads the Open GTA 6 Map data in the
+   background and writes:
+     mods\Kerosene\addons\io.github.atatotata.mapcontrib\mapmarkers.txt
+     mods\Kerosene\addons\io.github.atatotata.mapcontrib\mapmarkers.meta
+   The "Map data" row then shows the marker count and date.
+
+Upgrading from 1.0: replace mods\MapContrib.asi with the new one. Keep the
+data folder; it is reused.
+
+Uninstall: close the game, delete mods\MapContrib.asi and the folder
+mods\Kerosene\addons\io.github.atatotata.mapcontrib\.
+
+Requires Kerosene 0.10.0 or newer (addon ABI 1.1) with ViceHook, and internet
+access for Update markers and for the GitHub issue pages (which open in your
+browser for you to review and submit).

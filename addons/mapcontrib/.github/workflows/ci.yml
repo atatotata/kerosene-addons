@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build addon
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # `< nul` feeds EOF to build.bat's pause, so the step never waits for a key.
+      - name: Build MapContrib.asi
+        shell: cmd
+        run: cmd /c "build.bat < nul"
+
+      - name: Check exports
+        shell: pwsh
+        run: |
+          $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+          if (-not $dumpbin) {
+            $dumpbin = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $dumpbin) { throw 'dumpbin.exe was not found' }
+          $lines = & $dumpbin /nologo /exports build\MapContrib.asi
+          $names = $lines | ForEach-Object {
+            if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)\s*$') { $Matches[1] }
+          }
+          $names | ForEach-Object { Write-Host "export: $_" }
+          $expected = @('kerosene_addon_info', 'kerosene_addon_init', 'kerosene_addon_shutdown')
+          $count = ($names | Measure-Object).Count
+          if ($count -ne 3) { throw "Expected exactly 3 exports, found $count" }
+          foreach ($e in $expected) {
+            if ($names -notcontains $e) { throw "Missing export: $e" }
+          }
+
+      - name: URL-construction self-check
+        shell: cmd
+        run: cmd /c "tools\selfcheck.bat"
+
+      - name: Upload MapContrib.asi
+        uses: actions/upload-artifact@v4
+        with:
+          name: MapContrib-asi
+          path: build/MapContrib.asi
+          if-no-files-found: error
+
+      - name: Package zip
+        shell: pwsh
+        run: ./package.ps1
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: kerosene-mapcontrib-zip
+          path: dist/*.zip
+          if-no-files-found: error
