@@ -34,6 +34,34 @@ unavailable and (before World API 1.9) the world-ped cap falls back to the compi
   host Max World Peds setting, fallback 48). Version bumped 0.5.10-dev -> 0.5.11-dev. Validation is static/build
   only; not verified in-game. The 0.5.10-dev police-truce entries below are unchanged.
 
+### Fixed
+
+- Unarmed gang fighters now pursue and fight (0.5.11-dev, field report "when the gang faction NPCs are unarmed,
+  they do not pursue or fight"). Root cause: with Escalation off (or once every weapon-give hash was
+  blacklisted) arming fell back to the engine loadout (`ped_arm_set`), which in this game build can leave a
+  spawned ped with nothing in hand (`ped_ammo_set` on weapon 0 answers `KEROSENE_BAD_ARG`, "nothing in hand");
+  the game does not drive `TASK_COMBAT_PED` for a ped that holds no weapon, so the fighters stood still and
+  never closed in or fired. Every worker arm step now verifies its result: `armSpawnedFighter` (spawned
+  fighters), `armJob` (queued arm, ammo-cap and resupply items; the arm queue is pumped whenever
+  `ped_give_weapon` exists), the anti-air fallback set and the buster fallback set. A living ped with no weapon
+  in hand (finite `ped_ammo_set` answered `BAD_ARG`, or `ped_info` `KEROSENE_PEDFLAG_ARMED` clear when no
+  finite budget was applied) first gets the T0 give loadout through `ped_give_weapon` (which also starts finite
+  tracking when it lands) and, if that lands nothing either, the proven melee weapon (Baseball Bat
+  `0x29E48687`, equipped) so it fights on the normal retarget / pursuit orders, pinned to the Assault style
+  like the empty-fighter melee path. When even the bat give fails the fighter is marked unarmed and
+  `retargetAll` walks it to its target (`ped_go_to`) and orders the fight once within 6 m, so it is never left
+  standing. The finite-ammo empty pass queues the no-weapon check again when a finite fighter is found with
+  nothing in hand (`KEROSENE_BAD_ARG`): once, and every 10 s while it stays unarmed. Worker outcomes reach the
+  UI every tick (`applyAmmoResults` runs in `tickWar`, not only when Finite Ammo is on). Rate-limited logs:
+  `armed: no weapon in hand after <step>; trying the T0 give loadout`, `armed: fighter had no weapon in hand;
+  gave the melee fallback (baseball bat)`, `armed: fighter has no weapon in hand and the melee fallback give
+  failed rc R; it gets walk-to-target orders instead`, and `armed: N no-gun fighter(s) ordered to fight (M
+  melee fallback, U unarmed walking to target)`. The 5 s telemetry line adds `no-gun N melee M unarmed U` and
+  the war summary adds `armed: no weapon in hand after arming T time(s); melee fallback given G, failed F` when
+  an arm check found anything. The intentional anchor walks of When Empty Retreat / Resupply at anchor and the
+  Melee mode are unchanged; truce and wanted police are never armed or given the fallback. Version stays
+  0.5.11-dev; validation is static/build only, not verified in-game.
+
 ## [Unreleased] - 0.5.10-dev
 
 ### Added

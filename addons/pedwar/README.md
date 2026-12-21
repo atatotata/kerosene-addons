@@ -622,6 +622,17 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
 - The settings are snapshotted at war start: Finite Ammo on/off, Ammo per Fighter and When Empty are fixed for the
   war (every arm site, resupply, the melee queues and the empty pass read only the snapshot); changing them
   mid-war takes effect next war. Restores always untrack, whatever the snapshot was.
+- **No weapon in hand fallback (0.5.11-dev):** with Escalation off (or when every give hash is blacklisted) the
+  war arms fighters through the engine loadout (`ped_arm_set`); in this game build that can leave a ped with
+  nothing in hand, and the game does not make a weaponless ped pursue or fight. After every worker arm step
+  (spawn, arm queue, ammo cap, resupply, anti-air and buster fallback sets) Ped War therefore checks that the
+  ped really holds a weapon (`ped_ammo_set` OK when a finite budget was just applied, otherwise `ped_info`'s
+  ARMED flag). A ped with no weapon in hand first gets the T0 give loadout (`ped_give_weapon`, which also
+  starts finite tracking when it lands), then the proven Baseball Bat (`0x29E48687`, equipped) as a melee
+  fallback; a bat-only fighter is kept on the Assault style and fights on the normal orders. If the bat give
+  fails too the fighter is walked to its target (`ped_go_to`) and fights once within 6 m. Truce and wanted
+  police keep their own weapons and are never given the fallback. The empty pass re-checks a finite fighter
+  found with nothing in hand (once, then every 10 s while it stays unarmed).
 
 ## Police truce
 
@@ -946,6 +957,14 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   to at most one warning per 10 s per reason, and a `KEROSENE_UNSUPPORTED` answer on a set is logged once per
   session. The 5 s telemetry line adds `ammo empty N, resupplied M (budget B)` and the war-end summary adds
   `pedwar: ammo: budget B rounds, empty N, resupplied M` when the war started with Finite Ammo on.
+- No-weapon fallback (0.5.11-dev): `pedwar: armed: no weapon in hand after <step>; trying the T0 give loadout`
+  (or `giving the melee fallback`), `pedwar: armed: fighter had no weapon in hand; gave the melee fallback
+  (baseball bat)`, `pedwar: armed: fighter has no weapon in hand and the melee fallback give failed rc R; it
+  gets walk-to-target orders instead`, and per retarget pass with no-gun fighters `pedwar: armed: N no-gun
+  fighter(s) ordered to fight (M melee fallback, U unarmed walking to target)`; each is rate limited to one
+  line per 10 s. The 5 s telemetry line adds `no-gun N melee M unarmed U` (living fighters on the melee
+  fallback bat / still unarmed) and the war-end summary adds `pedwar: armed: no weapon in hand after arming T
+  time(s); melee fallback given G, failed F` when an arm check found anything.
 - Police truce (0.5.6-dev): the war-start settings line adds `police truce on (need K, holdouts H%)` or
   `police truce off` (and `police truce: skipped this war (...)` when the toggle was on but the war did not
   qualify); `pedwar: truce: N ambient police in the area (need K): F gangs pause, H holdouts keep fighting` on
@@ -995,6 +1014,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   without it the car rows are replaced by `Needs Kerosene with vehicle World API` and car waves never run.
 - **Weapons:** escalation uses `ped_give_weapon` when the World API has it; without it fighters fall back to the
   engine's Basic/medium/Heavy `ped_arm_set` loadout for their tier, so exact per-tier guns need the newer header.
+  In this game build `ped_arm_set` can leave a spawned ped with nothing in hand; the no-weapon fallback above
+  (T0 give loadout, then the melee bat, then walk-to-target orders) covers that. The ARMED flag comes from
+  `IS_PED_ARMED(ped, 2)` and whether that split really means "gun" is unverified, so without Finite Ammo a ped
+  that only carries melee may be judged unarmed and get the bat as well (harmless). The fallback and the
+  walk-to-target orders are build-validated only, not verified in-game.
 - **Finite ammo:** needs `ped_ammo_get` and `ped_ammo_set` (ABI 1.3). Without them the **Finite Ammo** row is a
   `Needs Kerosene with ped_ammo_set (ABI 1.3)` info row, one line is logged, and ammo stays infinite. Rounds are
   Kerosene's estimate (this build has no NPC ammo native), not the game's own count. Kerosene tracks one entry per
