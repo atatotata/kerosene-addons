@@ -1,13 +1,13 @@
 # Map ESP (Kerosene addon)
 
-Map ESP as a standalone `.asi` addon for **stock Kerosene v0.13.1-alpha** and
+Map ESP as a standalone `.asi` addon for **stock Kerosene v0.14.2-alpha** and
 later (also still loads on 0.11.0-alpha and newer; see Requirements). It
 needs no core patch: the overlay, the marker scan and the game blips
 all live in this DLL and are reached only through the public addon API and the
 ViceHook SDK. It draws nearby loot, collectible, weapon, activity and other
 map markers on screen, can mirror them as minimap / pause-map blips, and can
 optionally auto-collect collectible markers into your inventory (that last
-feature needs the custom Kerosene fork with World API 1.4).
+feature needs a Kerosene fork with the extended World API, fork ABI minor 6).
 
 > **Untested pre-release (v0.1.0).** This addon has not been tested in a live
 > GTA VI game session yet. It builds cleanly and its exports load, but drawing,
@@ -16,16 +16,16 @@ feature needs the custom Kerosene fork with World API 1.4).
 
 ## Requirements
 
-- Kerosene **0.13.1-alpha or newer** recommended (addon ABI up to **1.2**);
-  this addon reports ABI **1.1** and still loads on **0.11.0-alpha or newer**,
-  because the 0.13.1 loader accepts any addon minor up to its own and this
-  addon uses no ABI 1.2 additions.
+- Kerosene **0.14.2-alpha or newer** recommended for stock builds (stock
+  addon ABI up to **1.3**); this addon reports ABI **1.1** and still loads on
+  **0.11.0-alpha or newer**, because loaders accept any addon minor up to
+  their own and this addon uses no ABI 1.2/1.3 additions.
 - **ViceHook**, as shipped with the Kerosene build you use (Kerosene runs on it).
-- **Auto-collect only:** a Kerosene build with **World API 1.4** (the
-  `item_give` entry point appended to the API table; custom fork, ABI minor 4).
-  Stock Kerosene **0.13.1-alpha** loads the addon and everything else works,
+- **Auto-collect only:** a Kerosene fork with the extended **World API**
+  (`item_give` appended after the stock 1.3 fields; fork ABI minor 6).
+  Stock Kerosene **0.14.2-alpha** loads the addon and everything else works,
   but auto-collect stays inert and its menu shows *needs Kerosene World API
-  1.4 (item_give)*. The addon still reports ABI 1.1 and does not require the
+  fork (item_give)*. The addon still reports ABI 1.1 and does not require the
   fork to load.
 - The GTA VI build this addon was made against: **1.0.2.1** (build
   `1794606036`). Other builds may work but the native hashes are not verified
@@ -77,7 +77,7 @@ Kerosene under this addon's page and row labels.
   instead, matching what the core's local Map ESP does with a newer
   addon-supplied file.
 - **Auto-collect** (off by default, see below): gives nearby collectible
-  markers to your inventory through World API 1.4 `item_give`.
+  markers to your inventory through the World API fork's `item_give`.
 - **Safe natives**: every game call is behind its own SEH guard. A faulting
   native is switched off for the session; three faults switch all of them off.
   Blips also stop after repeated faults.
@@ -88,10 +88,11 @@ Kerosene under this addon's page and row labels.
 
 ## Auto-Collect
 
-**Addons -> Map ESP -> Auto-Collect.** Requires the custom Kerosene fork with
-**World API 1.4** (`item_give`, ABI minor 4). On stock Kerosene 0.13.1 the
-addon still loads; the **Status** row says *needs Kerosene World API 1.4
-(item_give)* and the option does nothing (no crash, no job posted).
+**Addons -> Map ESP -> Auto-Collect.** Requires a Kerosene fork with the
+extended **World API** (`item_give`, fork ABI minor 6). On stock Kerosene
+0.14.2-alpha the addon still loads; the **Status** row says *needs Kerosene
+World API fork (item_give)* and the option does nothing (no crash, no job
+posted).
 
 - **Auto-collect collectibles** (default off, saved): when on, each
   `collectible` marker from the loaded map data that comes within the
@@ -199,14 +200,14 @@ result is duplicated.
   - `mapesp: auto-collect ...` - toggle on/off, each collected marker
     (`mapesp: auto-collect <name> -> item 0xHASH (<pool>)`), and throttled
     failure lines (once per result code).
-  - `mapesp: auto-collect needs Kerosene World API 1.4 (item_give)` - the host
+  - `mapesp: auto-collect needs the Kerosene World API fork (item_give)` - the host
     has no `item_give`; the option is inert. Check the **Status** row on the
     Auto-Collect page.
   - Native-fault messages - a guarded game call failed and was switched off.
 - **Kill switch:** every native call is SEH-guarded. One fault disables that
   native for the session; three faults disable all of them. Blips stop after
   repeated faults. The addon keeps running with whatever still works.
-- If nothing draws, confirm Kerosene is 0.13.1-alpha (0.11.0-alpha or newer
+- If nothing draws, confirm Kerosene is 0.14.2-alpha (0.11.0-alpha or newer
   still loads this addon), the addon shows
   under **Addons**, and **Map ESP** itself is switched on (categories alone do
   not enable it).
@@ -230,7 +231,7 @@ This finds `cl.exe` through `vswhere`, builds with `/W4`, and writes
 variables:
 
 ```
-set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; ABI 1.2 header in 0.13.1 - the addon still reports 1.1)
+set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; stock 0.14.2-alpha is ABI 1.3, the fork header is minor 6 - the addon still reports 1.1)
 set VICEHOOK_SDK=C:\path\to\vicehook                  (contains inc\natives.h and lib\ViceHook.lib or ViceHook.def)
 build.bat
 ```
@@ -261,12 +262,14 @@ field (source id) is read and ignored. X/Y are already game-world coordinates.
 - Code: MIT, copyright (c) 2026 atatotata. Ported from **Kerosene** (MIT,
   copyright (c) 2026 ACDevkit and the Kerosene contributors); see `LICENSE` and
   `THIRD-PARTY.md`.
-- Addon API header: Kerosene 0.13.1 (ABI 1.2 table, by NaVAWU; 1.2 spawning by
-  Kyuhl). This addon still reports ABI 1.1 - see the Requirements note above.
-- ViceHook SDK: MIT, copyright (c) 2026 Ethan Aldrich; `natives.h` data from the
-  ScriptHook VI GTA VI NativeDB, CC BY 4.0. See `third_party/vicehook/`.
+- Addon API header: the Kerosene fork header (stock 0.14.2-alpha 1.3 table, by
+  NaVAWU; 1.2 spawning by Kyuhl; World API tail appended, fork ABI minor 6).
+  This addon still reports ABI 1.1 - see the Requirements note above.
+- ViceHook SDK: 0.28.1 as shipped with Kerosene 0.14.2-alpha (MIT, copyright
+  (c) 2026 Ethan Aldrich); `natives.h` data from the ScriptHook VI GTA VI
+  NativeDB, CC BY 4.0. See `third_party/vicehook/`.
 - Item hashes for auto-collect: Kerosene's item catalog (`data/items.txt`,
-  `0xHASH|name|category|group`) from the Kerosene World API 1.4 fork;
+  `0xHASH|name|category|group`) from the Kerosene World API fork;
   `include/collect_items.inc` is generated from it by
   `tools/gen_collect_items.py`.
 - Marker data: **Open GTA 6 Map** by fbritoferreira

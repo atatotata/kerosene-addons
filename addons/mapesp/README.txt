@@ -1,8 +1,9 @@
 Map ESP v0.1.0 - standalone Kerosene addon (UNTESTED PRE-RELEASE)
 =================================================================
 
-Requires Kerosene 0.13.1-alpha or newer (this addon reports addon ABI 1.1 and
+Requires Kerosene 0.14.2-alpha or newer (this addon reports addon ABI 1.1 and
 still loads on 0.11.0-alpha or newer) with ViceHook.
+Auto-collect additionally needs a fork with the extended World API (item_give).
 Made against GTA VI build 1.0.2.1 (build 1794606036).
 
 Install

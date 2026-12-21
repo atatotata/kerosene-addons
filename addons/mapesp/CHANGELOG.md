@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Rebased onto Kerosene **v0.14.2-alpha**: re-vendored `include/kerosene_addon.h`
+  byte-for-byte from the Kerosene World API fork (`feature/world-api-0.14.2`,
+  commit `212cf01`): the stock 1.3 ABI prefix is unchanged and the fork World
+  API tail is appended after it (fork ABI minor 6; `item_give` moved to the end
+  of the table, after the stock 1.3 fields). Re-vendored
+  `third_party/vicehook` from upstream tag `v0.14.2-alpha`: ViceHook 0.28.1
+  (`VERSION`, updated `LICENSE`, `NOTICE.md`, `ViceHook.def`, `inc/main.h`,
+  `inc/natives.h`, `inc/types.h`, `inc/nativecaller.h`) and regenerated
+  `lib/ViceHook.lib` from the new `.def` via `build.bat`. The addon still
+  reports ABI minor 1 and gates `item_give` behind `KEROSENE_API_HAS`, so stock
+  Kerosene 0.14.2-alpha loads it and Auto-Collect stays inert with its status
+  row and log line saying a fork World API is needed. No behaviour change;
+  version stays 0.1.0 (not re-packaged or published).
+
 - Rebased onto Kerosene v0.13.1-alpha: re-vendored `include/kerosene_addon.h`
   (ABI 1.2; the addon still reports and targets ABI 1.1, which the 0.13.1
   loader still accepts) and the ViceHook SDK (`sdk/vicehook` at the tag -

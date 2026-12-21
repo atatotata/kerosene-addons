@@ -13,20 +13,25 @@ repository.
   - `MapEsp_Addon.cpp` is a port and rework of Kerosene's `src/mapesp.cpp`
     and `src/mapesp_link.h` (the built-in Map ESP feature) against the public
     addon API.
-  - `include/kerosene_addon.h` is the stock Kerosene 0.13.1-alpha addon API
-    header (ABI 1.2 table), by NaVAWU (https://github.com/NaVAWU), from
-    Kerosene pull request #30 (1.2 spawning by Kyuhl, pull request #102).
-    This addon still reports ABI 1.1 and uses no ABI 1.2 additions.
+  - `include/kerosene_addon.h` is the Kerosene World API fork header: the stock
+    Kerosene 0.14.2-alpha addon API table (ABI 1.3; by NaVAWU,
+    https://github.com/NaVAWU, from Kerosene pull request #30; 1.2 spawning by
+    Kyuhl, pull request #102) with the fork's extended World API tail appended
+    after the stock 1.3 fields (fork ABI minor 6). This addon still reports
+    ABI 1.1 and feature-detects every World API call.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
-- Upstream: https://github.com/0x000NULL/vicehook, built from the
-  `larp-support` branch (https://github.com/ACDevkit/vicehook/tree/larp-support).
+- Upstream: https://github.com/0x000NULL/vicehook, release 0.28.1
+  (https://github.com/0x000NULL/vicehook/releases/tag/v0.28.1), as shipped in
+  Kerosene v0.14.2-alpha's `sdk/vicehook` (see
+  `third_party/vicehook/VERSION`).
 - Licence: MIT for ViceHook's own code, copyright (c) 2026 Ethan Aldrich.
   The full licence is in `third_party/vicehook/LICENSE`.
 - Vendored files: `third_party/vicehook/inc/main.h`,
-  `inc/nativecaller.h`, `inc/natives.h`, `inc/types.h`, `ViceHook.def` and
-  the import library `lib/ViceHook.lib` generated from that `.def`.
+  `inc/nativecaller.h`, `inc/natives.h`, `inc/types.h`, `VERSION`,
+  `LICENSE`, `NOTICE.md`, `ViceHook.def` and the import library
+  `lib/ViceHook.lib` regenerated locally from that `.def`.
 - `inc/natives.h` is generated from the GTA VI NativeDB from ScriptHook VI
   (https://github.com/modpapi/scripthook-vi, commit `505c54a`), licensed
   CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Names, ids,

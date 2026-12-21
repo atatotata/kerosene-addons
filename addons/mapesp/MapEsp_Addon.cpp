@@ -1,6 +1,6 @@
-// MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.13.1-alpha and later (ABI 1.1; also
-// still loads on 0.11.0-alpha+). Rebuilt against the 0.13.1 addon header (ABI 1.2 table) and ViceHook SDK; the addon
-// itself still reports ABI 1.1 - see kerosene_addon_info below.
+// MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.14.2-alpha and later (ABI 1.1; also
+// still loads on 0.11.0-alpha+). Built against the fork addon header (stock 1.3 table + fork World API tail, fork ABI
+// minor 6) and the ViceHook 0.28.1 SDK; the addon itself still reports ABI 1.1 - see kerosene_addon_info below.
 // Ported from Kerosene's src/mapesp.cpp and src/mapesp_link.h (MIT, (c) 2026 ACDevkit and the Kerosene
 // contributors) and reworked against the public addon API. See THIRD-PARTY.md.
 //
@@ -18,9 +18,9 @@
 // ~0.3 ms slices; it never walks game memory. Loading and the 5 s candidate-file sweep run on post_job workers (no
 // natives there). Ground height is not asked for: the player's Z + 1 m is used, so no risky native call is needed.
 //
-// Auto-Collect (off by default): nearby collectible markers are given to the player's inventory through World API 1.4's
-// item_give, called on a post_job worker only. That API entry point exists only in the custom Kerosene fork; on stock
-// Kerosene 0.13.1 the addon still loads (it keeps reporting ABI 1.1) and the option is inert. Item hashes come from
+// Auto-Collect (off by default): nearby collectible markers are given to the player's inventory through the Kerosene
+// World API fork's item_give, called on a post_job worker only. That API entry point exists only in the fork; on stock
+// Kerosene 0.14.2-alpha the addon still loads (it keeps reporting ABI 1.1) and the option is inert. Item hashes come from
 // collect_items.inc (generated from the fork's data/items.txt by tools/gen_collect_items.py).
 #define NOMINMAX
 #include "kerosene_addon.h"
@@ -100,7 +100,7 @@ struct Settings {
     int blipRange = 1000;
     int blipStyle[G_COUNT] = {BS_OBJECTIVE, BS_COMPANION, BS_INVESTIGATION, BS_ACTIVITY, BS_FRIENDLY};
     bool bigBlips = false;
-    // Auto-collect: gives nearby collectible markers to the inventory through World API 1.4 item_give. Off by default.
+    // Auto-collect: gives nearby collectible markers to the inventory through the fork World API item_give. Off by default.
     bool autoCollect = false;
     int collectRadius = 8;
 };
@@ -862,7 +862,7 @@ void blipsWrite() {
 constexpr double kAcSweepEvery = 0.25;  // seconds between proximity sweeps
 constexpr double kAcRetry = 5.0;        // global retry backoff after a failed item_give
 
-std::atomic<bool> g_acSupported{false};  // host has item_give (World API 1.4)
+std::atomic<bool> g_acSupported{false};  // host has item_give (fork World API, ABI minor 6)
 std::atomic<bool> g_acBusy{false};       // one item_give job in flight
 std::atomic<bool> g_acHasResult{false};
 std::atomic<int32_t> g_acJobResult{KEROSENE_ERROR};
@@ -1350,7 +1350,7 @@ void onAutoCollectToggle(void* user, int32_t v) {
         g_api->log(g_api->context, KEROSENE_LOG_INFO, "mapesp: auto-collect off");
     } else if (!g_acSupported.load()) {
         g_api->log(g_api->context, KEROSENE_LOG_WARNING,
-                   "mapesp: auto-collect on, but this Kerosene has no World API 1.4 (item_give); it stays inert");
+                   "mapesp: auto-collect on, but this Kerosene has no fork World API (item_give); it stays inert");
     } else {
         g_api->log(g_api->context, KEROSENE_LOG_INFO, "mapesp: auto-collect on");
     }
@@ -1363,7 +1363,7 @@ void onCollectNow(void*) {
         return;
     }
     if (!g_acSupported.load()) {
-        g_api->log(g_api->context, KEROSENE_LOG_WARNING, "mapesp: auto-collect needs Kerosene World API 1.4 (item_give); not available on this host");
+        g_api->log(g_api->context, KEROSENE_LOG_WARNING, "mapesp: auto-collect needs the Kerosene World API fork (item_give); not available on this host");
         return;
     }
     g_acForce.store(true);  // one sweep on the next tick, ignoring the throttle and backoff
@@ -1371,7 +1371,7 @@ void onCollectNow(void*) {
 
 void acStatusText(void*, char* out, uint32_t capacity) {
     if (!g_acSupported.load()) {
-        std::snprintf(out, capacity, "needs Kerosene World API 1.4 (item_give)");
+        std::snprintf(out, capacity, "needs Kerosene World API fork (item_give)");
         return;
     }
     size_t n = 0;
@@ -1410,7 +1410,7 @@ void buildMenus(const KeroseneApiV1* api) {
     api->add_link(c, main, "Categories", "Loot, collectible, weapon, activity and other marker groups.", cat);
     api->add_link(c, main, "On Screen", "3D markers: range, count, distance, arrows, style and opacity.", scr);
     api->add_link(c, main, "Radar & Pause Map", "The game's own minimap and pause-map blips.", rad);
-    api->add_link(c, main, "Auto-Collect", "Give nearby collectible markers to your inventory (needs World API 1.4).", ac);
+    api->add_link(c, main, "Auto-Collect", "Give nearby collectible markers to your inventory (needs the fork World API).", ac);
 
     for (int i = 0; i < G_COUNT; ++i) {
         char desc[96];
@@ -1452,11 +1452,11 @@ void buildMenus(const KeroseneApiV1* api) {
                     "Place one blip of each style 15 m apart; press again to remove. Logged with coordinates.", onTest, nullptr);
 
     // Auto-Collect: uses all collectible markers from the loaded map data, whatever the display toggles say.
-    api->add_info(c, ac, "Status", "Auto-collect needs Kerosene 0.13.1 with World API 1.4 (item_give); on stock hosts it stays inert.",
+    api->add_info(c, ac, "Status", "Auto-collect needs the Kerosene World API fork (item_give); on stock hosts it stays inert.",
                   acStatusText, nullptr);
     saved(api->add_toggle(c, ac, "Auto-collect collectibles",
                           "Give each collectible marker within Collect radius to your inventory once (1 item per marker, "
-                          "saved in collect_state.txt). Needs Kerosene World API 1.4 (item_give).",
+                          "saved in collect_state.txt). Needs the Kerosene World API fork (item_give).",
                           S.autoCollect ? 1 : 0, onAutoCollectToggle, &S.autoCollect));
     saved(api->add_int(c, ac, "Collect radius", "Collectible markers this close to you (2D) are collected. Default 8 m.",
                        S.collectRadius, 3, 150, 1, "%d m", onInt, &S.collectRadius));
@@ -1590,9 +1590,10 @@ void fromUtf8(const char* s, std::wstring* out) {
 
 extern "C" {
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* out) {
-    // Deliberately still ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the (now 1.2) header: this addon uses no ABI 1.2
-    // additions, and reporting 1.1 keeps it loadable on Kerosene 0.11.0-alpha+ as well as 0.13.1 (whose loader accepts
-    // any minor <= its own). The structures it touches (KeroseneAddonInfoV1, KeroseneApiV1 head) are unchanged in 1.2.
+    // Deliberately still ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the (fork minor 6) header: this addon uses no ABI 1.2+
+    // additions, and reporting 1.1 keeps it loadable on stock Kerosene 0.14.2-alpha (ABI 1.3) as well as older and fork
+    // builds (whose loader accepts any minor <= its own). The structures it touches (KeroseneAddonInfoV1, KeroseneApiV1
+    // head) are unchanged since 1.1.
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
     out->abi_minor = 1u;
     std::snprintf(out->id, sizeof out->id, "io.github.atatotata.mapesp");
@@ -1608,7 +1609,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     g_api = api;
     g_hasSaved = KEROSENE_API_HAS(api, item_set_saved) != 0;
 
-    // Auto-collect: only when the host's API struct actually reaches item_give (World API 1.4). Everything else stays inert.
+    // Auto-collect: only when the host's API struct actually reaches item_give (the fork World API tail, after stock 1.3). Everything else stays inert.
     g_acSupported.store(KEROSENE_API_HAS(api, item_give) != 0);
     g_acBusy.store(false);
     g_acHasResult.store(false);
@@ -1653,7 +1654,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     if (g_api) {
         if (!g_acSupported.load())
             g_api->log(g_api->context, KEROSENE_LOG_INFO,
-                       "mapesp: auto-collect needs Kerosene World API 1.4 (item_give); the option stays inert on this host");
+                       "mapesp: auto-collect needs the Kerosene World API fork (item_give); the option stays inert on this host");
         g_api->log(g_api->context, KEROSENE_LOG_INFO, "Map ESP addon ready");
     }
     return KEROSENE_OK;

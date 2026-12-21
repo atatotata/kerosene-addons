@@ -1,5 +1,5 @@
 @echo off
-rem Builds MapEsp.asi, the Map ESP addon for stock Kerosene 0.11.0-alpha and later.
+rem Builds MapEsp.asi, the Map ESP addon for stock Kerosene 0.14.2-alpha and later.
 rem Uses the vendored addon header and ViceHook SDK by default. Override KEROSENE_INCLUDE
 rem (folder with kerosene_addon.h) and VICEHOOK_SDK (folder with inc\natives.h) via env.
 setlocal
