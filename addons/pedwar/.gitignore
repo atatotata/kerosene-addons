@@ -1,0 +1,11 @@
+# Build output
+*.asi
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.log
+builds/
+dist/
+.vs/
