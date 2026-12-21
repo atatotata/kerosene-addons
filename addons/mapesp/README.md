@@ -97,7 +97,7 @@ addon still loads; the **Status** row says *needs Kerosene World API 1.4
   `collectible` marker from the loaded map data that comes within the
   collector radius is given to the player's inventory - item count 1 - and
   marked found in the collection (`item_give` does both).
-- **Collect radius** (default 8 m, 3..25 m): 2D distance from the player to
+- **Collect radius** (default 8 m, 3..150 m): 2D distance from the player to
   the marker's map X/Y (Z is ignored, the markers have no height).
 - **Collectibles collected**: number of markers already given.
 - **Collect nearby now**: runs one sweep immediately (ignores the throttle and

@@ -14,7 +14,8 @@
 - Added **Auto-Collect** (Map ESP -> Auto-Collect subpage, default off):
   gives nearby `collectible` markers to the inventory through World API 1.4
   `item_give` (worker-fiber only, one job in flight, 250 ms sweep, 5 s
-  backoff, 1 item per marker), with a collect radius (default 8 m, 3..25),
+  backoff, 1 item per marker), with a collect radius (default 8 m, 3..150; raised
+  from 25 m so nearby collectibles can be swept from farther away),
   collected counter, "Collect nearby now" action and persistent
   `collect_state.txt` keyed by a stable FNV-1a 64 of `kind|x|y|name`.
   Kind-to-item pools come from the fork's `data/items.txt` via

@@ -1459,7 +1459,7 @@ void buildMenus(const KeroseneApiV1* api) {
                           "saved in collect_state.txt). Needs Kerosene World API 1.4 (item_give).",
                           S.autoCollect ? 1 : 0, onAutoCollectToggle, &S.autoCollect));
     saved(api->add_int(c, ac, "Collect radius", "Collectible markers this close to you (2D) are collected. Default 8 m.",
-                       S.collectRadius, 3, 25, 1, "%d m", onInt, &S.collectRadius));
+                       S.collectRadius, 3, 150, 1, "%d m", onInt, &S.collectRadius));
     api->add_info(c, ac, "Collectibles collected", "Collectible markers already given to the inventory (in this file's marker set).",
                   acCountText, nullptr);
     api->add_action(c, ac, "Collect nearby now", "Run one collection sweep right away; needs Auto-collect collectibles on.",
