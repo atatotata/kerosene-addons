@@ -1,9 +1,9 @@
 # Loot ESP — a standalone Kerosene addon
 
-> **Untested pre-release (v0.1.0, re-vendored for Kerosene 0.13.1-alpha).** Nobody has run this build
+> **Untested pre-release (v0.1.0, re-vendored for Kerosene 0.14.2-alpha).** Nobody has run this build
 > in the game yet. It compiles cleanly and exports the right addon entry points, but the drawing, the
-> memory offsets and the menu rows have only been checked against Kerosene 0.13.1-alpha's source (and,
-> unchanged, 0.11.0-alpha's) and the ViceHook SDK. Expect rough edges; treat it as a test build, not a
+> memory offsets and the menu rows have only been checked against Kerosene 0.14.2-alpha's source (and,
+> unchanged, 0.11.0-alpha's) and the ViceHook 0.28.1 SDK. Expect rough edges; treat it as a test build, not a
 > finished mod.
 
 > **Game build requirement.** This addon reads game memory at **fixed offsets for GTA VI build
@@ -12,16 +12,16 @@
 > update, not a config change, when the game patches.
 
 LootEsp carries Kerosene's Loot ESP as an addon, so it runs on **stock Kerosene 0.11.0-alpha and
-later (verified against 0.13.1-alpha)** with no core patches and keeps working across new alphas. It
-builds only against the stock addon header (`include/kerosene_addon.h`; the vendored copy is ABI 1.2
-as of Kerosene 0.13.1-alpha, but this addon declares and uses only ABI 1.1, which a 1.2 host still
-accepts) and the vendored ViceHook SDK; it includes no Kerosene
+later (verified against 0.14.2-alpha)** with no core patches and keeps working across new alphas. It
+builds only against the addon header (`include/kerosene_addon.h`; the vendored copy is the fork's 0.14.2
+header, ABI 1.6 = stock 1.3 fields plus a World API tail, but this addon declares and uses only stock ABI
+1.1, which a stock 1.3 host accepts) and the vendored ViceHook 0.28.1 SDK; it includes no Kerosene
 internal header and links nothing from `Kerosene.exe`. It draws a marker and a label over weapon
 pickups and the props listed in its own editable `loot.txt`, around the player, with categories,
 marker styles and a Tools page for finding new object names.
 
 - Addon id: `io.github.atatotata.lootesp`
-- ABI: 1.1 declared (exports `kerosene_addon_info`, `kerosene_addon_init`, `kerosene_addon_shutdown`); header above says 1.2
+- ABI: 1.1 declared (exports `kerosene_addon_info`, `kerosene_addon_init`, `kerosene_addon_shutdown`); header above says 1.6 (stock 0.14.2 is 1.3)
 - Binary: `LootEsp.asi`
 - Author: otattemita <otakun@outlook.com>
 - Licence: GPL-3.0-or-later (see `LICENSE` and `THIRD-PARTY.md`)
@@ -30,8 +30,9 @@ marker styles and a Tools page for finding new object names.
 
 - **GTA VI build 1.0.2.1** (title build `1794606036`), story mode, running under a supported
   emulator (VIctory, foxhound, Ocean Drive, darner, larp and its forks, Vodka). Offline only.
-- **Kerosene 0.11.0-alpha or newer** with **addon ABI 1.1** (verified against **0.13.1-alpha**, ABI
-  1.2: a 1.1 addon is still accepted). An older Kerosene ignores the file or logs an
+- **Kerosene 0.11.0-alpha or newer** with **addon ABI 1.1** (verified against **0.14.2-alpha**, stock ABI
+  1.3: a 1.1 addon is still accepted, and Kerosene 0.14.2-alpha still targets only game build 1.0.2.1,
+  so the fixed memory offsets stand). An older Kerosene ignores the file or logs an
   unsupported-ABI error.
 - **ViceHook**, which Kerosene already loads. This addon talks to the game only through ViceHook.
 - No other requirements: no SDK, no compiler and no extra files are needed to *run* it.
@@ -106,8 +107,9 @@ off, show distance on, style Dot, opacity 60 %. Settings persist in the addon's 
   `visuals::look()` / `ui::*`. Text size, outline and distance fade are fixed to the core's
   small/text defaults, and there is no Visuals page integration from inside an addon.
 - **Settings live in the addon's `values.ini`** through `item_set_saved`, not in `settings.ini`.
-- **English only.** Addons cannot ship locales in Kerosene 0.11.0-alpha (unchanged in 0.13.1-alpha),
-  so every label is English.
+- **English only.** Addons ship no locale files. Labels go through Kerosene 0.14.2-alpha's translation
+  lookup, so a label that happens to be exactly one of Kerosene's own strings may show translated;
+  everything else stays English.
 - **Carried items are hidden without natives:** within 1.2 m of the player, or moved more than
   0.5 m since the previous pass (items on other peds/vehicles). The Object Finder ignores those
   filters on purpose.
@@ -128,9 +130,11 @@ option.
 - **Menu entry missing.** Check `mods\ViceHook.log` for the addon load line. A healthy start logs:
 
   ```
-  Loot ESP 0.1.0 ready (ABI 1.1); loot.txt: <n> names
+  Loot ESP 0.1.0 ready (ABI 1.3); loot.txt: <n> names
   ```
 
+  The `ABI` in that line is the host's API version (1.3 on stock Kerosene 0.14.2-alpha; 1.6 on the
+  fork that ships the World API header).
   An unsupported-ABI error means Kerosene is older than 0.11.0-alpha. If the file is not mentioned
   at all, it is not in `mods\` next to `Kerosene.asi`.
 - **"loot.txt: <error>"** in that line means the data file could not be read; delete it and restart

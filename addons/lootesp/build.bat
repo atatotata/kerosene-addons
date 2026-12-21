@@ -2,7 +2,7 @@
 rem Builds LootEsp.asi (the Loot ESP addon for Kerosene). Output: build\LootEsp.asi
 rem
 rem Defaults use the copies vendored in this repo:
-rem   include\             kerosene_addon.h (stock Kerosene addon API, ABI 1.1)
+rem   include\             kerosene_addon.h (Kerosene addon API; fork 0.14.2 header, ABI 1.6 = stock 1.3 + World API tail; this addon declares ABI 1.1)
 rem   third_party\vicehook  ViceHook SDK headers and import library (MIT, see its LICENSE/NOTICE.md)
 rem Override with KEROSENE_INCLUDE and/or VICEHOOK_SDK if you keep them elsewhere.
 rem   VICEHOOK_SDK must contain inc\natives.h and either lib\ViceHook.lib or ViceHook.def.

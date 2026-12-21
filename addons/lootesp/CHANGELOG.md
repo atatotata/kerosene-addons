@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased (re-vendored for Kerosene 0.14.2-alpha) - 2026-12-21
+
+Rebuilt against Kerosene **0.14.2-alpha** (still **pre-release: not tested in game yet**, version
+remains 0.1.0). No feature change; compatibility facts only:
+
+- Re-vendored `include/kerosene_addon.h` byte-for-byte from the Kerosene fork's 0.14.2 header
+  (`kerosene-worldapi`, branch `feature/world-api-0.14.2`, commit `212cf01`, SHA-256
+  `C46C112F2D8C751F71A1B07E814297EBDFD2EA71685557763B69374F3975122E`): upstream 1.3 fields (Workshop,
+  HUD widgets/drawing, hotkeys/input, named events, services) plus the fork World API tail, fork ABI
+  1.6 (minor 6). The addon still **declares ABI 1.1** explicitly in `kerosene_addon_info` (it no
+  longer derives the value from `KEROSENE_ADDON_ABI_MINOR`, which is 6 in the fork header) and uses
+  only stock ABI 1.0/1.1 calls. `kerosene_addon_init` now checks `api->size` only up to the last
+  field it uses (`item_set_saved`, offset 312) instead of `sizeof(KeroseneApiV1)`, so a stock
+  0.14.2-alpha host with its shorter official table (832 bytes vs the fork header's 1248) is
+  accepted.
+- Re-vendored `third_party/vicehook/` from the ViceHook **0.28.1** SDK shipped with Kerosene
+  0.14.2-alpha (`sdk/vicehook` at tag `v0.14.2-alpha`, `0d799f4`): new `VERSION`, updated
+  `ViceHook.def` (+165 exports, none removed), `inc/main.h` (GIF/font/atlas/styled-text APIs) and
+  `NOTICE.md`, and a one-line `inc/natives.h` signature change for `OBJECT::GET_CLOSEST_OBJECT_OF_TYPE`
+  (not used by LootEsp). `LICENSE` (MIT), `inc/nativecaller.h` and `inc/types.h` are byte-identical
+  to before; the GPL-3.0-or-later SPDX headers stay. `third_party/vicehook/lib/ViceHook.lib` was
+  regenerated from the new `ViceHook.def`. LootEsp's 8 imported ViceHook functions (`nativeInit`,
+  `nativeCall`, `nativePush64`, `drawRect`, `drawText`, `logLine`, `getGameBase`, `getGameVersion`)
+  are unchanged.
+- **Game-build lock unchanged.** Kerosene 0.14.2-alpha still targets only game build 1.0.2.1
+  (`1794606036`); `src/builds/b1794606036.h` and `src/builds/builds.h` are unchanged from
+  0.13.1-alpha, so LootEsp's fixed object-pool/archetype/vtable offsets remain valid.
+- Verified: clean `/W4` build rc 0 with no warnings or errors, exactly 3 exports
+  (`kerosene_addon_info/init/shutdown`), byte-identical `/Brepro` output, `package.ps1` rc 0.
+
 ## 0.1.0 (re-vendored for Kerosene 0.13.1-alpha) — 2026-12-18
 
 Rebuilt against Kerosene **0.13.1-alpha** (still **pre-release: not tested in game yet**). No feature

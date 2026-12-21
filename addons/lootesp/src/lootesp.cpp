@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Loot ESP: a standalone Kerosene addon (ABI 1.1; header re-vendored from Kerosene 0.13.1-alpha, which is ABI 1.2) for
-// stock Kerosene 0.11.0-alpha and later. It declares ABI 1.1 and uses only 1.1 calls, so a 1.2 host accepts it.
+// Loot ESP: a standalone Kerosene addon (declares ABI 1.1; header re-vendored from the Kerosene fork's 0.14.2 header,
+// ABI 1.6 = stock 1.3 fields + World API tail) for stock Kerosene 0.11.0-alpha and later. It declares and uses only
+// stock ABI 1.0/1.1 calls, so both stock hosts (0.14.2-alpha is ABI 1.3) and the fork accept it.
 //
 // It carries the Loot ESP that used to live in Kerosene's own visuals: the same object-pool walk, loot.txt label rules,
 // carry heuristics, marker styles and Tools page. Nothing here includes or links a Kerosene internal header; the only
@@ -519,7 +520,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     std::memset(out, 0, sizeof(*out));
     out->size = sizeof(*out);
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
-    out->abi_minor = KEROSENE_ADDON_ABI_MINOR == 2u ? 1u : KEROSENE_ADDON_ABI_MINOR;
+    out->abi_minor = 1u;  // explicit: the header is fork ABI 1.6; this addon needs only stock ABI 1.1
     out->flags = 0;
     std::snprintf(out->id, sizeof(out->id), "%s", kId);
     std::snprintf(out->name, sizeof(out->name), "%s", kName);
@@ -529,7 +530,11 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
 
 extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
     if (!api) return KEROSENE_BAD_ARG;
-    if (api->size < sizeof(KeroseneApiV1) || api->abi_major != KEROSENE_ADDON_ABI_MAJOR) return KEROSENE_UNSUPPORTED_ABI;
+    // The vendored header describes fork ABI 1.6 (stock 1.3 fields + World API tail); a stock host passes its shorter
+    // official table. Require only the fields this addon uses (all stock ABI 1.0/1.1), up to item_set_saved.
+    if (api->abi_major != KEROSENE_ADDON_ABI_MAJOR ||
+        api->size < offsetof(KeroseneApiV1, item_set_saved) + sizeof(api->item_set_saved))
+        return KEROSENE_UNSUPPORTED_ABI;
     if (!KEROSENE_API_HAS(api, item_set_saved) || !KEROSENE_API_HAS(api, get_state) ||
         !KEROSENE_API_HAS(api, get_data_dir) || !KEROSENE_API_HAS(api, subscribe) || !KEROSENE_API_HAS(api, add_info))
         return KEROSENE_UNSUPPORTED_ABI;

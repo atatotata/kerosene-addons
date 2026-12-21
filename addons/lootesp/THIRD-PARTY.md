@@ -59,15 +59,23 @@ SOFTWARE.
 
 ## Kerosene addon API header (MIT)
 
-- `include/kerosene_addon.h` is vendored unchanged from Kerosene 0.13.1-alpha (previously
-  0.11.0-alpha). It is the public addon header (ABI 1.2 as upstreamed; this addon declares and uses
-  only ABI 1.1) by NaVAWU (pull request #30; the 1.2 spawning calls are by Kyuhl, pull request #102),
-  MIT-licensed as part of Kerosene (notice above). Its own header comment is kept intact.
+- `include/kerosene_addon.h` is vendored unchanged (byte copy) from the Kerosene fork's 0.14.2 tree
+  (`kerosene-worldapi`, branch `feature/world-api-0.14.2`, commit `212cf01`, SHA-256
+  `C46C112F2D8C751F71A1B07E814297EBDFD2EA71685557763B69374F3975122E`; previously Kerosene
+  0.13.1-alpha's ABI 1.2 header). It carries upstream Kerosene 0.14.2-alpha's public ABI 1.3 fields
+  first (the Workshop manifest/workshop calls, HUD widgets and drawing, hotkeys/input, named events,
+  addon requirements and services) and then appends the fork's World API tail, for fork ABI 1.6
+  (minor 6). This addon still declares and uses only stock ABI 1.1 calls, so stock hosts accept it.
+  Upstream header by NaVAWU (pull request #30; the 1.2 spawning calls are by Kyuhl, pull request
+  #102; 1.3 additions by the Kerosene contributors), MIT-licensed as part of Kerosene (notice
+  above). Its own comments are kept intact.
 
 ## ViceHook SDK (MIT; `inc/natives.h` CC BY 4.0)
 
-Vendored under `third_party/vicehook/` from the ViceHook SDK that ships with Kerosene 0.13.1-alpha
-(previously 0.11.0-alpha). The SDK's own `LICENSE` and `NOTICE.md` are copied verbatim into that folder.
+Vendored under `third_party/vicehook/` from the ViceHook **0.28.1** SDK that ships with Kerosene
+0.14.2-alpha (previously the 0.13.0-based SDK shipped with Kerosene 0.13.1-alpha, and before that
+0.11.0-alpha), including its `VERSION` file. The SDK's own `LICENSE` and `NOTICE.md` are copied
+verbatim into that folder.
 
 - ViceHook: <https://github.com/0x000NULL/vicehook>, MIT, copyright (c) 2026 Ethan Aldrich. The
   MIT licence covers ViceHook's own code.
@@ -80,7 +88,9 @@ Vendored under `third_party/vicehook/` from the ViceHook SDK that ships with Ker
 - `third_party/vicehook/lib/ViceHook.lib` is an import library generated from
   `third_party/vicehook/ViceHook.def` with `lib.exe /def`; it contains only import stubs for
   ViceHook's exported functions and is covered by the same MIT licence. `build.bat` regenerates it
-  if you delete it.
+  if you delete it. (Regenerated for 0.28.1; LootEsp imports only `nativeInit`, `nativeCall`,
+  `nativePush64`, `drawRect`, `drawText`, `logLine`, `getGameBase` and `getGameVersion`, all present
+  since ViceHook 0.13.0.)
 - ViceHook links MinHook (BSD 2-Clause, copyright (C) 2009-2017 Tsuda Kageyu) at build time. No
   MinHook code is included in this repository, and LootEsp does not link MinHook itself.
 
