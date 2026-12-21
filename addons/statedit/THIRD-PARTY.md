@@ -9,10 +9,10 @@ third-party material, which keeps its own terms.
   API and copies the call shapes of core Kerosene's Health (Heal), Stamina
   (Unlimited Stamina) and Focus features.
 - `include/kerosene_addon.h` is vendored unchanged from the Kerosene World-API
-  fork (atatotata/Kerosene, branch `feat/ped-ammo`, commit
-  `f85f5a12538d2161d8c6476115dbdf5d11aa0b48`; see `include/VENDORED.md`). It is a
-  superset of stock Kerosene 0.13.1's addon API header (version 1.2 by NaVAWU;
-  1.2 spawning by Kyuhl): the stock 1.2 fields come first, unchanged, and the
+  fork (atatotata/Kerosene, branch `feature/world-api-0.14.2`, commit
+  `212cf011b6fb3f4ece6897baf0f57a0c166067e0`; see `include/VENDORED.md`). It is a
+  superset of stock Kerosene 0.14.2's addon API header (version 1.3 by NaVAWU;
+  1.2 spawning by Kyuhl): the stock 1.3 fields come first, unchanged, and the
   fork's World API is appended after them.
 
 Copyright (c) 2026 ACDevkit and the Kerosene contributors
@@ -24,8 +24,8 @@ Licensed under the MIT License; the full text is included at the end of
 
 `third_party/vicehook/` contains the parts of the ViceHook SDK this addon needs
 to build against: `inc/main.h`, `inc/nativecaller.h`, `inc/natives.h`,
-`inc/types.h`, `ViceHook.def`, `LICENSE` and `NOTICE.md`, copied unchanged from
-the SDK shipped with Kerosene 0.13.1.
+`inc/types.h`, `ViceHook.def`, `VERSION`, `LICENSE` and `NOTICE.md`, copied
+unchanged from the SDK shipped with Kerosene 0.14.2-alpha (ViceHook 0.28.1).
 
 - ViceHook's own code is MIT, Copyright (c) 2026 Ethan Aldrich
   (https://github.com/0x000NULL/vicehook). See `third_party/vicehook/LICENSE`.

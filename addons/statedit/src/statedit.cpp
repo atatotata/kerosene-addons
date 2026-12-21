@@ -531,7 +531,8 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->size = sizeof(KeroseneAddonInfoV1);
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
     // The oldest addon API this needs: 1.0. Everything newer (add_header, item_set_saved, item_set_badge) is
-    // behind KEROSENE_API_HAS, so reporting the fork's minor (3) would make stock Kerosene 0.13.1 refuse it.
+    // behind KEROSENE_API_HAS, so reporting the header's minor (6 in the vendored World-API fork, 3 in stock
+    // 0.14.2) would make stock Kerosene 0.14.2 and older 1.x builds refuse it.
     out->abi_minor = 0;
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.statedit");
@@ -543,8 +544,8 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
 extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
     if (!api) return KEROSENE_BAD_ARG;
     // Require only the stock prefix fields this addon calls unconditionally (ABI 1.0 rows, log, register_tick).
-    // The vendored header is the World-API fork's ABI 1.3 superset; a full-size check would refuse stock
-    // Kerosene 0.13.1 (minor 2) and older 1.x builds. The optional fields are behind KEROSENE_API_HAS at use.
+    // The vendored header is the World-API fork's ABI 1.6 superset of stock 0.14.2 (ABI 1.3); a full-size check
+    // would refuse stock Kerosene 0.14.2 (minor 3) and older 1.x builds. The optional fields are behind KEROSENE_API_HAS at use.
     if (api->abi_major != KEROSENE_ADDON_ABI_MAJOR || !KEROSENE_API_HAS(api, register_tick) ||
         !KEROSENE_API_HAS(api, menu_create) || !KEROSENE_API_HAS(api, add_toggle) ||
         !KEROSENE_API_HAS(api, add_int) || !KEROSENE_API_HAS(api, add_float) ||

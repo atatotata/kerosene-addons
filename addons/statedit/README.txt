@@ -12,8 +12,8 @@ exactly on the value you pick. Each user change logs what the game read back
 
 Requirements
 ------------
-- Kerosene 0.13.1 or later recommended. Loads on stock Kerosene 0.12/0.13
-  and on the ABI 1.3 World-API fork.
+- Kerosene 0.14.2-alpha or later recommended. Loads on stock Kerosene
+  0.12/0.13/0.14.2 and on the ABI 1.6 World-API fork.
 - ViceHook, as shipped with Kerosene.
 - Windows x64. No other addons needed.
 

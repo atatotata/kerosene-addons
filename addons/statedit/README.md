@@ -13,9 +13,9 @@ each stat that keeps the chosen value in place.
 
 ## Requirements
 
-- **Kerosene 0.13.1 or later recommended** (the addon loads on stock Kerosene
-  0.12/0.13 and on the ABI 1.3 World-API fork; it reports addon ABI 1.0 to
-  Kerosene and only calls newer API fields when they exist).
+- **Kerosene 0.14.2-alpha or later recommended** (the addon loads on stock
+  Kerosene 0.12/0.13/0.14.2 and on the ABI 1.6 World-API fork; it reports
+  addon ABI 1.0 to Kerosene and only calls newer API fields when they exist).
 - ViceHook, as shipped with Kerosene.
 - Windows x64. No other addons are needed and nothing else is modified.
 
@@ -117,16 +117,24 @@ If a native faults, it is switched off for the session and logged
 
 ## Compatibility
 
-- Loads on stock Kerosene 0.13.1 (addon ABI 1.2) and on the ABI 1.3 World-API
-  fork. `kerosene_addon_info` reports id `io.github.atatotata.statedit`, name
-  `Stat Editor`, version `0.1.0` and addon ABI minor 0. Init requires only the
-  ABI 1.0 fields the addon calls unconditionally; `add_header`,
+- Loads on stock Kerosene 0.14.2-alpha (addon ABI 1.3) and older 0.12/0.13
+  builds (ABI 1.0-1.2), and on the ABI 1.6 World-API fork. `kerosene_addon_info`
+  reports id `io.github.atatotata.statedit`, name `Stat Editor`, version
+  `0.1.0` and addon ABI minor 0 (the lowest explicit minor: only the ABI 1.0
+  fields are called unconditionally). Init requires only those ABI 1.0 fields
+  and checks each optional field with `KEROSENE_API_HAS`, never the table's
+  full `sizeof`, so stock 0.14.2 (minor 3) still loads. `add_header`,
   `item_set_saved` and `item_set_badge` are used only when the running
   Kerosene has them, so older 1.x builds load too (without the section headers
   or saved values).
-- The vendored header is the fork's `feat/ped-ammo` header (ABI 1.3, commit
-  `f85f5a1`; see `include/VENDORED.md`). The addon does not use any World-API
-  or ped-ammo call.
+- The vendored header is the fork's `feature/world-api-0.14.2` header (ABI 1.6
+  fork; stock ABI 1.3 prefix plus the World API tail; commit `212cf01`; see
+  `include/VENDORED.md`). The addon does not use any World-API, spawn or
+  ped-ammo call.
+- ViceHook SDK re-vendored from upstream Kerosene `v0.14.2-alpha` (ViceHook
+  0.28.1); the addon only uses `vh::invoke` (`nativeInit`/`nativePush64`/
+  `nativeCall`), whose signatures are unchanged. The game build target is still
+  `1794606036` in 0.14.2, so the native ids and memory assumptions are unchanged.
 - No Kerosene files are modified and nothing is hooked. The addon only calls
   the natives listed in `src/statedit.cpp`.
 - Saved values live in Kerosene's own `values.ini` for the addon folder

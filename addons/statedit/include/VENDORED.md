@@ -1,29 +1,29 @@
 # Vendored header
 
 `kerosene_addon.h` is copied unchanged from the Kerosene **fork** at
-atatotata/Kerosene, branch `feat/ped-ammo`:
+atatotata/Kerosene, branch `feature/world-api-0.14.2`:
 
 - **Source repo:** https://github.com/atatotata/Kerosene
-- **Branch:** `feat/ped-ammo`
-- **Commit:** `f85f5a12538d2161d8c6476115dbdf5d11aa0b48` (`f85f5a1`, "ped_ammo_set: untrack without FINITE needs no weapon (unarmed ped restore path)")
-- **Vendored:** 2026-12-20
-- **Addon ABI:** 1.3 (fork; the World API fields are appended after the stock ABI 1.2 prefix)
+- **Branch:** `feature/world-api-0.14.2`
+- **Commit:** `212cf011b6fb3f4ece6897baf0f57a0c166067e0` (`212cf01`, "Rebase fix: fork ABI 1.6 (minor 6) on upstream 0.14.2, restore World API helpers")
+- **Vendored:** 2026-12-21
+- **Addon ABI:** 1.6 (fork; the stock ABI 1.3 fields come first, the World API is appended after `addon_info`)
 - **License:** MIT (same as Kerosene; see `../LICENSE`)
-- **SHA-256 of the vendored file (LF line endings, as committed):** `E1D4ACFA0A43C53477414B5CEF6617F724467AB73E07C6C40C9627FECAC53F6B`
+- **SHA-256 of the vendored file (LF line endings, as committed):** `3E3BB2DBADA37412D18C0EA6C254DCD0C898274331233AD914DB972602DC83D1`
 
-Layout: a **superset** of stock Kerosene 0.13.1's `KeroseneApiV1`. The stock
-ABI 1.2 field prefix is byte-identical (all of upstream's fields, in the same
-order, ending at `get_player_position`); the fork then appends its World API
+Layout: a **superset** of stock Kerosene 0.14.2's `KeroseneApiV1` (ABI 1.3).
+The stock ABI 1.3 field prefix is byte-identical (all of upstream's fields, in
+the same order, ending at `addon_info`); the fork then appends its World API
 (`player_pos` onward) and adds no fields in between. ABI major stays 1, minor
-becomes 3.
+becomes 6.
 
-Stat Editor does not use the World API (it needs no ped-ammo call). It gates on
-the **stock prefix** only (see `kerosene_addon_init` in `../src/statedit.cpp`):
-init requires only the ABI 1.0 fields the addon calls unconditionally
-(`register_tick`, `menu_create`, `add_toggle`, `add_int`, `add_float`,
-`add_info`, `log`), and the newer ones it uses when present (`add_header`,
-`item_set_saved`, `item_set_badge`) are behind `KEROSENE_API_HAS`. Its
-`kerosene_addon_info` reports addon ABI minor 0, so stock Kerosene 0.12/0.13
-(1.x) and the fork (1.3) all load it.
+Stat Editor does not use the World API (it needs no ped-ammo, World or
+spawn call). It gates on the **stock prefix** only (see `kerosene_addon_init`
+in `../src/statedit.cpp`): init requires only the ABI 1.0 fields the addon
+calls unconditionally (`register_tick`, `menu_create`, `add_toggle`, `add_int`,
+`add_float`, `add_info`, `log`), and the newer ones it uses when present
+(`add_header`, `item_set_saved`, `item_set_badge`) are behind
+`KEROSENE_API_HAS`. Its `kerosene_addon_info` reports addon ABI minor 0, so
+stock Kerosene 0.12/0.13/0.14.2 (1.x) and the ABI 1.6 fork all load it.
 
 Do not edit the header by hand; re-vendor it with `../tools/vendor-header.ps1`.

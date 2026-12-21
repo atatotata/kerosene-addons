@@ -9,8 +9,8 @@ no Kerosene files.
 WHAT YOU NEED
 -------------
 - Grand Theft Auto VI (PC) with Kerosene (https://kerosene.gg) installed and
-  working. Kerosene 0.13.1 or later is recommended; stock Kerosene 0.12/0.13
-  and the ABI 1.3 World-API fork also load the addon.
+  Kerosene 0.14.2-alpha or later is recommended; stock Kerosene 0.12/0.13/0.14.2
+  and the ABI 1.6 World-API fork also load the addon.
 - The release zip: kerosene-statedit-v0.1.0.zip
 
 INSTALL

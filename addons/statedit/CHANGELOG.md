@@ -4,6 +4,18 @@ All notable changes to Stat Editor are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own (`0.1.0` is the first).
 
+## [Unreleased]
+
+### Changed
+
+- Rebased on upstream Kerosene `v0.14.2-alpha` (addon ABI 1.3, game build
+  `1794606036` unchanged): re-vendored `include/kerosene_addon.h` from the
+  World-API fork `feature/world-api-0.14.2` (`212cf01`, stock ABI 1.3 prefix +
+  World API tail, fork ABI 1.6) and the ViceHook SDK from `v0.14.2-alpha`
+  (ViceHook 0.28.1). The addon still reports addon ABI 1.0 and gates every
+  newer field with `KEROSENE_API_HAS`, so stock 0.14.2 (minor 3) loads it.
+  No behaviour change.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
