@@ -32,13 +32,13 @@ aircraft and boats.
 
 Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
-(fork addon ABI **1.9**, minor 9; all stock ABI 1.3 fields come first and the World API is appended after them)
+(fork addon ABI **1.12**, minor 12; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.11-dev** (a development build; tagged releases are on the
+Current version: **0.5.12-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
-still loads — it declares addon ABI minor 1, never the header's 9 — but every World API field fails
+still loads — it declares addon ABI minor 1, never the header's 12 — but every World API field fails
 `KEROSENE_API_HAS`, so its page shows only the World API requirement stub row and the addon stays inert. On
 older World API builds the Finite Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`)
 and ammo stays infinite there. On World API builds older than 1.9 (no `world_ped_limit`) the world-ped cap
@@ -97,6 +97,11 @@ and safety caps are all menu settings and are saved between sessions.
   Peds`, default 48, range 8..512) on every call. **Max total peds** now ranges 8..512 (default 40 unchanged);
   the effective cap is the smaller of Max total peds and the host cap, so with the host default 48 nothing
   changes, and raising the host setting raises the limit. Older hosts without the getter fall back to 48.
+- **All-star wanted backup and gendered crews (0.5.12-dev)** - Wanted backup now triggers on every wanted/heat
+  star state (hollow white wanted stars, solid red and hollow red heat stars, and the law's wanted score) through
+  World API 1.11 `wanted_state_get()`, falling back to `wanted_get()` on older hosts; and vehicle, aircraft and
+  boat crews follow the Faction gender setting (Female only / Male only) through World API 1.12
+  `spawn_*_crew_model`. See [Wanted backup](#wanted-backup).
 - **Safety caps and clean-up** - Max total peds (8-512, default 40; the effective cap is min(Max total, host
   Max World Peds, default 48)), max cars alive, Clean up now, and every stop path despawns or releases the
   peds, cars, aircraft and blips Ped War owns.
@@ -212,12 +217,13 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `feature/world-api-0.14.2` @ `aeb8e62`
-(`aeb8e62e052597bde479a2e65f21faf7446920ac`): the custom World API fork (fork ABI 1.9, minor 9) rebased on
+The current header comes from `atatotata/Kerosene` `feat/wanted-state` @ `2a71bbc`
+(`2a71bbc5cc5f0251e3bc294425194493dcdfe294`): the custom World API fork (fork ABI 1.12, minor 12) rebased on
 upstream Kerosene v0.14.2-alpha. It keeps every stock ABI 1.3 field first and unchanged (so stock 0.14.2-alpha
-offsets match) and appends the World API fields after them, ending with `body_shape_copy_clear` and
-`world_ped_limit` (World API 1.9's configurable per-addon owned-ped cap getter). Copied byte-for-byte from that
-branch. The pinned commit is in `include\VENDORED.md` and the release workflow builds the bundled Kerosene from
+offsets match) and appends the World API fields after them, ending with `wanted_state_get` (wanted stars, law
+wanted score, red heat stars and their flags, World API 1.11) and `spawn_vehicle_crew_model` /
+`spawn_air_crew_model` / `spawn_boat_crew_model` (explicit crew model instead of a category, World API 1.12).
+Copied byte-for-byte from that branch. The pinned commit is in `include\VENDORED.md` and the release workflow builds the bundled Kerosene from
 that exact commit.
 
 Ped War is compiled against this header (rebuild required whenever the header changes, because the World API
@@ -226,7 +232,9 @@ offsets after the stock 1.3 fields shift), still declares `abi_minor = 1`, and g
 all those checks are false, so Ped War loads, shows only the World API requirement stub row and stays inert.
 On older World API builds without `ped_ammo_set` the Ammo rows show as unavailable (`Needs Kerosene with
 ped_ammo_set (ABI 1.3)`) and ammo stays infinite; without `world_ped_limit` (World API < 1.9) the world-ped cap
-falls back to the compiled 48.
+falls back to the compiled 48; without `wanted_state_get` (World API < 1.11) Wanted backup falls back to
+`wanted_get()` stars only; without the `spawn_*_crew_model` calls (World API < 1.12) vehicle, aircraft and boat
+crews keep the category models (no per-faction gender).
 
 To build and package a release locally, run `tools\package.ps1`. It builds and
 writes `dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md`, `INSTALL.txt`
@@ -256,7 +264,8 @@ Addons > Ped War
     Include animals                    extra hostile animal pack (default off)
     All factions                       Mixed | Female only | Male only; sets all four faction slots;
                                        Mixed leaves each per-faction slot as-is below (default Mixed)
-    Faction 1 gender                   slot 1: who fights for faction 1 (see All factions)
+    Faction 1 gender                   slot 1: who fights for faction 1, on foot and in vehicle,
+                                       aircraft and boat crews (see All factions)
     Faction 2 gender                   slot 2: likewise
     Faction 3 gender                   slot 3: likewise
     Faction 4 gender                   slot 4: likewise
@@ -843,20 +852,31 @@ Eligibility: a gang-vs-gang war (no law faction among the plans, at least two ga
 `ped_adopt`/`ped_release` and `wanted_get` in the World API. (The Police truce itself now works in every
 formation; Wanted backup keeps this narrower rule.) When the toggle is on but the war does
 not qualify, the war log says `wanted backup: skipped this war (reason)` and `wanted backup off`; when it arms, the
-war log says `wanted backup on (radius R m, vehicle busters P%, end delay 5 s)`.
+war log says `wanted backup on (radius R m, vehicle busters P%, end delay 5 s; wanted + score + heat states
+(wanted_state_get))` on World API 1.11+ hosts, or `...; wanted stars only (wanted_get, no wanted_state_get)` on
+older Kerosene.
 
 **Keep wanted down pauses.** While the wanted backup is armed for a war, the `Keep wanted down` clearing is
 suppressed for the whole war (clearing wanted would close the backup window the feature is built around). The menu
 setting itself is untouched and applies again next war.
 
-**How it works.** Once per second the mod reads `wanted_get()`. As soon as you are wanted, ambient police inside
-the backup radius are adopted with `ped_adopt` (never despawned) as tracked "wanted cops" alongside the war's own
-fighters, up to 6 alive at once and only while the ped budget has room; police already in pursuer cars are included.
-Since 0.5.9-dev "police" uses the same broader law test as the Police truce: peds.txt "Police & Law", COP group,
-or a SWAT & Tactical / Military & Coast Guard / Security & Guards model.
-The backup stays active while you are wanted and for 5 s after wanted drops to 0 (the end delay), then the wanted
-cops are handed back with `ped_release`. Dying or vanishing wanted cops go through the same release path, and the
-Clean up now / Stop war / shutdown paths release all of them before the normal cleanup.
+**How it works (0.5.12-dev: every wanted/heat star state).** Every tick on the UI thread the mod makes one
+`wanted_state_get()` call (World API 1.11) and keeps the result for the second, the keep-wanted-down check and the
+telemetry line. The backup is triggered by any of the game's wanted/heat star states: the wanted stars including
+hollow white (`wanted > 0`), the law's wanted score (`score > 0`, which the game can raise while the stars are
+still hollow white or not yet shown - crime reported, suspect not identified) and the red heat stars (`heat > 0`,
+solid while the stars are up and hollow as the heat drains with no current description). While the records for the
+heat stars are still being looked for (`heat == -1` with the looking flag) an already open backup window is held
+open for at most 8 s on its own; when the look resolves to heat 0 the normal end delay runs. On hosts without
+`wanted_state_get` (older Kerosene) the mod falls back to `wanted_get() > 0` exactly as before. As soon as the
+trigger holds, ambient police inside the backup radius are adopted with `ped_adopt` (never despawned) as tracked
+"wanted cops" alongside the war's own fighters, up to 6 alive at once and only while the ped budget has room;
+police already in pursuer cars are included. Since 0.5.9-dev "police" uses the same broader law test as the
+Police truce: peds.txt "Police & Law", COP group, or a SWAT & Tactical / Military & Coast Guard / Security &
+Guards model. The backup stays active while the trigger holds and for 5 s after it goes false (the end delay),
+then the wanted cops are handed back with `ped_release`. Dying or vanishing wanted cops go through the same release
+path, and the Clean up now / Stop war / shutdown paths release all of them before the normal cleanup. The window
+never opens from a heat lookup alone: adoption needs `wanted > 0`, `score > 0` or `heat > 0`.
 
 **Who fights the police.** Partner gangs depend on your role: **Watching** - every gang faction in the war; **Join
 faction A** - faction A only; **Target** - nobody (the police are not your enemies either: player relations are
@@ -880,20 +900,24 @@ they keep their flag through truce start and end. While a truce is active the ba
 orders; already adopted wanted cops stay tracked, their release and expiry still runs, and the backup resumes when
 the truce ends.
 
-Logs: `backup: adopted N law peds as wanted cops (...)`, `backup: wanted level L: partner fighters (...) engage
-wanted cops (...)`, `backup: wanted cop died|released (reason)`, `backup: over after T s: ...`, `backup: armed N
-busters (...)`, rate-limited `backup: ...` warnings (including the `backup: orders N this pass ...` line, at most
-every 10 s); the 5 s telemetry line adds
-`backup A wanted W cops C busters B` and the war-end summary adds `wanted backup: starts S, active T s, cops adopted
-A, killed K, released R, buster orders N` when the war started with it armed.
+Logs: `backup: adopted N law peds as wanted cops (...)`, `backup: wanted state (wanted W, score S, heat H):
+partner fighters (...) engage wanted cops (...)` (heat prints `heat looking` while the records are being looked
+for and `heat unsupported` when the game build has no heat; older Kerosene prints `wanted W (wanted_get only, no
+score/heat)`), `backup: wanted cop died|released (reason)`, `backup: over after T s: wanted/heat state cleared
+(...), ...`, `backup: armed N busters (...)`, rate-limited `backup: ...` warnings (including the `backup: orders N
+this pass ...` line, at most every 10 s); the 5 s telemetry line adds
+`backup A wanted W score S heat H cops C busters B` (`heat` prints `look` while the records are being looked for
+and `n/a` when unsupported or no `wanted_state_get`) and the war-end summary adds `wanted backup: starts S, active
+T s, cops adopted A, killed K, released R, buster orders N` when the war started with it armed.
 
 Limitations: the launcher and frag hashes are whatever Kerosene accepts - a rejected hash is blacklisted and the
 buster falls back to the Heavy loadout; "in a vehicle" comes from `ped_info().in_vehicle`, so a cop who is still
 targeted while climbing out or getting in can be shot at on foot; busters and orders only act on peds the mod
 already tracks (cops adopted before the backup ends); a buster that died or vanished before its arm job ran is
 skipped, and the escalation re-arm can replace a buster's launcher with the tier loadout later in the war;
-eligibility only checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the backup is
-not verified in-game yet - 0.5.8-dev is build-validated only.
+eligibility only checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the all-star
+coverage (wanted stars, law wanted score, red heat stars) relies on what `wanted_state_get` reports and is not
+verified in-game yet - 0.5.12-dev is build-validated only.
 
 ## World-ped cap
 
@@ -984,13 +1008,19 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   budget, vehicle limit, no rival pair, `moving: no road node ahead`, `moving: no road node 8-20 m from the first
   for the rival car` and a land-check hold-off. The war-end summary adds `moving skirmishes sent N, crews converted
   M, cars despawned K` when the war started with Moving war on.
-- Wanted backup (0.5.8-dev): the war-start settings line adds `wanted backup on (radius R m, vehicle busters P%,
-  end delay 5 s)` or `wanted backup off` (plus `wanted backup: skipped this war (reason)` when the toggle is on but
-  the war or the World API does not qualify); `backup: adopted N law peds as wanted cops (...)`, `backup: wanted
-  level L: ...`, `backup: wanted cop died|released (reason)`, `backup: over after T s: ...`, `backup: armed N
-  busters (...)` and rate-limited `backup: ...` warnings. The 5 s telemetry line adds `backup A wanted W cops C
-  busters B`; the war-end summary adds `wanted backup: starts S, active T s, cops adopted A, killed K, released R,
-  buster orders N` when the war started with it armed.
+- Wanted backup (0.5.8-dev, all-star since 0.5.12-dev): the war-start settings line adds `wanted backup on
+  (radius R m, vehicle busters P%, end delay 5 s; wanted + score + heat states (wanted_state_get))` or the
+  `wanted_get`-only form on older hosts, or `wanted backup off` (plus `wanted backup: skipped this war (reason)`
+  when the toggle is on but the war or the World API does not qualify); `backup: adopted N law peds as wanted
+  cops (...)`, `backup: wanted state (wanted W, score S, heat H look|unsupported): ...`,
+  `backup: wanted cop died|released (reason)`, `backup: over after T s: wanted/heat state cleared (...), ...`,
+  `backup: armed N busters (...)` and rate-limited `backup: ...` warnings. The 5 s telemetry line adds `backup A
+  wanted W score S heat H cops C busters B` (`heat` prints `look` while the records are being looked for and
+  `n/a` when unsupported or no `wanted_state_get`); the war-end summary adds `wanted backup: starts S, active T s,
+  cops adopted A, killed K, released R, buster orders N` when the war started with it armed.
+- Crew models (0.5.12-dev): a rate-limited `pedwar: crew: faction F is <gender> but its model pool has no usable
+  crew model; the crew keeps the category model` warning when a gender-restricted faction has no crew model for
+  its pool and falls back to the category call.
 - Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
   `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
   rejection tally per war from the first scan that finds any ped (it includes `law left for truce N`), and at most
@@ -1034,13 +1064,19 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   crash on a spawned train, so the toggle is off by default and the addon logs each train step before calling it.
 - **Plane seats:** `vehicles.txt` carries no seat-count metadata, so the >=4-seat plane list (`dodo`, `shamal`,
   `nimbus`) is the game-knowledge subset of its Planes category rather than a data-driven filter.
-- **Crew models:** `spawn_vehicle_crew` picks the crew model from a world category, so car crew are the game's
-  law/gang/ambient models for the faction type rather than the exact faction ped list used on foot.
-- **Gender-restricted factions:** Female only / Male only (Factions page) filters each faction's on-foot pool by
+- **Crew models:** with a Mixed gender setting (or on hosts without the World API 1.12 `spawn_*_crew_model`
+  calls) the crew model comes from a world category, so crews are the game's law/gang/ambient models for the
+  faction type rather than the exact faction ped list used on foot. Since 0.5.12-dev a Female only / Male only
+  faction spawns its vehicle, aircraft and boat crews with one model of that sex from its own filtered pool
+  (driver and passengers together), so every crew member can share the same model. A faction whose filtered pool
+  has no usable crew model (for example the standalone police side when the war has no law plan) logs a
+  rate-limited `crew: ...` warning and keeps the category models.
+- **Gender-restricted factions:** Female only / Male only (Factions page) filters each faction's pool by
   sex: gangs draw on their `g_f_m_*`/`g_m_*` models (Italian Mafia has no female flavour model in the catalogue,
   so its female pool is the generic female gang set), police on `s_f_x_*_policeambient_00`/`s_m_x_*` variants,
-  locals on the `a_f_*`/`a_m_*` twins. Car, air and boat crews are category-spawned and stay mixed. Animals
-  ignore the setting. If a pool is empty after filtering, the faction falls back to mixed and logs it once.
+  locals on the `a_f_*`/`a_m_*` twins. Since 0.5.12-dev the same setting also picks the vehicle, aircraft and
+  boat crew model (through `spawn_*_crew_model`), not just on-foot fighters. Animals ignore the setting. If a
+  pool is empty after filtering, the faction falls back to mixed and logs it once.
 - **Wanted restore:** the World API has no wanted-level setter, so the wanted level cannot be restored on
   stop; Ped War simply stops clearing it.
 - **Catalogue API:** there is no ped-catalogue API, so faction model names are embedded and hashed in the

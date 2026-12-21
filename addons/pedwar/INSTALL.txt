@@ -1,4 +1,4 @@
-PED WAR 0.5.11-dev  -  install guide
+PED WAR 0.5.12-dev  -  install guide
 ====================================
 
 Ped War is a free addon for Kerosene. It stages a faction war around the
@@ -13,7 +13,9 @@ formation with a non-law faction, a law faction acting as police and not fightin
 truce police while ambient law peds are left for the truce instead of recruited;
 0.5.11-dev: the owned world-ped cap is read from Kerosene's Max World Peds
 setting, default 48, range 8..512, through the World API 1.9 getter and Max
-total peds now ranges 8..512, default 40), all under
+total peds now ranges 8..512, default 40; 0.5.12-dev: wanted backup covers every
+wanted/heat star state - wanted stars, law wanted score and red heat stars -
+and vehicle, aircraft and boat crews follow the faction gender setting), all under
 Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
@@ -46,7 +48,7 @@ the World API requirement stub row and the addon stays inert.
 WHICH ZIP
 ---------
 
-The zip names below are from the last release (0.5.5). The 0.5.11-dev version this
+The zip names below are from the last release (0.5.5). The 0.5.12-dev version this
 guide is shipped with is a development build, not a release, and has no zip names
 of its own yet.
 

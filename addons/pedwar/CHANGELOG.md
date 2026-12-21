@@ -3,10 +3,43 @@
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own `addon_info.version`, not a SemVer promise. Ped War is built against
-the custom Kerosene World API fork (fork addon ABI 1.9, minor 9, rebased on
+the custom Kerosene World API fork (fork addon ABI 1.12, minor 12, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
-unavailable and (before World API 1.9) the world-ped cap falls back to the compiled 48, and on stock Kerosene
-0.14.2-alpha it shows only the World API requirement stub and stays inert.
+unavailable, (before World API 1.9) the world-ped cap falls back to the compiled 48, (before 1.11) Wanted back
+uses `wanted_get` stars only, and (before 1.12) vehicle, aircraft and boat crews keep the category models; on
+stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
+
+## [Unreleased] - 0.5.12-dev
+
+### Added
+
+- Wanted backup for every wanted/heat star state (0.5.12-dev, user report: backup should also work with the
+  solid red, hollow red and hollow white stars). One `wanted_state_get()` call per tick (World API 1.11; UI
+  fiber, cached in a per-tick snapshot used by the backup pass, the keep-wanted-down check and telemetry)
+  replaces `wanted_get()` as the trigger: the backup holds while `wanted > 0` (hollow white stars included),
+  `score > 0` (law wanted score: crime reported, police on the way) or `heat > 0` (solid and hollow red heat
+  stars), and adoption runs while that trigger is true instead of only while `wanted > 0`. While the records
+  are still being looked for (`heat == -1`, looking flag) an already open window is held for at most 8 s and
+  the normal 5 s end delay runs once the look resolves without heat; a lookup alone never opens a window. Hosts
+  without `wanted_state_get` fall back to `wanted_get() > 0` exactly as before. The war-start line adds the
+  state source, `backup: wanted state (...)` / `backup: over ... (wanted/heat state cleared ...)` include the
+  wanted/score/heat values, and the 5 s telemetry backup part becomes
+  `backup A wanted W score S heat H cops C busters B` (`look` while looking, `n/a` when unsupported or no
+  `wanted_state_get`). Keep wanted down stays suppressed while the backup is armed; the 5 s end delay, the
+  6-cop cap, the role rules, partner orders and vehicle busters are unchanged.
+- Gendered vehicle, aircraft and boat crews (0.5.12-dev, user report: vehicle reinforcements did not match the
+  faction gender setting). The car wave, moving-war car pairs, aircraft wave, boat transport, parachute drop
+  and plane landing spawns now go through World API 1.12 `spawn_vehicle_crew_model` / `spawn_air_crew_model` /
+  `spawn_boat_crew_model` when the owning faction's Faction gender setting is Female only or Male only: the
+  crew model (driver and passengers together) is picked from that faction's already gender-filtered plan pool
+  and rotated per spawn, and the standalone police side uses the war's law plan pool. Mixed settings keep the
+  category call; a Female only / Male only faction whose pool has no usable crew model logs a rate-limited
+  `crew: ...` warning and keeps the category call; older Kerosene (no `spawn_*_crew_model`) keeps the category
+  call everywhere.
+- Vendored header re-pinned to `atatotata/Kerosene` `feat/wanted-state` @ `2a71bbc` (World API ABI 1.12,
+  minor 12: `wanted_state_get` plus the three `spawn_*_crew_model` calls, superset of the previous 1.9 header).
+  Version bumped 0.5.11-dev -> 0.5.12-dev. Validation is static/build only (build `/W4` clean, 3 exports), not
+  verified in-game.
 
 ## [Unreleased] - 0.5.11-dev
 

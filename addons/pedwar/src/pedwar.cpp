@@ -372,6 +372,7 @@ bool backupAssistActive();
 KeroHandle chooseWantedCopTarget(const Fighter& f);
 bool rollingBusterFor(int faction);
 void wantedPass(double sinceLast);
+void refreshWantedState();  // 0.5.12: per-tick wanted state snapshot (defined with the wanted backup block)
 void backupOrderPass();
 std::vector<Fighter> g_pending;
 std::mutex g_pendingMutex;
@@ -494,6 +495,20 @@ double g_backupSeconds = 0.0;                                 // total time the 
 int g_backupBusterCounter[kMaxFactions] = {};                 // deterministic per-faction roll (4th / 2nd)
 double g_backupAdoptWarnAt = -1e9, g_backupCapWarnAt = -1e9, g_backupReleaseWarnAt = -1e9;
 double g_backupArmWarnAt = -1e9;
+// 0.5.12 all-star wanted backup: one wanted_state_get read per tick (UI fiber), used by wantedPass, the
+// keep-wanted-down check and the telemetry line. wanted/score/heat are the World API 1.11 wanted state.
+constexpr double kBackupLookupMax = 8.0;  // longest a "heat still looking" keeps an open window alive on its own
+struct WantedSnapshot {
+    int wanted = 0;            // wanted stars the game shows now (hollow white, flashing, grey included)
+    int score = 0;             // law wanted score (can be > 0 while wanted is still 0: crime reported, police coming)
+    int heat = 0;              // red heat stars 0..6 from the police records; -1 = not known (see looking/unsupported)
+    bool looking = false;      // heat == -1, Kerosene is looking for the records (LOOKING)
+    bool unsupported = false;  // heat not available on this game build (UNSUPPORTED)
+    bool state = false;        // wanted_state_get present and answered; false = older Kerosene (wanted_get only)
+};
+WantedSnapshot g_wantedSnap;
+bool g_backupLooking = false;       // an open backup window is being held open by a heat lookup
+double g_backupLookStartAt = 0.0;   // g_elapsed when that hold began (bounded by kBackupLookupMax)
 struct BusterArmCtx {
     unsigned epoch = 0;
     unsigned long jobId = 0;
@@ -3015,6 +3030,106 @@ int carCrewType(int faction) {
     return FT_GANG;
 }
 
+// ---- 0.5.12: gendered vehicle / air / boat crews ------------------------------------------------------------
+// spawn_vehicle_crew / spawn_air_crew / spawn_boat_crew take a category, so their crews always use the
+// category's fixed model and ignore the faction gender setting (field report: vehicle reinforcements did not
+// match the faction gender). World API 1.12 adds spawn_*_crew_model, which take an explicit crew_model (a
+// model key, resolved like the vehicle model). When the owning faction's gender setting is Female only or Male
+// only the crew model comes from that faction's already gender-filtered plan pool (the same pool its foot
+// spawns use), so driver and passengers all match the faction's gender; Mixed keeps the category call. The key
+// is hashed with modelKey(), the same hash Ped War passes for ped models.
+std::atomic<unsigned> g_crewModelSeq{0};  // rotates the pick through the filtered pool (worker jobs share it)
+std::mutex g_crewWarnMutex;
+double g_crewWarnAt[kSideCount] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
+bool crewWarnDue(int faction) {
+    if (faction < 0 || faction >= kSideCount) faction = 0;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(g_crewWarnMutex);
+    if (now - g_crewWarnAt[faction] < 10.0) return false;
+    g_crewWarnAt[faction] = now;
+    return true;
+}
+
+// Plan slot whose gender setting and pool apply to a side index: its own plan, or for the standalone police
+// pseudo-faction (kPoliceFaction, no plan of its own) the war's law plan; -1 when neither exists. Read-only
+// on the worker: plans and gender settings are fixed once startWar has built the plans.
+int crewPlanSlot(int faction) {
+    if (faction >= 0 && faction < g_planCount) return faction;
+    if (faction == kPoliceFaction) {
+        for (int i = 0; i < g_planCount; ++i)
+            if (g_plans[i].type == FT_LAW) return i;
+    }
+    return -1;
+}
+
+// The three 1.12 crew-model calls are appended together in the header; all three must be present.
+bool genderCrewApi() {
+    return g_api && KEROSENE_API_HAS(g_api, spawn_vehicle_crew_model) &&
+           KEROSENE_API_HAS(g_api, spawn_air_crew_model) && KEROSENE_API_HAS(g_api, spawn_boat_crew_model);
+}
+
+// Crew model key for a faction's vehicle/air/boat crew, or 0 to keep the category call: needs the 1.12
+// spawn_*_crew_model API, a plan slot whose gender setting is Female only or Male only, and a model of that
+// sex in the plan's pool. A faction whose filtered pool came out mixed (applyGenderToPlan already logged its
+// one-time fallback warning) or a pseudo faction with no plan keeps the category models; a gender setting
+// without any usable crew model logs a rate-limited warning and keeps the category call too.
+uint64_t crewModelKey(int faction) {
+    if (!genderCrewApi()) return 0;
+    const int slot = crewPlanSlot(faction);
+    if (slot < 0 || slot >= kMaxFactions) return 0;
+    const int gender = g_factionGender[slot];
+    if (gender == 0) return 0;  // Mixed: category path stays
+    const FactionPlan& plan = g_plans[slot];
+    const char* pick[kGenderPoolMax];
+    int n = 0;
+    if (plan.type != FT_ANIMAL && plan.models)
+        for (int i = 0; i < plan.modelCount && n < kGenderPoolMax; ++i) {
+            const char* name = plan.models[i];
+            if (!name || isFemaleModelName(name) != (gender == 1)) continue;
+            pick[n++] = name;
+        }
+    if (n <= 0) {
+        if (crewWarnDue(faction))
+            logf(KEROSENE_LOG_WARNING,
+                 "crew: faction %d is %s but its model pool has no usable crew model; the crew keeps the category model",
+                 faction, genderName(gender));
+        return 0;
+    }
+    return modelKey(pick[g_crewModelSeq.fetch_add(1) % unsigned(n)]);
+}
+
+// Worker: spawn a car with crew - the explicit crew model when the faction's gender setting filters its pool
+// (0.5.12), else the category call. Same arguments and return code as spawn_vehicle_crew.
+int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, int crew,
+                             KeroHandle* outVeh, KeroHandle* outPeds, int pedsCap) {
+    const uint64_t crewModel = crewModelKey(faction);
+    if (crewModel)
+        return g_api->spawn_vehicle_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh, outPeds,
+                                               int32_t(pedsCap));
+    return g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type), outVeh, outPeds,
+                                     uint32_t(pedsCap));
+}
+// Worker: the same for aircraft (air wave, paradrop plane, landing plane).
+int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, int crew,
+                             KeroHandle* outVeh, KeroHandle* outPeds, int pedsCap) {
+    const uint64_t crewModel = crewModelKey(faction);
+    if (crewModel)
+        return g_api->spawn_air_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh, outPeds,
+                                           int32_t(pedsCap));
+    return g_api->spawn_air_crew(g_api->context, model, at, heading, crew, int32_t(crewCategory(type)), outVeh,
+                                 outPeds, int32_t(pedsCap));
+}
+// Worker: the same for boats (`type` is the transport theme, for the category fallback).
+int32_t spawnGenderedBoatCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                              KeroHandle* outVeh, KeroHandle* outPeds, uint32_t pedsCap) {
+    const uint64_t crewModel = crewModelKey(faction);
+    if (crewModel)
+        return g_api->spawn_boat_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh, outPeds,
+                                            pedsCap);
+    return g_api->spawn_boat_crew(g_api->context, model, at, heading, crew, uint32_t(crewCategory(type)), outVeh,
+                                  outPeds, pedsCap);
+}
+
 void attachCarBlip(CarRun& c) {
     if (!g_blips || !hasBlips(g_api) || c.blip > 0 || !handleValid(c.veh)) return;
     const int32_t b = g_api->blip_attach(g_api->context, c.veh, blipSprite(c.faction), blipColour(c.faction));
@@ -3161,8 +3276,8 @@ void carSpawnJob(void* user) {
     }
     KeroHandle veh{};
     KeroHandle peds[kCarCrewCap]{};
-    const int32_t made = g_api->spawn_vehicle_crew(g_api->context, ctx->model, pos, heading, ctx->crew,
-                                                   crewCategory(ctx->type), &veh, peds, kCarCrewCap);
+    const int32_t made = spawnGenderedCarCrew(ctx->faction, ctx->type, ctx->model, pos, heading, ctx->crew, &veh, peds,
+                                              kCarCrewCap);
     if (made < 0 || !handleValid(veh)) {
         if (made == KEROSENE_LIMIT) {
             if (!g_carLimitHit.exchange(true)) {
@@ -3801,8 +3916,8 @@ void airSpawnJob(void* user) {
     }
     KeroHandle veh{};
     KeroHandle peds[kAirCrewCap]{};
-    const int32_t made = g_api->spawn_air_crew(g_api->context, ctx->model, ctx->at, ctx->heading, kAirCrewWanted,
-                                               int32_t(crewCategory(ctx->type)), &veh, peds, kAirCrewCap);
+    const int32_t made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, kAirCrewWanted,
+                                              &veh, peds, kAirCrewCap);
     if (made < 0 || !handleValid(veh)) {
         logf(KEROSENE_LOG_WARNING, "air: spawn failed (%d)", int(made));
         if (handleValid(veh)) g_api->despawn(g_api->context, veh);
@@ -4407,8 +4522,8 @@ void transportSpawnJob(void* user) {
         r.pos = water;
         r.target = approach;
         r.land = land;
-        int32_t n = g_api->spawn_boat_crew(g_api->context, model, water, heading, uint32_t(ctx->crew),
-                                           uint32_t(crewCategory(ctx->theme)), &r.veh, r.peds, kTrCrewCap);
+        int32_t n = spawnGenderedBoatCrew(ctx->faction, ctx->theme, model, water, heading, uint32_t(ctx->crew), &r.veh,
+                                          r.peds, uint32_t(kTrCrewCap));
         if (n < 0 || !handleValid(r.veh)) {
             r.veh = KeroHandle{};
             logLine(KEROSENE_LOG_WARNING, "transport boat: spawn failed.");
@@ -4422,8 +4537,8 @@ void transportSpawnJob(void* user) {
         at.y += std::sin(ctx->angle) * 220.f;
         at.z = kDropAlt;
         const float heading = ctx->angle + kPi;
-        int32_t n = g_api->spawn_air_crew(g_api->context, model, at, heading, ctx->crew, int32_t(crewCategory(ctx->theme)),
-                                          &r.veh, r.peds, kTrCrewCap);
+        int32_t n = spawnGenderedAirCrew(ctx->faction, ctx->theme, model, at, heading, ctx->crew, &r.veh, r.peds,
+                                         kTrCrewCap);
         if (n < 0 || !handleValid(r.veh)) {
             r.veh = KeroHandle{};
             logLine(KEROSENE_LOG_WARNING, "transport paradrop: plane spawn failed.");
@@ -4449,8 +4564,8 @@ void transportSpawnJob(void* user) {
         at.y -= dir.y * kLandOffset;
         at.z = kLandAlt;
         const float heading = std::atan2(dir.y, dir.x);
-        int32_t n = g_api->spawn_air_crew(g_api->context, model, at, heading, ctx->crew, int32_t(crewCategory(ctx->theme)),
-                                          &r.veh, r.peds, kTrCrewCap);
+        int32_t n = spawnGenderedAirCrew(ctx->faction, ctx->theme, model, at, heading, ctx->crew, &r.veh, r.peds,
+                                         kTrCrewCap);
         if (n < 0 || !handleValid(r.veh)) {
             r.veh = KeroHandle{};
             logLine(KEROSENE_LOG_WARNING, "transport plane: spawn failed.");
@@ -5264,8 +5379,8 @@ void movingSpawnJob(void* user) {
                 return;
             }
             const int type = carCrewType(ctx->faction[c]);
-            made[c] = int(g_api->spawn_vehicle_crew(g_api->context, ctx->model[c], where[c], heading[c], ctx->crew,
-                                                    crewCategory(type), &veh[c], peds[c], kMovingCrewCap));
+            made[c] = int(spawnGenderedCarCrew(ctx->faction[c], type, ctx->model[c], where[c], heading[c], ctx->crew,
+                                               &veh[c], peds[c], kMovingCrewCap));
             if (made[c] <= 0 || !handleValid(veh[c])) {
                 const bool limit = made[c] == int(KEROSENE_LIMIT);
                 dropSpawned(c);
@@ -6500,6 +6615,9 @@ void startWar() {
     g_backupTimer = 0.0;
     g_backupWantedAt = -1e9;
     g_backupEpisode = false;
+    g_backupLooking = false;      // 0.5.12: heat-lookup hold and the per-tick wanted snapshot start clean
+    g_backupLookStartAt = 0.0;
+    g_wantedSnap = WantedSnapshot{};
     g_backupOrderTimer = 0.0;
     g_backupOrderCursor = 0;
     g_backupStarts = 0;
@@ -6616,7 +6734,9 @@ void startWar() {
     logf(KEROSENE_LOG_INFO, "ped current target: the World API has no target getter, so this cannot be checked");
 
     // Recorded every war: the toggle may be switched on later, and the rule is "it was 0 when the war began".
-    g_wantedWasZero = g_api->wanted_get(g_api->context) == 0;
+    // 0.5.12: read through the one wanted-state helper (wanted_get fallback on older Kerosene).
+    refreshWantedState();
+    g_wantedWasZero = g_wantedSnap.wanted == 0;
 
     g_warActive = true;
     g_coverHintLogged = false;
@@ -6640,8 +6760,11 @@ void startWar() {
     else
         logLine(KEROSENE_LOG_INFO, "police truce off");
     if (g_warWantedBackup)
-        logf(KEROSENE_LOG_INFO, "wanted backup on (radius %d m, vehicle busters %d%%, end delay %d s)",
-             g_warBackupRadius, g_warBustersPct, int(kBackupEndDelay));
+        logf(KEROSENE_LOG_INFO, "wanted backup on (radius %d m, vehicle busters %d%%, end delay %d s; %s)",
+             g_warBackupRadius, g_warBustersPct, int(kBackupEndDelay),
+             KEROSENE_API_HAS(g_api, wanted_state_get)
+                 ? "wanted + score + heat states (wanted_state_get)"
+                 : "wanted stars only (wanted_get, no wanted_state_get)");
     else
         logLine(KEROSENE_LOG_INFO, "wanted backup off");
     logf(KEROSENE_LOG_INFO, "car waves %s (%d s, %d per wave, crew %d, max %d alive, police %s)%s",
@@ -8437,15 +8560,74 @@ int adoptWantedPolice(const KeroVec3& at, int want) {
     return adopted;
 }
 
-// 1 Hz on the UI fiber (after trucePass). Wanted > 0 opens the assist window and stamps g_backupWantedAt; the
-// window stays open until kBackupEndDelay seconds pass with wanted == 0. Adoption runs only while wanted > 0,
-// outside a Police truce and below kBackupMaxCops / the ped cap; existing wanted cops stay during a truce (no
-// orders either) and are always released when the window closes.
+// UI fiber: read the player's wanted state once per tick into g_wantedSnap (one wanted_state_get call, so the
+// heat look-on-demand inside Kerosene is driven once per frame at most). With wanted_state_get (World API 1.11)
+// every wanted/heat star state counts: the wanted stars (hollow white included, wanted > 0), the law's wanted
+// score (score > 0, which can be above 0 before the stars show: crime reported, suspect unknown) and the red heat
+// stars (heat > 0: solid while the stars are up, hollow as the heat drains). heat == -1 with LOOKING means the
+// records are still being looked for; with UNSUPPORTED heat is not available and wanted/score decide. Older
+// Kerosene (no wanted_state_get, or the call fails): wanted_get() only, no score or heat.
+void refreshWantedState() {
+    WantedSnapshot s;
+    if (g_api && KEROSENE_API_HAS(g_api, wanted_state_get) && KEROSENE_API_HAS(g_api, wanted_get)) {
+        KeroWantedStateV1 ws{};
+        ws.size = sizeof ws;
+        if (g_api->wanted_state_get(g_api->context, &ws) == KEROSENE_OK) {
+            s.state = true;
+            s.wanted = ws.wanted;
+            s.score = ws.score;
+            s.heat = ws.heat;
+            s.looking = (ws.flags & KEROSENE_WANTED_HEAT_LOOKING) != 0;
+            s.unsupported = (ws.flags & KEROSENE_WANTED_HEAT_UNSUPPORTED) != 0;
+        }
+    }
+    if (!s.state && g_api && KEROSENE_API_HAS(g_api, wanted_get)) s.wanted = g_api->wanted_get(g_api->context);
+    g_wantedSnap = s;
+}
+
+// Wanted/heat state as short log text: "wanted W, score S, heat H" ("heat looking" while the records are still
+// being looked for, "heat unsupported" when the game build has no heat, or "wanted W (wanted_get only)").
+const char* wantedStateText(char* buf, size_t n) {
+    const WantedSnapshot& ws = g_wantedSnap;
+    if (!ws.state)
+        std::snprintf(buf, n, "wanted %d (wanted_get only, no score/heat)", ws.wanted);
+    else if (ws.unsupported)
+        std::snprintf(buf, n, "wanted %d, score %d, heat unsupported", ws.wanted, ws.score);
+    else if (ws.heat < 0)
+        std::snprintf(buf, n, "wanted %d, score %d, heat looking", ws.wanted, ws.score);
+    else
+        std::snprintf(buf, n, "wanted %d, score %d, heat %d", ws.wanted, ws.score, ws.heat);
+    return buf;
+}
+
+// 1 Hz on the UI fiber (after trucePass). The backup trigger is any wanted/heat star state read this tick:
+// wanted > 0 (hollow white stars included), score > 0 (hollow white / police on the way) or heat > 0 (solid or
+// hollow red heat stars). While the trigger holds, g_backupWantedAt is stamped; the window stays open until
+// kBackupEndDelay seconds pass with the trigger false. While heat is still being looked up (heat == -1, LOOKING)
+// and wanted/score are 0, an already open window stays open (never opened by a look alone) for at most
+// kBackupLookupMax, then the normal end delay runs; if the look resolves to heat > 0 the trigger holds again.
+// Adoption runs while the trigger holds (not during the look-only hold or the end-delay tail), outside a Police
+// truce and below kBackupMaxCops / the ped cap; existing wanted cops stay during a truce (no orders either) and
+// are always released when the window closes.
 void wantedPass(double sinceLast) {
     if (!g_warActive || !g_warWantedBackup || !g_api || !hasAdopt()) return;
-    const int wanted = g_api->wanted_get(g_api->context);
-    if (wanted > 0) g_backupWantedAt = g_elapsed;
-    const bool grace = wanted > 0 || (g_elapsed - g_backupWantedAt) <= kBackupEndDelay;
+    const WantedSnapshot& ws = g_wantedSnap;
+    const bool heatKnown = ws.state && !ws.unsupported && ws.heat >= 0;
+    const bool trigger = ws.wanted > 0 || ws.score > 0 || (heatKnown && ws.heat > 0);
+    const bool looking = ws.state && !ws.unsupported && ws.looking && ws.heat < 0;
+    if (trigger) {
+        g_backupWantedAt = g_elapsed;
+        g_backupLooking = false;
+    } else if (looking && g_backupEpisode) {
+        if (!g_backupLooking) {
+            g_backupLooking = true;
+            g_backupLookStartAt = g_elapsed;
+        }
+        if (g_elapsed - g_backupLookStartAt <= kBackupLookupMax) g_backupWantedAt = g_elapsed;
+    } else {
+        g_backupLooking = false;
+    }
+    const bool grace = (g_elapsed - g_backupWantedAt) <= kBackupEndDelay;
     if (grace && !g_backupEpisode) {
         g_backupEpisode = true;
         ++g_backupStarts;
@@ -8456,20 +8638,23 @@ void wantedPass(double sinceLast) {
             ++partners;
             if (f.buster) ++busters;
         }
+        char state[96];
         logf(KEROSENE_LOG_INFO,
-             "backup: wanted level %d: partner fighters (%s) engage wanted cops (radius %d m, %d partners, %d busters)",
-             wanted, roleName(), g_warBackupRadius, partners, busters);
+             "backup: wanted state (%s): partner fighters (%s) engage wanted cops (radius %d m, %d partners, %d busters)",
+             wantedStateText(state, sizeof state), roleName(), g_warBackupRadius, partners, busters);
     }
     if (!g_backupEpisode) return;
     g_backupSeconds += sinceLast;
     if (!grace) {
         g_backupEpisode = false;
-        const int released = releaseAllWantedCops("wanted cleared", true);
-        logf(KEROSENE_LOG_INFO, "backup: over after %.0f s: wanted cleared, %d wanted cops released, buster orders %d",
-             g_backupSeconds, released, g_backupBusterOrders);
+        const int released = releaseAllWantedCops("wanted/heat state cleared", true);
+        char state[96];
+        logf(KEROSENE_LOG_INFO, "backup: over after %.0f s: wanted/heat state cleared (%s), %d wanted cops released, buster orders %d",
+             g_backupSeconds, wantedStateText(state, sizeof state), released, g_backupBusterOrders);
         return;
     }
-    if (wanted <= 0 || g_truceActive) return;  // grace tail or Police truce: keep the cops, adopt/order nothing new
+    // End-delay tail, look-only hold or Police truce: keep the cops, adopt and order nothing new.
+    if (!trigger || g_truceActive) return;
     const int live = wantedCopsAlive();
     if (live >= kBackupMaxCops) return;
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
@@ -8825,6 +9010,9 @@ void recruitPass() {
 void tickWar(double dt) {
     // One road-spawn query per tick across all car jobs; the next frame tops it up.
     g_carRoadBudget.store(1);
+    // 0.5.12: one wanted_state_get per tick on the UI fiber; wantedPass, the keep-wanted-down check and the
+    // telemetry line all read this snapshot (older Kerosene: wanted_get only).
+    refreshWantedState();
     g_elapsed += dt;
     g_pollTimer += dt;
     g_retargetTimer += dt;
@@ -8926,7 +9114,17 @@ void tickWar(double dt) {
         int activeCars = 0;
         for (const CarRun& c : g_cars)
             if (c.state != CAR_EMPTY) ++activeCars;
-        const int wanted = g_api->wanted_get(g_api->context);
+        // 0.5.12: wanted stars, law wanted score and heat from the per-tick snapshot (wanted_state_get); heat
+        // prints "look" while the records are being looked for and "n/a" when unsupported or no wanted_state_get.
+        const int wanted = g_wantedSnap.wanted;
+        const int wantedScore = g_wantedSnap.score;
+        char heatText[12];
+        if (!g_wantedSnap.state || g_wantedSnap.unsupported)
+            std::snprintf(heatText, sizeof heatText, "n/a");
+        else if (g_wantedSnap.heat < 0)
+            std::snprintf(heatText, sizeof heatText, "look");
+        else
+            std::snprintf(heatText, sizeof heatText, "%d", g_wantedSnap.heat);
         // 0.5.6 police truce: active flag, living truce police, holdout fighters alive.
         const int truceOn = g_truceActive ? 1 : 0;
         const int trucePol = trucePoliceAlive();
@@ -8946,20 +9144,20 @@ void tickWar(double dt) {
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
                  "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d ambient %d, "
-                 "backup %d wanted %d cops %d busters %d, no-gun %d melee %d unarmed %d",
+                 "backup %d wanted %d score %d heat %s cops %d busters %d, no-gun %d melee %d unarmed %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier(), truceOn, trucePol,
-                 truceHold, g_truceAmbient, backupTelOn, wanted, backupTelCops, backupTelBusters, meleeTel + unarmedTel,
-                 meleeTel, unarmedTel);
+                 truceHold, g_truceAmbient, backupTelOn, wanted, wantedScore, heatText, backupTelCops, backupTelBusters,
+                 meleeTel + unarmedTel, meleeTel, unarmedTel);
         else
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
                  "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d ambient %d, "
-                 "backup %d wanted %d cops %d busters %d, no-gun %d melee %d unarmed %d",
+                 "backup %d wanted %d score %d heat %s cops %d busters %d, no-gun %d melee %d unarmed %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, truceOn, trucePol, truceHold,
-                 g_truceAmbient, backupTelOn, wanted, backupTelCops, backupTelBusters, meleeTel + unarmedTel, meleeTel,
-                 unarmedTel);
+                 g_truceAmbient, backupTelOn, wanted, wantedScore, heatText, backupTelCops, backupTelBusters,
+                 meleeTel + unarmedTel, meleeTel, unarmedTel);
         for (const AircraftRun& a : g_aircraft)
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
                  double(a.dist), a.pilotOk ? "ok" : "dead");
@@ -9595,6 +9793,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_backupTimer = 0.0;
     g_backupWantedAt = -1e9;
     g_backupEpisode = false;
+    g_backupLooking = false;
+    g_backupLookStartAt = 0.0;
+    g_wantedSnap = WantedSnapshot{};
     g_backupOrderTimer = 0.0;
     g_backupOrderCursor = 0;
     g_backupStarts = g_backupCopsAdopted = g_backupCopsKilled = g_backupCopsReleased = 0;
@@ -9731,7 +9932,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.11-dev: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.12-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -9810,7 +10011,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.11-dev");
+    std::snprintf(out->version, sizeof out->version, "0.5.12-dev");
     return KEROSENE_OK;
 }
 

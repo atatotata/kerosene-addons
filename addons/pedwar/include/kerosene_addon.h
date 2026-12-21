@@ -11,10 +11,13 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.9, minor 9) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.12, minor 12) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
- * body_shape_copy_clear). Check KEROSENE_API_HAS(api, field)
+ * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
+ * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
+ * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
+ * after wanted_state_get). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -29,7 +32,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 9u
+#define KEROSENE_ADDON_ABI_MINOR 12u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -214,6 +217,25 @@ typedef struct KeroWantedEventV1 {
     int32_t level;       /* stars now, 0 to 6 */
     int32_t was;         /* stars before */
 } KeroWantedEventV1;
+
+/* (fork ABI 1.11, minor 11) The player's wanted state, from wanted_state_get: the wanted stars, the law's wanted
+ * score and the red heat stars (Heat: the police know who you are and keep looking after the stars are gone).
+ *   wanted  PLAYER::GET_PLAYER_WANTED_LEVEL: the stars the game shows now (white, flashing, grey, hollow white
+ *           included), 0 none. The player ped is asked first, the player index as a fallback.
+ *   score   LAW::GET_WANTED_SCORE: the law's points against you now, 0 none. This can be above 0 while wanted is
+ *           still 0 (a crime reported, the suspect unknown, police on the way: hollow white stars, the state the
+ *           wanted level doesn't count yet), and while the stars are up.
+ *   heat    the highest red heat tier in the police records known now, 0..6 (up to 6; the game shows them in red
+ *           while the stars are on, solid, and as the heat drains, hollow); 0 none known; -1 heat is not known:
+ *           see flags.
+ *   flags   KEROSENE_WANTED_* below. */
+typedef struct KeroWantedStateV1 {
+    uint32_t size;
+    int32_t wanted;
+    int32_t score;
+    int32_t heat;
+    uint32_t flags;
+} KeroWantedStateV1;
 
 /* (ABI 1.3) KEROSENE_EVENT_NAMED: every string is UTF-8, NUL-terminated, valid only during the callback (copy what you
  * keep). json_get reads values out of the JSON. */
@@ -739,6 +761,27 @@ typedef struct KeroBodyCopyV1 {
     uint64_t source_model;
     char source_label[64];
 } KeroBodyCopyV1;
+
+/* One Model Changer ped catalog entry and its body-copy state (World API fork ABI 1.10, minor 10): filled by
+ * body_shape_model_info. size is sizeof(KeroBodyModelInfoV1); index is the entry's 0-based place in the filtered
+ * catalog list and total how many entries the filter matches (the same number body_shape_model_count returns; both
+ * are filled on every return once out is valid, even when index is out of range). model is the ped model key (never
+ * 0; each key is listed once). state is 1 when the game accepts the model, 0 when the catalog hasn't checked it yet
+ * (-1 rejected exists in the catalog's own state but rejected models are never enumerated: a listed entry is 0 or 1).
+ * name is the catalog's internal model name (e.g. "a_m_m_beach_00"), label its display name (peds::nameOf: the
+ * game language's name when there is one, else the catalog's), category its Model Changer category (e.g. "Ambient
+ * Male", "Addon: ..."). Text is cut to fit its array (UTF-8 character boundaries kept) and always NUL-terminated. */
+typedef struct KeroBodyModelInfoV1 {
+    uint32_t size;
+    uint32_t index;
+    uint32_t total;
+    uint32_t reserved;
+    uint64_t model;
+    int32_t state;
+    char name[64];
+    char label[96];
+    char category[64];
+} KeroBodyModelInfoV1;
 
 /* True when this Kerosene's table has the field (newer fields are missing on an older Kerosene). */
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
@@ -1421,6 +1464,96 @@ typedef struct KeroseneApiV1 {
      * adopted peds (KEROSENE_LIMIT over it). Callable from the UI fiber or a worker job; no out pointer, never waits,
      * never returns KEROSENE_LIMIT. Check KEROSENE_API_HAS(api, world_ped_limit) first. */
     int32_t(KEROSENE_CALL* world_ped_limit)(void* ctx);
+
+    /* ---- Model catalog body copy (fork ABI 1.10, minor 10): appended after world_ped_limit. ----
+     * The Model Changer's ped catalog (models::list(PEDS): Kerosene\peds.txt, its built-in copy, and active addons'
+     * added ped lines) with a body copy onto the story character from a live nearby NPC of a chosen model.
+     * Catalog semantics for body_shape_model_count and body_shape_model_info: entries are the catalog's ped models in
+     * a deterministic order: lowercased internal name, then lowercased label, then model key. Each model key is
+     * listed once (first occurrence wins), key 0 is skipped and models the game rejected (state -1) are never
+     * enumerated. filter is a null-terminated UTF-8 string: null or empty matches every model; otherwise it matches
+     * (case-insensitive substring, ASCII case folding) against the internal model name, the display label
+     * (peds::nameOf) and the category. The list is read live from the catalog on each call (a model check the game
+     * accepts or rejects while the catalog is validated changes what is listed).
+     *
+     * body_shape_model_count: UI fiber (also fine from a worker job; no waits). KEROSENE_NOT_ACTIVE when the addon is
+     * not running, checked before out_count is read or written (out_count left untouched, even null). A null
+     * out_count is KEROSENE_BAD_ARG and untouched. Otherwise *out_count is set to the number of entries the filter
+     * matches and KEROSENE_OK is returned. */
+    int32_t(KEROSENE_CALL* body_shape_model_count)(void* ctx, const char* filter, uint32_t* out_count);
+
+    /* body_shape_model_info: UI fiber (also fine from a worker job; no waits). Fills out with entry `index`
+     * (0-based, in the filter's order) of the catalog list. KEROSENE_NOT_ACTIVE is returned first, before out is
+     * read or written (out left untouched, even null or stale). Otherwise out must be non-null with out->size 0 or
+     * at least sizeof(KeroBodyModelInfoV1); a null or short out returns KEROSENE_BAD_ARG and is left untouched.
+     * From then on out is always a valid zeroed KeroBodyModelInfoV1 with out->size set and out->total (the filter's
+     * match count) and out->index filled: an index outside 0..total-1 returns KEROSENE_BAD_ARG (model 0, state 0,
+     * empty text). A valid index fills out->model, out->state, out->name, out->label and out->category and returns
+     * KEROSENE_OK. */
+    int32_t(KEROSENE_CALL* body_shape_model_info)(void* ctx, const char* filter, int32_t index, KeroBodyModelInfoV1* out);
+
+    /* body_shape_copy_from_model: UI fiber (like body_shape_copy_from_ped / _nearest; no waits, no hidden ped is
+     * spawned). Copies the absolute body-control values of the nearest live human NPC ped of model `model` within
+     * radius metres onto the story character played now (Jason or Lucia only), exactly as body_shape_copy_from_ped
+     * copies a given ped: a fresh look at that NPC's live body-control store at the moment of the call (not default
+     * or rest-pose values), clamped -0.5..1.5, controls the character's store lacks skipped, the character's own base
+     * and size kept, stored in bodyshape.ini as that character's exact copy (source_model = model, source_label =
+     * peds::nameOf(model)), replacing its body sliders. Only NPCs already standing nearby are used: you, your hidden
+     * story character, bodyguards, dead or dying peds, ragdolling peds and non-human peds are not candidates.
+     * radius 0 means the default 50 m; otherwise it must be finite and 1..100 m.
+     * Output buffer: same contract as the other copy calls: KEROSENE_NOT_ACTIVE is returned first, before out is
+     * read or written (out left untouched, even null or stale). Otherwise out must be non-null with out->size 0 or
+     * at least sizeof(KeroBodyCopyV1) (a null or short out returns KEROSENE_BAD_ARG untouched); from then on out is
+     * a valid zeroed KeroBodyCopyV1 (size = sizeof) on every return, filled on KEROSENE_OK.
+     * Return codes:
+     *  - KEROSENE_OK: copied (out filled: flags, copied > 0, clamped, skipped, source_model, source_label);
+     *  - KEROSENE_NOT_ACTIVE: the addon is not running (checked before out is read or written);
+     *  - KEROSENE_BAD_ARG: a null/short out, model 0, or radius not 0 and not finite 1..100;
+     *  - KEROSENE_UNSUPPORTED: the body-shape runtime isn't available on this game build, the model key isn't a ped
+     *    model in this build, or the player isn't the story character right now (transformed model, loading,
+     *    switching, cutscene-faded, dead);
+     *  - KEROSENE_ERROR: no live human NPC of that model is within radius, no such NPC has body controls this story
+     *    character also has (each matching ped, nearest first, is tried and one without a shared control / store is
+     *    skipped for the next), a body-shape call faulted, or a changed copy arrived within 0.25 s of the last
+     *    changed one (throttled, same as the other copy calls).
+     * Polling and failure logs behave like body_shape_copy_from_ped (an identical copy already stored is a
+     * KEROSENE_OK no-op; failure log at most once per 2 s; no notification). Calling it again after moving closer to
+     * an NPC of the model copies that NPC's current values. */
+    int32_t(KEROSENE_CALL* body_shape_copy_from_model)(void* ctx, uint64_t model, float radius, KeroBodyCopyV1* out);
+
+    /* wanted_state_get (fork ABI 1.11, minor 11): appended after body_shape_copy_from_model. UI fiber or a worker job
+     * (no waits, never blocks; a worker job gets the last state the UI fiber read, at most a frame or two old).
+     * Returns the player's wanted state in KeroWantedStateV1: `wanted` (stars, PLAYER::GET_PLAYER_WANTED_LEVEL),
+     * `score` (LAW::GET_WANTED_SCORE), `heat` (the red heat stars from Kerosene's police records) and `flags`.
+     * Out contract as body_shape_copy_*: KEROSENE_NOT_ACTIVE is returned first, before out is read or written (out
+     * left untouched, even null or stale). Otherwise out must be non-null with out->size 0 or at least
+     * sizeof(KeroWantedStateV1); a null or short out returns KEROSENE_BAD_ARG and is left untouched. From then on
+     * out is zeroed, out->size set to sizeof(KeroWantedStateV1) and all fields filled, returning KEROSENE_OK.
+     * Heat look on demand: while an addon keeps calling this, Kerosene looks for the police records on its own (the
+     * same low-priority search of the pages in memory as Clear Heat, on its own thread): every few seconds while
+     * wanted or score is above 0 and for a few seconds after they drop to 0 (the records appear as the stars turn
+     * red), and stops when the addon stops calling or there is nothing to find. The call itself never waits: while
+     * the records are not known yet heat is -1 with KEROSENE_WANTED_HEAT_LOOKING. Once the records are known heat is
+     * read live on every call (0 when the heat has ended). On a game build without heat support (not 1.0.2.1) heat
+     * is -1 with KEROSENE_WANTED_HEAT_UNSUPPORTED and no look is started. */
+    int32_t(KEROSENE_CALL* wanted_state_get)(void* ctx, KeroWantedStateV1* out);
+
+    /* spawn_vehicle_crew_model (fork ABI 1.12, minor 12): appended after wanted_state_get. Worker: like
+     * spawn_vehicle_crew, but every crew ped uses `crew_model` (a model key, not a category) instead of the
+     * category's model; 0/unknown is KEROSENE_BAD_ARG. Same caps, checks, outputs and ownership. */
+    int32_t(KEROSENE_CALL* spawn_vehicle_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading,
+                                                     int32_t crew, uint64_t crew_model, KeroHandle* out_vehicle,
+                                                     KeroHandle* out_peds, int32_t peds_cap);
+    /* Worker: like spawn_air_crew, but every crew ped uses `crew_model` (a model key, not a category) instead of the
+     * category's model; 0/unknown is KEROSENE_BAD_ARG. Same caps, checks, outputs and ownership. */
+    int32_t(KEROSENE_CALL* spawn_air_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading, int32_t crew,
+                                                 uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                                 int32_t peds_cap);
+    /* Worker: like spawn_boat_crew, but every crew ped uses `crew_model` (a model key, not a category) instead of the
+     * category's model; 0/unknown is KEROSENE_BAD_ARG. Same caps, checks, outputs and ownership. */
+    int32_t(KEROSENE_CALL* spawn_boat_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                                                  uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                                  uint32_t peds_cap);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
@@ -1458,6 +1591,14 @@ enum {
     KEROSENE_BODYCOPY_READY = 2,        /* the player is the story character now and can be copied onto */
     KEROSENE_BODYCOPY_ACTIVE = 4,       /* an exact body copy is stored for the story character */
     KEROSENE_BODYCOPY_EXACT = 8         /* ... and it is stored as exact absolute control targets */
+};
+
+/* Flags for KeroWantedStateV1.flags (fork ABI 1.11, minor 11). With neither set, heat is known (0..6).
+ * KEROSENE_WANTED_HEAT_LOOKING: the heat records are not known yet; a look is under way or comes next (heat -1).
+ * KEROSENE_WANTED_HEAT_UNSUPPORTED: heat is not available on this game build (heat -1; no look is started). */
+enum {
+    KEROSENE_WANTED_HEAT_LOOKING = 1,     /* looking for the police records now (heat is -1 until they're known) */
+    KEROSENE_WANTED_HEAT_UNSUPPORTED = 2  /* game build without heat support (heat is -1) */
 };
 
 
