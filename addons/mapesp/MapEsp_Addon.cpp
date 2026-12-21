@@ -17,6 +17,11 @@
 // Everything is off by default. The scan is a bounded 2D loop over the loaded markers every 500 ms, split into
 // ~0.3 ms slices; it never walks game memory. Loading and the 5 s candidate-file sweep run on post_job workers (no
 // natives there). Ground height is not asked for: the player's Z + 1 m is used, so no risky native call is needed.
+//
+// Auto-Collect (off by default): nearby collectible markers are given to the player's inventory through World API 1.4's
+// item_give, called on a post_job worker only. That API entry point exists only in the custom Kerosene fork; on stock
+// Kerosene 0.13.1 the addon still loads (it keeps reporting ABI 1.1) and the option is inert. Item hashes come from
+// collect_items.inc (generated from the fork's data/items.txt by tools/gen_collect_items.py).
 #define NOMINMAX
 #include "kerosene_addon.h"
 
@@ -36,9 +41,12 @@
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 namespace {
+
+#include "collect_items.inc"
 
 const KeroseneApiV1* g_api = nullptr;
 
@@ -92,6 +100,9 @@ struct Settings {
     int blipRange = 1000;
     int blipStyle[G_COUNT] = {BS_OBJECTIVE, BS_COMPANION, BS_INVESTIGATION, BS_ACTIVITY, BS_FRIENDLY};
     bool bigBlips = false;
+    // Auto-collect: gives nearby collectible markers to the inventory through World API 1.4 item_give. Off by default.
+    bool autoCollect = false;
+    int collectRadius = 8;
 };
 Settings S;
 
@@ -388,6 +399,10 @@ struct Marker {
     float x = 0, y = 0;
     int group = G_OTHER;
     std::string base;  // "type: name", shortened once
+    // Collectible markers only (empty otherwise): kind field, name field and a stable key for auto-collect.
+    std::string kind;
+    std::string name;
+    uint64_t key = 0;
 };
 
 std::mutex g_mu;
@@ -456,6 +471,77 @@ std::vector<std::string> splitBar(const std::string& line) {
     return f;
 }
 
+// ---- auto-collect: collectible kind -> item pool, stable marker keys, collected state ---------
+// The pools live in collect_items.inc (generated from Kerosene's data/items.txt by tools/gen_collect_items.py).
+struct Collectible {
+    float x = 0, y = 0;
+    uint64_t key = 0;    // FNV-1a 64 of kind|raw x|raw y|name: stable across sessions and marker file edits
+    uint32_t item = 0;   // item hash given for this marker: pool[key % pool.count]
+    const char* pool = "";
+    std::string name;    // for the log line
+    bool collected = false;
+};
+
+std::mutex g_acMu;                           // guards g_acCollected
+std::unordered_set<uint64_t> g_acCollected;  // keys collected this session and loaded from collect_state.txt
+std::shared_ptr<std::vector<Collectible>> g_collect;  // guarded by g_mu, like g_markers
+
+uint64_t acFnv(uint64_t h, const char* s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<unsigned char>(s[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+uint64_t collectKey(const std::string& kind, const std::string& rawX, const std::string& rawY, const std::string& name) {
+    const std::string ax = trim(rawX), ay = trim(rawY);
+    uint64_t h = 14695981039346656037ull;
+    h = acFnv(h, kind.data(), kind.size());
+    h = acFnv(h, "|", 1);
+    h = acFnv(h, ax.data(), ax.size());
+    h = acFnv(h, "|", 1);
+    h = acFnv(h, ay.data(), ay.size());
+    h = acFnv(h, "|", 1);
+    return acFnv(h, name.data(), name.size());
+}
+
+const CollectPool* poolForKind(const std::string& kind) {
+    const size_t n = sizeof(kCollectPools) / sizeof(kCollectPools[0]);
+    for (size_t i = 0; i + 1 < n; ++i)
+        if (kind == kCollectPools[i].kind) return &kCollectPools[i];
+    return &kCollectPools[n - 1];  // kind "": the fallback pool for unknown kinds
+}
+
+std::vector<Collectible> buildCollectibles(const std::vector<Marker>& markers) {
+    std::vector<Collectible> out;
+    std::lock_guard<std::mutex> lock(g_acMu);
+    out.reserve(markers.size());
+    for (const Marker& m : markers) {
+        if (m.group != G_COLLECTIBLE) continue;
+        const CollectPool* p = poolForKind(m.kind);
+        if (!p || !p->items || p->count == 0) continue;
+        Collectible c;
+        c.x = m.x;
+        c.y = m.y;
+        c.key = m.key;
+        c.item = p->items[m.key % p->count];
+        if (!c.item) continue;
+        c.pool = p->kind[0] ? p->kind : "any";
+        c.name = m.name.empty() ? m.base : m.name;
+        c.collected = g_acCollected.count(m.key) != 0;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::shared_ptr<std::vector<Collectible>> snapshotCollect() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_collect;
+}
+
+std::wstring collectStateFile() { return g_dir + L"collect_state.txt"; }
+
 bool parseFile(const std::wstring& path, std::vector<Marker>& out, int* bad) {
     out.clear();
     *bad = 0;
@@ -487,6 +573,11 @@ bool parseFile(const std::wstring& path, std::vector<Marker>& out, int* bad) {
         m.group = group;
         const std::string joined = name.empty() ? type : type.empty() ? name : type + ": " + name;
         m.base = utf8Prefix(joined, kLabelChars);
+        if (group == G_COLLECTIBLE) {
+            m.kind = trim(f[1]);
+            m.name = name;
+            m.key = collectKey(m.kind, f[2], f[3], name);
+        }
         out.push_back(std::move(m));
     }
     return true;
@@ -553,9 +644,14 @@ void runLoad() {
         }
     }
 
+    std::shared_ptr<std::vector<Collectible>> collect;
+    if (source != 2) collect = std::make_shared<std::vector<Collectible>>(buildCollectibles(out));
+    else collect = std::make_shared<std::vector<Collectible>>();
+
     {
         std::lock_guard<std::mutex> lock(g_mu);
         g_markers = std::make_shared<std::vector<Marker>>(std::move(out));
+        g_collect = collect;
         g_count.store(g_markers->size());
         g_sig.store(sig);
         g_source.store(source);
@@ -760,6 +856,163 @@ void blipsWrite() {
         writeFileRaw(blipFile(), *heap);
         delete heap;
     }
+}
+
+// ---- auto-collect: persistence, the give job and the UI-side sweep ----------------------------
+constexpr double kAcSweepEvery = 0.25;  // seconds between proximity sweeps
+constexpr double kAcRetry = 5.0;        // global retry backoff after a failed item_give
+
+std::atomic<bool> g_acSupported{false};  // host has item_give (World API 1.4)
+std::atomic<bool> g_acBusy{false};       // one item_give job in flight
+std::atomic<bool> g_acHasResult{false};
+std::atomic<int32_t> g_acJobResult{KEROSENE_ERROR};
+std::atomic<uint32_t> g_acJobItem{0};
+std::atomic<uint64_t> g_acJobKey{0};
+std::atomic<const char*> g_acJobPool{""};
+std::string g_acJobName;                 // written by the tick before the job starts, read after it ends
+std::atomic<bool> g_acForce{false};      // "Collect nearby now": next sweep ignores throttle and backoff
+double g_acNextSweep = 0;
+double g_acBackoffUntil = 0;
+int32_t g_acLastFail = 0;
+
+const char* acResultName(int32_t r) {
+    switch (r) {
+        case KEROSENE_NOT_IN_JOB: return "KEROSENE_NOT_IN_JOB";
+        case KEROSENE_BAD_ARG: return "KEROSENE_BAD_ARG";
+        case KEROSENE_ERROR: return "KEROSENE_ERROR";
+        case KEROSENE_NOT_ACTIVE: return "KEROSENE_NOT_ACTIVE";
+        default: return "error";
+    }
+}
+
+void loadCollectState() {
+    std::ifstream in(collectStateFile(), std::ios::binary);
+    if (!in) return;  // no saved state: start empty (in-memory only until the first save)
+    std::unordered_set<uint64_t> keys;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(line.c_str(), &end, 16);
+        if (end != line.c_str() && (*end == '\0' || *end == ' ' || *end == '\t')) keys.insert(uint64_t(v));
+    }
+    std::lock_guard<std::mutex> lock(g_acMu);
+    g_acCollected.clear();
+    for (uint64_t k : keys) g_acCollected.insert(k);
+}
+
+void writeCollectFileThunk(void* user) {
+    std::unique_ptr<std::string> text(static_cast<std::string*>(user));
+    writeFileRaw(collectStateFile(), *text);
+}
+
+void autoCollectSave() {
+    std::string t = "# Map ESP auto-collect state: one hex FNV-1a 64 key per collected collectible (kind|x|y|name)\n";
+    char buf[32];
+    {
+        std::lock_guard<std::mutex> lock(g_acMu);
+        std::vector<uint64_t> keys(g_acCollected.begin(), g_acCollected.end());
+        std::sort(keys.begin(), keys.end());
+        for (uint64_t k : keys) {
+            std::snprintf(buf, sizeof buf, "%016llX\n", static_cast<unsigned long long>(k));
+            t += buf;
+        }
+    }
+    std::string* heap = new std::string(std::move(t));
+    if (g_api->post_job(g_api->context, "MapEsp collect state", writeCollectFileThunk, heap) != KEROSENE_OK) {
+        writeFileRaw(collectStateFile(), *heap);
+        delete heap;
+    }
+}
+
+// Worker (post_job): the only place item_give may be called from. One call, result left for the tick.
+void autoCollectJob(void*) {
+    const KeroseneApiV1* api = g_api;
+    int32_t r = KEROSENE_ERROR;
+    if (api && KEROSENE_API_HAS(api, item_give)) r = api->item_give(api->context, g_acJobItem.load(), 1);
+    g_acJobResult.store(r);
+    g_acHasResult.store(true);
+    g_acBusy.store(false);
+}
+
+void autoCollectStep(std::vector<Collectible>& list, const Vector3& at, double now) {
+    if (!g_acBusy.load() && g_acHasResult.exchange(false)) {
+        const int32_t r = g_acJobResult.load();
+        if (r == KEROSENE_OK) {
+            const uint64_t key = g_acJobKey.load();
+            for (Collectible& c : list)
+                if (c.key == key) c.collected = true;
+            {
+                std::lock_guard<std::mutex> lock(g_acMu);
+                g_acCollected.insert(key);
+            }
+            g_acLastFail = 0;
+            if (g_api) {
+                char buf[384];
+                std::snprintf(buf, sizeof buf, "mapesp: auto-collect %s -> item 0x%08X (%s)", g_acJobName.c_str(),
+                              static_cast<unsigned>(g_acJobItem.load()), g_acJobPool.load());
+                g_api->log(g_api->context, KEROSENE_LOG_INFO, buf);
+            }
+            autoCollectSave();
+        } else {
+            g_acBackoffUntil = now + kAcRetry;
+            if (g_acLastFail != r) {
+                g_acLastFail = r;
+                if (g_api) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "mapesp: auto-collect item_give failed (%s); retrying in %.0f s", acResultName(r), kAcRetry);
+                    g_api->log(g_api->context, KEROSENE_LOG_WARNING, buf);
+                }
+            }
+        }
+    }
+    if (g_acBusy.load()) return;
+    const bool force = g_acForce.exchange(false);
+    if (!force && (now < g_acNextSweep || now < g_acBackoffUntil)) return;
+    g_acNextSweep = now + kAcSweepEvery;
+    const float radius = float(S.collectRadius > 0 ? S.collectRadius : 8);
+    const float r2 = radius * radius;
+    const Collectible* best = nullptr;
+    float bestD2 = r2;
+    for (const Collectible& c : list) {
+        if (c.collected) continue;
+        const float dx = c.x - at.x, dy = c.y - at.y;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 <= r2 && (!best || d2 < bestD2)) {
+            best = &c;
+            bestD2 = d2;
+        }
+    }
+    if (!best || !g_api) return;
+    g_acJobItem.store(best->item);
+    g_acJobKey.store(best->key);
+    g_acJobPool.store(best->pool);
+    g_acJobName = best->name;
+    g_acBusy.store(true);
+    if (g_api->post_job(g_api->context, "MapEsp auto-collect", autoCollectJob, nullptr) != KEROSENE_OK) {
+        g_acBusy.store(false);
+        g_acBackoffUntil = now + kAcRetry;
+        if (g_acLastFail != -1) {
+            g_acLastFail = -1;
+            if (g_api) g_api->log(g_api->context, KEROSENE_LOG_WARNING, "mapesp: auto-collect could not post the item_give job; retrying in 5 s");
+        }
+    }
+}
+
+// Called from the tick. at == nullptr on the paths that do not fetch the player position yet (display off).
+void autoCollectTick(double now, const Vector3* at) {
+    if (!S.autoCollect || !g_acSupported.load()) return;
+    auto list = snapshotCollect();
+    if (!list || list->empty()) return;
+    Vector3 pos{};
+    if (at) {
+        pos = *at;
+    } else {
+        const Entity me = playerPed();
+        if (!me.valid() || !entityCoords(me, &pos)) return;
+    }
+    autoCollectStep(*list, pos, now);  // the tick is the only writer of the published snapshot's collected flags
 }
 
 // A hot reload unloads the copy that made the blips without removing them: take away what the last copy of this game
@@ -1084,12 +1337,71 @@ void onEffectsOff(void*, const KeroEventV1*) {
     g_scan.data.reset();
 }
 
+// Auto-collect callbacks. The toggle log line fires only when the value really changes, so the saved value replayed at startup
+// logs once and stock hosts say why the option stays inert.
+void onAutoCollectToggle(void* user, int32_t v) {
+    bool& dst = *static_cast<bool*>(user);
+    const bool now = v != 0;
+    if (dst == now) return;
+    dst = now;
+    if (!g_api) return;
+    if (!now) {
+        g_acForce.store(false);
+        g_api->log(g_api->context, KEROSENE_LOG_INFO, "mapesp: auto-collect off");
+    } else if (!g_acSupported.load()) {
+        g_api->log(g_api->context, KEROSENE_LOG_WARNING,
+                   "mapesp: auto-collect on, but this Kerosene has no World API 1.4 (item_give); it stays inert");
+    } else {
+        g_api->log(g_api->context, KEROSENE_LOG_INFO, "mapesp: auto-collect on");
+    }
+}
+
+void onCollectNow(void*) {
+    if (!g_api) return;
+    if (!S.autoCollect) {
+        g_api->log(g_api->context, KEROSENE_LOG_INFO, "mapesp: auto-collect is off; turn Auto-collect collectibles on first");
+        return;
+    }
+    if (!g_acSupported.load()) {
+        g_api->log(g_api->context, KEROSENE_LOG_WARNING, "mapesp: auto-collect needs Kerosene World API 1.4 (item_give); not available on this host");
+        return;
+    }
+    g_acForce.store(true);  // one sweep on the next tick, ignoring the throttle and backoff
+}
+
+void acStatusText(void*, char* out, uint32_t capacity) {
+    if (!g_acSupported.load()) {
+        std::snprintf(out, capacity, "needs Kerosene World API 1.4 (item_give)");
+        return;
+    }
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_acMu);
+        n = g_acCollected.size();
+    }
+    auto list = snapshotCollect();
+    const size_t total = list ? list->size() : 0;
+    if (!S.autoCollect) std::snprintf(out, capacity, "Off, %zu collected", n);
+    else if (total) std::snprintf(out, capacity, "On, %zu of %zu collected", n, total);
+    else std::snprintf(out, capacity, "On, %zu collected (waiting for markers)", n);
+}
+
+void acCountText(void*, char* out, uint32_t capacity) {
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_acMu);
+        n = g_acCollected.size();
+    }
+    std::snprintf(out, capacity, "%zu", n);
+}
+
 void buildMenus(const KeroseneApiV1* api) {
     void* c = api->context;
     const KeroMenu main = api->menu_create(c, "Map ESP");
     const KeroMenu cat = api->menu_create(c, "Categories");
     const KeroMenu scr = api->menu_create(c, "On Screen");
     const KeroMenu rad = api->menu_create(c, "Radar & Pause Map");
+    const KeroMenu ac = api->menu_create(c, "Auto-Collect");
 
     g_itEnabled = api->add_toggle(c, main, "Map ESP", "Static world markers around you, from this addon's mapmarkers.txt.",
                                   S.enabled ? 1 : 0, onBool, &S.enabled);
@@ -1098,6 +1410,7 @@ void buildMenus(const KeroseneApiV1* api) {
     api->add_link(c, main, "Categories", "Loot, collectible, weapon, activity and other marker groups.", cat);
     api->add_link(c, main, "On Screen", "3D markers: range, count, distance, arrows, style and opacity.", scr);
     api->add_link(c, main, "Radar & Pause Map", "The game's own minimap and pause-map blips.", rad);
+    api->add_link(c, main, "Auto-Collect", "Give nearby collectible markers to your inventory (needs World API 1.4).", ac);
 
     for (int i = 0; i < G_COUNT; ++i) {
         char desc[96];
@@ -1137,6 +1450,20 @@ void buildMenus(const KeroseneApiV1* api) {
     saved(g_itBigBlips);
     api->add_action(c, rad, "Test blip styles (pause map)",
                     "Place one blip of each style 15 m apart; press again to remove. Logged with coordinates.", onTest, nullptr);
+
+    // Auto-Collect: uses all collectible markers from the loaded map data, whatever the display toggles say.
+    api->add_info(c, ac, "Status", "Auto-collect needs Kerosene 0.13.1 with World API 1.4 (item_give); on stock hosts it stays inert.",
+                  acStatusText, nullptr);
+    saved(api->add_toggle(c, ac, "Auto-collect collectibles",
+                          "Give each collectible marker within Collect radius to your inventory once (1 item per marker, "
+                          "saved in collect_state.txt). Needs Kerosene World API 1.4 (item_give).",
+                          S.autoCollect ? 1 : 0, onAutoCollectToggle, &S.autoCollect));
+    saved(api->add_int(c, ac, "Collect radius", "Collectible markers this close to you (2D) are collected. Default 8 m.",
+                       S.collectRadius, 3, 25, 1, "%d m", onInt, &S.collectRadius));
+    api->add_info(c, ac, "Collectibles collected", "Collectible markers already given to the inventory (in this file's marker set).",
+                  acCountText, nullptr);
+    api->add_action(c, ac, "Collect nearby now", "Run one collection sweep right away; needs Auto-collect collectibles on.",
+                    onCollectNow, nullptr);
 }
 
 // ---- tick --------------------------------------------------------------------------------------
@@ -1180,15 +1507,18 @@ void onTick(void*, double dt) {
             g_scan.data.reset();
         }
         blipsClear();
+        autoCollectTick(now, nullptr);
         return;
     }
     if (!meValid) {
         blipsClear();
+        autoCollectTick(now, nullptr);
         return;
     }
     Vector3 pos{};
     if (!entityCoords(me, &pos)) {
         blipsClear();
+        autoCollectTick(now, nullptr);
         return;
     }
 
@@ -1199,6 +1529,7 @@ void onTick(void*, double dt) {
     auto data = snapshot();
     if (!data || data->empty()) {
         blipsClear();
+        autoCollectTick(now, &pos);
         return;
     }
     if (!g_scan.active && now >= g_nextScan) beginScan(data, pos);
@@ -1220,6 +1551,9 @@ void onTick(void*, double dt) {
     }
 
     if (!clean && S.screen) drawMarkers(pos);
+
+    // Auto-collect is independent of the display toggles and of clean mode: it never draws anything.
+    autoCollectTick(now, &pos);
 
     const double ms = qpcMs() - t0;
     g_tickSum += ms;
@@ -1274,6 +1608,16 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     g_api = api;
     g_hasSaved = KEROSENE_API_HAS(api, item_set_saved) != 0;
 
+    // Auto-collect: only when the host's API struct actually reaches item_give (World API 1.4). Everything else stays inert.
+    g_acSupported.store(KEROSENE_API_HAS(api, item_give) != 0);
+    g_acBusy.store(false);
+    g_acHasResult.store(false);
+    g_acForce.store(false);
+    g_acJobResult.store(KEROSENE_ERROR);
+    g_acNextSweep = 0;
+    g_acBackoffUntil = 0;
+    g_acLastFail = 0;
+
     char dir[520];
     if (api->get_data_dir(api->context, dir, sizeof dir) != KEROSENE_OK) return KEROSENE_ERROR;
     fromUtf8(dir, &g_dir);
@@ -1286,6 +1630,12 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     if (cut != std::wstring::npos) addonsRoot.erase(cut + 1);
     g_contribPath = addonsRoot + L"io.github.atatotata.mapcontrib\\mapmarkers.txt";
 
+    loadCollectState();
+
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        g_collect.reset();
+    }
     g_shown.clear();
     g_scan.active = false;
     g_scan.cands.clear();
@@ -1300,7 +1650,12 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     if (KEROSENE_API_HAS(api, subscribe)) api->subscribe(api->context, KEROSENE_EVENT_EFFECTS_OFF, onEffectsOff, nullptr);
 
     postLoad("MapEsp marker load");
-    if (g_api) g_api->log(g_api->context, KEROSENE_LOG_INFO, "Map ESP addon ready");
+    if (g_api) {
+        if (!g_acSupported.load())
+            g_api->log(g_api->context, KEROSENE_LOG_INFO,
+                       "mapesp: auto-collect needs Kerosene World API 1.4 (item_give); the option stays inert on this host");
+        g_api->log(g_api->context, KEROSENE_LOG_INFO, "Map ESP addon ready");
+    }
     return KEROSENE_OK;
 }
 
@@ -1316,6 +1671,11 @@ KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown(void) {
     g_scan.active = false;
     g_scan.cands.clear();
     g_scan.data.reset();
+    g_acForce.store(false);
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        g_collect.reset();
+    }
     g_api = nullptr;
 }
 }  // extern "C"

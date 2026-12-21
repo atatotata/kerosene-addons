@@ -11,6 +11,22 @@
   and re-packaged as v0.1.0 locally (not published). Game build target is
   unchanged (1.0.2.1, build 1794606036).
 
+- Added **Auto-Collect** (Map ESP -> Auto-Collect subpage, default off):
+  gives nearby `collectible` markers to the inventory through World API 1.4
+  `item_give` (worker-fiber only, one job in flight, 250 ms sweep, 5 s
+  backoff, 1 item per marker), with a collect radius (default 8 m, 3..25),
+  collected counter, "Collect nearby now" action and persistent
+  `collect_state.txt` keyed by a stable FNV-1a 64 of `kind|x|y|name`.
+  Kind-to-item pools come from the fork's `data/items.txt` via
+  `tools/gen_collect_items.py` -> `include/collect_items.inc`.
+- Re-vendored `include/kerosene_addon.h` from the Kerosene World API 1.4
+  fork (appends `item_give` at the end of `KeroseneApiV1`; header's
+  `KEROSENE_ADDON_ABI_MINOR` is 4). The addon still exports ABI minor 1
+  and gates every use of `item_give` with `KEROSENE_API_HAS`, so stock
+  Kerosene 0.13.1 loads it and the auto-collect option stays inert (status
+  row and one log line say it needs World API 1.4).
+- Auto-collect is untested in game. Version stays 0.1.0.
+
 ## 0.1.0 - 2026-12-12
 
 - First public pre-release of Map ESP as a standalone Kerosene addon (ABI 1.1).
