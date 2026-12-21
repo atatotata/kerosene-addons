@@ -40,7 +40,7 @@ $dist = Join-Path $root 'dist'
 
 # The version is the "x.y.z" string passed to snprintf for addon_info.version.
 $version = $null
-$m = Select-String -LiteralPath $source -Pattern 'snprintf\s*\([^)]*version[^;]*"([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1
+$m = Select-String -LiteralPath $source -Pattern 'snprintf\s*\([^)]*version[^;]*"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value }
 if (-not $version) {
     throw "Could not read the version string from $source"
