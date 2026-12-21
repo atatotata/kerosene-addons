@@ -11,26 +11,30 @@ repository.
 - Licence: MIT. The full notice is also appended to `LICENSE`.
 - Vendored material:
   - `include/kerosene_addon.h` is the addon API header of the Kerosene fork
-    with the World API (`kerosene-worldapi`, ABI 1.5 in that fork). Its stock
-    part is the Kerosene 0.13.1-alpha addon API header (ABI 1.2 table) by
-    NaVAWU (https://github.com/NaVAWU), from Kerosene pull request #30 (1.2
-    spawning by Kyuhl, pull request #102); the fork's World API fields are
-    appended after it. This addon reports addon ABI 1.1 and only expects the
-    `world_timers_reset` field (ABI minor 5), feature-detected at run time.
+    with the World API (`kerosene-worldapi`, branch `feature/world-api-0.14.2`,
+    ABI 1.6 in that fork), byte-copied from that fork. Its stock part is the
+    Kerosene 0.14.2-alpha addon API header (ABI 1.3 table; 1.0 to 1.2 kept
+    first) by NaVAWU (https://github.com/NaVAWU), from Kerosene pull request
+    #30 (1.2 spawning by Kyuhl, pull request #102); the fork's World API
+    fields are appended after it, `world_timers_reset` last. This addon
+    reports addon ABI 1.1 and only expects the `world_timers_reset` field
+    (fork ABI minor 6), feature-detected at run time with `KEROSENE_API_HAS`.
   - `src/worldtimers_addon.cpp` is original code written against that public
     header; it calls no game native and includes no Kerosene source.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
-- Upstream: https://github.com/0x000NULL/vicehook, built from the
-  `larp-support` branch (https://github.com/ACDevkit/vicehook/tree/larp-support).
+- Upstream: https://github.com/0x000NULL/vicehook. Re-vendored from Kerosene
+  tag `v0.14.2-alpha`, `sdk/vicehook` (the official ViceHook release 0.28.1;
+  see `third_party/vicehook/VERSION`).
 - Licence: MIT for ViceHook's own code, copyright (c) 2026 Ethan Aldrich.
   The full licence is in `third_party/vicehook/LICENSE`.
 - Vendored files: `third_party/vicehook/inc/main.h`, `inc/nativecaller.h`,
-  `inc/natives.h`, `inc/types.h` and `ViceHook.def`. `build.bat` generates
-  `ViceHook.lib` from that `.def` when building. The addon makes no native
-  calls and imports no ViceHook functions; the SDK ships so the build works
-  the same way as Kerosene's other addons and links cleanly.
+  `inc/natives.h`, `inc/types.h`, `ViceHook.def`, `VERSION`, `LICENSE` and
+  `NOTICE.md`. `build.bat` generates `ViceHook.lib` from that `.def` when
+  building. The addon makes no native calls and imports no ViceHook functions;
+  the SDK ships so the build works the same way as Kerosene's other addons and
+  links cleanly.
 - `inc/natives.h` is generated from the GTA VI NativeDB from ScriptHook VI
   (https://github.com/modpapi/scripthook-vi, commit `505c54a`), licensed
   CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Names, ids,

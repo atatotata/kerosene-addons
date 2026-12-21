@@ -87,12 +87,15 @@ fills in the timer table; this addon then works unchanged.
 
 Requirements
 ------------
-- Kerosene 0.13.1-alpha or newer, with ViceHook, to load the addon (it reports
-  addon ABI 1.1).
-- The reset actions need the custom Kerosene fork with World API 1.5
-  (world_timers_reset). On stock Kerosene 0.13.1 the addon loads, the page is
-  there, and the Status row says "Needs Kerosene World API 1.5
-  (world_timers_reset)"; the actions only report that and do nothing.
+- Kerosene 0.14.2-alpha or newer, with ViceHook (0.28.1 as vendored), to load
+  the addon (it reports addon ABI 1.1).
+- The reset actions need the custom Kerosene fork with World API 1.6
+  (world_timers_reset; fork ABI minor 6, rebased on upstream 0.14.2-alpha). On
+  stock Kerosene 0.14.2-alpha the addon loads, the page is there, and the
+  Status row says "Needs Kerosene World API 1.6 (world_timers_reset)"; the
+  actions only report that and do nothing. (The stock 0.14.2-alpha table is
+  addon ABI minor 3 and ends before the fork's World API fields, so
+  KEROSENE_API_HAS(api, world_timers_reset) is false there.)
 - Made against GTA VI build 1.0.2.1 (build 1794606036). Other builds are
   refused by the backend (nothing is read or written).
 

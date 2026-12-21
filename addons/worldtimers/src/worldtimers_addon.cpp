@@ -4,7 +4,7 @@
 //   - vendor restock timers,
 //   - or all of them ("Reset All Open-World Timers").
 //
-// The work happens in Kerosene's World API call `world_timers_reset` (ABI minor 5, appended after `item_give`), which
+// The work happens in Kerosene's World API call `world_timers_reset` (fork World API 1.6, ABI minor 6, appended after `item_give`), which
 // this addon reaches through the public addon API only. The addon itself is one translation unit: no native calls,
 // no game addresses, nothing runs on its own (every row is a manual action, one post_job worker job at a time).
 //
@@ -15,12 +15,12 @@
 // addon then works unchanged.
 //
 // Hosts:
-//   - custom Kerosene fork with World API 1.5 (KEROSENE_ADDON_ABI_MINOR 5): the call exists, actions are posted to
+//   - custom Kerosene fork with World API 1.6 (KEROSENE_ADDON_ABI_MINOR 6): the call exists, actions are posted to
 //     the worker fiber and their result is shown in the Status row, a notification and a throttled log line.
-//   - stock Kerosene 0.13.1 or an older fork: this addon reports addon ABI 1.1 (the oldest table it needs:
+//   - stock Kerosene (0.14.2-alpha and other upstream builds: addon ABI minor 3) or an older fork: this addon reports addon ABI 1.1 (the oldest table it needs:
 //     menu_create, add_info, add_action, post_job, register_tick, notify, log), so it still loads there; the
 //     `world_timers_reset` field is missing, KEROSENE_API_HAS(api, world_timers_reset) is false, and every action
-//     only says it needs Kerosene World API 1.5. The pointer is never touched on such a host.
+//     only says it needs Kerosene World API 1.6. The pointer is never touched on such a host.
 #include "kerosene_addon.h"
 
 #include <atomic>
@@ -36,7 +36,7 @@ constexpr const char* kAddonId = "io.github.atatotata.worldtimers";
 constexpr const char* kAddonName = "World Timers";
 constexpr const char* kAddonVersion = "0.1.0";
 
-// The mask bits of world_timers_reset (fixed by World API 1.5).
+// The mask bits of world_timers_reset (fixed by the fork World API 1.5; unchanged in 1.6).
 constexpr uint32_t kHideouts = 1u;  // gang hideout respawn timers
 constexpr uint32_t kFences = 2u;    // vehicle-fence sale cooldown + daily cap
 constexpr uint32_t kVendors = 4u;   // vendor restock timers
@@ -46,7 +46,7 @@ constexpr uint32_t kAll = kHideouts | kFences | kVendors;
 enum class State { kPending, kUnmapped, kDone, kFailed };
 
 const KeroseneApiV1* g_api = nullptr;  // the host's table; nullptr once shut down
-bool g_supported = false;              // the host's table has world_timers_reset (World API 1.5)
+bool g_supported = false;              // the host's table has world_timers_reset (fork World API 1.6)
 
 // Shared with the worker job (post_job). At most one job is in flight: g_busy stays true from the click until the
 // tick has shown the job's result.
@@ -83,7 +83,7 @@ void KEROSENE_CALL resetJob(void*) {
     const KeroseneApiV1* api = g_api;
     const uint32_t mask = g_jobMask.load();
     int32_t r = -KEROSENE_ERROR;
-    // KEROSENE_API_HAS is the gate: on a host without the World API 1.5 field (stock 0.13.1) the pointer is never
+    // KEROSENE_API_HAS is the gate: on a host without the field (stock 0.14.2-alpha, ABI minor 3) the pointer is never
     // touched. post_job is only reached when init found the field, so the check is true here on supported hosts.
     if (api && KEROSENE_API_HAS(api, world_timers_reset)) r = api->world_timers_reset(api->context, mask);
     g_jobResult.store(r);
@@ -97,7 +97,7 @@ void startAction(const char* action, uint32_t mask) {
     char buf[256];
     if (!g_supported) {
         std::snprintf(buf, sizeof buf,
-                      "World Timers: %s: needs Kerosene World API 1.5 (world_timers_reset); not available on this host",
+                      "World Timers: %s: needs Kerosene World API 1.6 (world_timers_reset); not available on this host",
                       action);
         g_api->notify(g_api->context, buf);
         logLine(KEROSENE_LOG_WARNING, buf);
@@ -189,7 +189,7 @@ void KEROSENE_CALL statusText(void*, char* out, uint32_t capacity) {
     if (!g_api) {
         std::snprintf(buf, sizeof buf, "Addon not active");
     } else if (!g_supported) {
-        std::snprintf(buf, sizeof buf, "Needs Kerosene World API 1.5 (world_timers_reset)");
+        std::snprintf(buf, sizeof buf, "Needs Kerosene World API 1.6 (world_timers_reset)");
     } else {
         switch (g_state) {
         case State::kPending: std::snprintf(buf, sizeof buf, "Actions available; timer map pending"); break;
@@ -229,8 +229,8 @@ extern "C" {
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* out) {
     if (!out) return KEROSENE_BAD_ARG;
     // Deliberately ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the header (5 in the World API fork): this addon's
-    // own rows use no newer table field, and reporting 1.1 keeps it loadable on stock Kerosene 0.13.1 and older.
-    // The World API 1.5 field it wants is feature-detected with KEROSENE_API_HAS in init and the job.
+    // own rows use no newer table field, and reporting 1.1 keeps it loadable on stock Kerosene 0.14.2-alpha and older.
+    // The World API 1.6 field it wants is feature-detected with KEROSENE_API_HAS (which checks api->size against the field offset) in init and the job.
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
     out->abi_minor = 1u;
     out->flags = 0;
@@ -263,10 +263,10 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     api->register_tick(api->context, onTick, nullptr);
 
     if (g_supported)
-        logLine(KEROSENE_LOG_INFO, "worldtimers: World Timers addon ready (World API 1.5 world_timers_reset present)");
+        logLine(KEROSENE_LOG_INFO, "worldtimers: World Timers addon ready (World API 1.6 world_timers_reset present)");
     else
         logLine(KEROSENE_LOG_WARNING,
-                "worldtimers: needs Kerosene World API 1.5 (world_timers_reset); actions stay unavailable on this host");
+                "worldtimers: needs Kerosene World API 1.6 (world_timers_reset); actions stay unavailable on this host");
     return KEROSENE_OK;
 }
 
