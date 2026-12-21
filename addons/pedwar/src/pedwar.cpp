@@ -419,6 +419,7 @@ int g_recruitsLaw = 0, g_recruitsGang = 0;
 std::vector<KeroHandle> g_recruitAdoptedHandles;
 double g_recruitTimer = 0.0, g_recruitLogTimer = -1e9;
 bool g_recruitBudgetLogged = false, g_recruitLimitedLogged = false, g_recruitScanLogged = false;
+bool g_recruitTruceSkipLogged = false;  // 0.5.10: "law peds left for the police truce" note, once per war
 bool g_recruitSexLogged[kMaxFactions] = {false, false, false, false};  // pw-female: "skipping other-sex peds"
 int g_recruitSerial = 0;          // 0.5.3: consistent recruit numbering in log lines
 int g_catchUpCount = 0;           // 0.5.3: follow-mode catch-up orders since the last telemetry line
@@ -1837,13 +1838,20 @@ bool sameCamp(int a, int b) { return g_formation == 1 && a < kMaxFactions && b <
 bool areEnemiesEx(int a, bool holdA, int b, bool holdB) {
     if (a == b) return false;  // same faction: a gang's main body and holdout never fight each other
     if (a == kAnimalFaction || b == kAnimalFaction) return true;   // animals stay hostile to everyone
+    if (g_truceActive && g_warPoliceTruce && (a == kPoliceFaction || b == kPoliceFaction)) {
+        // 0.5.10: during a truce the truce police and a law war faction are the same police force: they do not
+        // fight each other, only partner sides (animals were handled above).
+        const int other = (a == kPoliceFaction) ? b : a;
+        return isPartnerFaction(other);
+    }
     if (a == kPoliceFaction || b == kPoliceFaction) return true;   // the police side fights every gang side
     if (g_truceActive && g_warPoliceTruce) {
-        // Truce: partner (non-law war faction) mains are neutral toward partner mains and holdouts; partner holdouts
-        // fight other partners' holdouts; law war factions and the police pseudo-faction fight all partners (and each
-        // other). Animals and the police pseudo-faction were handled above.
+        // Truce: partner (non-law war faction) mains are neutral toward partner mains and holdouts; holdouts of two
+        // different partners fight only where the partners would normally be enemies (not same-camp allies, e.g.
+        // the allied gangs of Gangs vs Police); law war factions fight every partner and each other. Animals and
+        // the police sides were handled above; a != b here.
         if (!isPartnerFaction(a) || !isPartnerFaction(b)) return true;
-        return holdA && holdB;  // a != b here: two different partners' holdouts keep fighting each other
+        return holdA && holdB && !sameCamp(a, b);
     }
     return !sameCamp(a, b);
 }
@@ -2076,14 +2084,24 @@ int relationLevelFor(int a, int b) {
     const bool aHold = isHoldoutSideIndex(a), bHold = isHoldoutSideIndex(b);
     const int aSlot = aHold ? holdoutGangOf(a) : a;
     const int bSlot = bHold ? holdoutGangOf(b) : b;
-    if (a == kPoliceFaction || b == kPoliceFaction) return KEROSENE_REL_HATE;  // the police side fights everyone
     if (a == kAnimalFaction || b == kAnimalFaction) return KEROSENE_REL_HATE;  // animals stay hostile to everyone
+    if (g_truceActive && g_warPoliceTruce && (a == kPoliceFaction || b == kPoliceFaction)) {
+        // 0.5.10: during a truce the truce police side and any law war-faction side are the same police force: they
+        // are NEUTRAL to each other and HATE to every partner main and holdout side.
+        const int other = (a == kPoliceFaction) ? b : a;
+        const int otherSlot = isHoldoutSideIndex(other) ? holdoutGangOf(other) : other;
+        return isPartnerFaction(otherSlot) ? KEROSENE_REL_HATE : KEROSENE_REL_NEUTRAL;
+    }
+    if (a == kPoliceFaction || b == kPoliceFaction) return KEROSENE_REL_HATE;  // the police side fights everyone
     if (g_truceActive && g_warPoliceTruce) {
         // Truce matrix, for every formation: partner (non-law war faction) main sides are NEUTRAL with each other and
-        // with any partner holdout side; holdout sides of different partners HATE each other; police, animals and
-        // law war-faction sides are HATE to everything (police/animals handled above).
+        // with any partner holdout side; holdout sides of two different partners HATE each other only where the
+        // partners would normally be enemies (not same-camp allies, e.g. the allied gangs of Gangs vs Police); law
+        // war-faction sides fight all partners (they are NEUTRAL with the truce police, handled above) and each other;
+        // animals stay HATE (handled above).
         if (!isPartnerFaction(aSlot) || !isPartnerFaction(bSlot)) return KEROSENE_REL_HATE;
-        if (aHold && bHold) return (aSlot == bSlot) ? KEROSENE_REL_NEUTRAL : KEROSENE_REL_HATE;
+        if (aHold && bHold)
+            return (aSlot == bSlot || sameCamp(aSlot, bSlot)) ? KEROSENE_REL_NEUTRAL : KEROSENE_REL_HATE;
         return KEROSENE_REL_NEUTRAL;
     }
     // Normal matrix: HATE everywhere except same-camp faction pairs in formation 1 (Gangs vs Police). The holdout
@@ -6262,6 +6280,7 @@ void startWar() {
     g_recruitBudgetLogged = false;
     g_recruitLimitedLogged = false;
     g_recruitScanLogged = false;
+    g_recruitTruceSkipLogged = false;
     for (int i = 0; i < kMaxFactions; ++i) g_recruitSexLogged[i] = false;  // pw-female: per-war wrong-sex notes
     g_recruitSerial = 0;
     g_catchUpCount = 0;
@@ -8408,7 +8427,7 @@ void recruitPass() {
     // 0.5.4: law/gang side rejections and the group-vs-model classifier are now separate reasons.
     int rOwn = 0, rInfo = 0, rDead = 0, rFlags = 0, rLaw = 0, rGang = 0, rGangGroup = 0, rGangModel = 0,
         rOther = 0, rAdoptFail = 0, rNoSide = 0, rLawNoSide = 0, rGangNoSide = 0, rAdded = 0,
-        rGangSex = 0, rLawSex = 0, firstCategory = -1;
+        rGangSex = 0, rLawSex = 0, rLawTruce = 0, firstCategory = -1;
     uint32_t firstSide = 0;
     for (int i = 0; i < found; ++i) {
         if (!handleValid(near[i]) || isOurPed(near[i])) {
@@ -8448,6 +8467,13 @@ void recruitPass() {
 
         int faction = -1;
         if (law) {
+            // 0.5.10 police truce: while the truce is armed for this war, ambient law peds are left for trucePass
+            // (counted and adopted only as truce police once Police needed is met or a truce is active). Recruiting
+            // them here would make them war-owned and starve the truce count.
+            if (g_warPoliceTruce) {
+                ++rLawTruce;
+                continue;
+            }
             // Only a real law faction may take law recruits. kPoliceFaction is the 0.5.3 police-car side;
             // recruiting into it was how gang-only wars ended up with a fifth "police" faction.
             faction = lawFactionIndex();
@@ -8556,14 +8582,19 @@ void recruitPass() {
         logf(KEROSENE_LOG_INFO, "recruit %d: adopted %s ped for faction %d (%s, group %08X)", f.recruitNo,
              law ? "law" : "gang", faction, adopted ? "ped_adopt" : "limited", info.side);
     }
+    if (!g_recruitTruceSkipLogged && rLawTruce > 0) {
+        g_recruitTruceSkipLogged = true;
+        logf(KEROSENE_LOG_INFO, "recruit scan: %d law peds left for the police truce", rLawTruce);
+    }
     if (!g_recruitScanLogged && found > 0) {
         g_recruitScanLogged = true;
         logf(KEROSENE_LOG_INFO,
              "recruit scan: found %d, ours %d, info-failed %d, dead %d, flags %d, other-category %d, no-side %d, "
              "law-no-faction %d, gang-no-faction %d, adopt-failed %d, added %d (law %d, gang %d, "
-             "gang by group %d, gang by model %d, wrong-sex gang %d, wrong-sex law %d); first category %d, first side %08X",
+             "gang by group %d, gang by model %d, wrong-sex gang %d, wrong-sex law %d, law left for truce %d); "
+             "first category %d, first side %08X",
              found, rOwn, rInfo, rDead, rFlags, rOther, rNoSide, rLawNoSide, rGangNoSide, rAdoptFail, rAdded,
-             rLaw, rGang, rGangGroup, rGangModel, rGangSex, rLawSex, firstCategory, firstSide);
+             rLaw, rGang, rGangGroup, rGangModel, rGangSex, rLawSex, rLawTruce, firstCategory, firstSide);
     }
 }
 

@@ -16,11 +16,13 @@ unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requ
   is not `FT_LAW`), `ped_adopt`/`ped_release` present and the holdout sides created; the skip line for the new
   rule is `police truce: skipped this war (no gang or local factions)` (the old law-faction and two-gang skip
   lines are gone). Partners are the gang/local war factions; a law war faction acts as police: its fighters are
-  never partners, never roll holdouts and stay on their faction side. Relations and targeting (`relationLevelFor`,
+  never partners, never roll holdouts and stay on their faction side; during a truce they do not fight the truce
+  police (the police sides are neutral to each other). Relations and targeting (`relationLevelFor`,
   `applyRelations`, `areEnemiesEx`, and every holdout-aware caller: `nearestEnemyFaction`, `nearestEnemyPed`,
   `chooseTarget`, `pushFaction`, `pursuitPass`, `updateAntiAir`, `startTruce`, holdout rolls and `fighterSideFor`)
   now use one partner-aware rule: during a truce partner mains are NEUTRAL to each other and to any partner
-  holdout, holdouts of different partners HATE each other, and every partner main or holdout HATEs the truce
+  holdout, holdouts of different partners HATE each other where the partners are normally enemies (see the
+  review-fix bullet below for the allied-camp exception), and every partner main or holdout HATEs the truce
   police side (`kPoliceFaction`) and every law war-faction side (`g_sides[planIdx]`); the police sides and
   animals are HATE to everything. With no truce the matrix is exactly the formation's normal one (Gangs vs Police
   keeps its same-camp NEUTRAL rule). A war with only one partner (e.g. two-faction Gangs vs Police, or Random
@@ -30,6 +32,22 @@ unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requ
   `pedwar: ` prefix (`logf` already adds it). Police needed 1/2/4/6/8, holdout rolls, hysteresis, cooldown,
   leave-zone release and release on end/stop are unchanged; player relations are unchanged. Still static
   validation only (not verified in-game); header and VENDORED unchanged.
+- Police truce review fixes (0.5.10-dev): (1) while the truce is armed for the war (`g_warPoliceTruce`),
+  `recruitPass` no longer adopts ambient law peds into a law faction - they are tallied as `rLawTruce` (the
+  `recruit scan: ...` line adds `law left for truce N`, plus one `recruit scan: N law peds left for the police
+  truce` note per war) and left to `trucePass`, which counts and adopts them only as truce police; with the truce
+  off or the war ineligible for it law recruitment is unchanged, gang-vs-gang wars have no law faction and Wanted
+  backup keeps its own eligibility and adoption path; (2) holdouts of two different partner factions are enemies
+  only where those partners would normally be enemies: `areEnemiesEx` returns `holdA && holdB && !sameCamp(a, b)`
+  and `relationLevelFor` returns NEUTRAL when `sameCamp(aSlot, bSlot)`, so in the allied camp of a Gangs vs Police
+  war same-camp allied gangs' holdouts stay NEUTRAL to each other instead of fighting, while in Gangs and Random
+  distinct partners' holdouts still HATE each other and holdout-vs-main stays NEUTRAL; (3) during an active truce
+  the truce police pseudo-faction (`kPoliceFaction`) and every law war-faction side (`g_sides[planIdx]`) are
+  neutral to each other (`areEnemiesEx` returns `isPartnerFaction(other)` for a police-side pair, so law sides are
+  non-enemies; `relationLevelFor` returns NEUTRAL for non-partner slots vs `kPoliceFaction`), so law war-faction
+  fighters and adopted truce police no longer attack each other; both stay HATE with every partner main/holdout and
+  with animals, law war-faction sides stay HATE with each other, and the normal matrix (police HATE everywhere)
+  returns when the truce ends. Static validation only (not verified in-game).
 - "1 police" option for **Factions > Police needed** (0.5.10-dev): the list is now 1/2/4/6/8 ambient police
   (`kPoliceNeededChoices` = {1, 2, 4, 6, 8}); the default stays 4 (index 2). With need 1 a single recognised
   ambient law ped in the zone is enough to adopt and start the truce (`ambientCount >= g_warTruceNeed` and

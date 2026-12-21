@@ -55,7 +55,9 @@ and safety caps are all menu settings and are saved between sessions.
   Fixed zone or Follow player. Factions can use gang members, ambient local models, animals, or female-only /
   male-only pools. See [How it fights](#how-it-fights) and the [Menu](#menu).
 - **Ambient recruits** - nearby gang and law peds inside the recruit radius are adopted into the war, armed if
-  unarmed, and released (never despawned) when the war ends or they leave the zone.
+  unarmed, and released (never despawned) when the war ends or they leave the zone. While the Police truce is armed
+  for the war, ambient law peds are not recruited; they are left for the truce scan to count and adopt as truce
+  police (0.5.10-dev).
 - **Pursuit and stalemate push** - idle or out-of-range fighters chase the enemy in Squad or Individual mode with an
   engage range and cooldowns; when a fight stalls, each side pushes half its fighters toward the enemy.
 - **Reinforcements by land, air and sea** - foot waves and crewed car waves (optionally police cars), plus boats,
@@ -84,8 +86,10 @@ and safety caps are all menu settings and are saved between sessions.
   [Police truce](#police-truce).
 - **Police truce in every formation (0.5.10-dev)** - the Police truce is no longer limited to gang-vs-gang wars:
   Gangs, Gangs vs Police and Random all arm it when at least one partner (gang or local) faction is in the war. A
-  law war faction acts as police: its fighters never roll holdouts and are enemies of every partner like the
-  adopted truce police; holdouts are rolled only for partner fighters. See [Police truce](#police-truce).
+  law war faction acts as police: its fighters never roll holdouts, are enemies of every partner like the adopted
+  truce police, and do not fight the truce police; holdouts are rolled only for partner fighters, and holdouts of
+  allied same-camp gangs stay neutral to each other. While the truce is armed, ambient law peds are not recruited
+  into a law faction; they are left for the truce. See [Police truce](#police-truce).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
 - **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
   despawns or releases the peds, cars, aircraft and blips Ped War owns.
@@ -378,7 +382,13 @@ Addons > Ped War
   radius are adopted with ped_adopt, put on the matching faction side, armed if unarmed and
   fought like any other member. Law joins the war's police plan, or the police pseudo-faction
   (side 5) when there is none; that pseudo-faction is tracked in telemetry (`police alive/dead`),
-  counted in the end summary, and takes part in pursuit and stalemate pushes. Gang peds join
+  counted in the end summary, and takes part in pursuit and stalemate pushes. While a Police
+  truce is armed for the war (0.5.10-dev), law peds are not recruited at all: they are left for
+  the truce scan, which counts them and adopts them only as truce police. The first recruit scan
+  that sees any logs `recruit scan: N law peds left for the police truce` once per war and the
+  `recruit scan: ...` tally adds `law left for truce N`. With the truce off or the war ineligible
+  for it, law recruitment works as before; gang-vs-gang wars have no law faction to recruit, and
+  Wanted backup keeps its own eligibility and adoption path. Gang peds join
   the gang faction their model matches, else the nearest one; a ped whose category is not GANG
   but whose model is one of the `g_*` gang models is still adopted as gang (0.5.3). The first
   recruit scan that finds any ped logs the rejection counts once per war (`recruit scan: ...`).
@@ -621,7 +631,11 @@ When it applies (0.5.10-dev): the snapshot is on, the war has at least one **par
 plan that is not a police faction (gang or local) - and the World API has `ped_adopt`/`ped_release` and can create
 the holdout sides. Every formation and faction mix qualifies: Gangs, Gangs vs Police and Random, with gang, local
 and police plans in any combination. A law war faction acts as police for the truce: its fighters are not partners
-and never roll holdouts, and they are enemies of every partner main and holdout just like the adopted truce police.
+and never roll holdouts, they are enemies of every partner main and holdout just like the adopted truce police,
+and they do not fight the truce police themselves (law war-faction sides and the truce police side are neutral to
+each other while the truce runs). While the truce is armed for the war, ambient law peds are not recruited into a
+law faction: `recruitPass` leaves them alone and they are counted and adopted only as truce police (see
+[How it fights](#how-it-fights) and the recruit log lines below).
 With one partner (for example a two-faction Gangs vs Police war, or Random with one gang and one police faction)
 the truce still runs: ambient unowned police are adopted as usual and the partner and its holdouts fight them;
 there is simply no other partner main to pause against. Only a war with no non-law faction at all (if Random ever
@@ -667,19 +681,28 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
   starts, each slot at most once). Law war-faction fighters are not partners and never roll holdouts. New spawns,
   recruits, and car, air and transport crews of partner factions converted during the truce roll the same chance
   and get the holdout side through one shared side helper; a crew keeps its roll only while the truce is running,
-  and a fighter only carries a holdout flag while a truce is active. With 0% no holdout side is used.
+  and a fighter only carries a holdout flag while a truce is active. With 0% no holdout side is used. Holdouts of
+  two different partner factions fight each other only where those partners would normally be enemies: in Gangs
+  and Random all distinct partner factions are enemies, so their holdouts HATE each other, while in the allied camp
+  of a Gangs vs Police war same-camp allied gangs' holdouts stay NEUTRAL to each other.
 - **Relations during the truce** (applied with `side_relation` in both directions for every owned pair, since the
   native relationship call is one-way; 0.5.10-dev covers every formation): partner (non-law war faction) main
-  side vs partner main side NEUTRAL; partner holdout vs partner holdout of a different partner HATE; holdout vs
-  any partner main side (its own or another partner's) NEUTRAL; partner main or holdout vs the truce police side
-  (`kPoliceFaction`) or any law war-faction side (`g_sides[planIdx]` of an `FT_LAW` plan) HATE; the police sides
-  and animals HATE everything. When no truce is active the relation matrix is exactly the formation's normal one
-  (including the Gangs vs Police same-camp NEUTRAL rule). Both the game's own AI and Ped War's targeting read
-  these.
+  side vs partner main side NEUTRAL; partner holdout vs partner holdout of a different partner HATE only where the
+  two partner factions would normally be enemies (in the allied camp of Gangs vs Police, same-camp allied gangs'
+  holdouts stay NEUTRAL to each other); holdout vs any partner main side (its own or another partner's) NEUTRAL;
+  partner main or holdout vs the truce police side (`kPoliceFaction`) or any law war-faction side
+  (`g_sides[planIdx]` of an `FT_LAW` plan) HATE; the truce police side and any law war-faction side are NEUTRAL
+  to each other during the truce (the war's own police do not fight the adopted truce police), while law
+  war-faction sides HATE each other, every partner side and animals; the truce police side HATEs every partner side
+  and animals; animals HATE everything. When no truce is active the relation matrix is exactly the formation's
+  normal one (including the Gangs vs Police same-camp NEUTRAL rule, with the police side HATE everywhere). Both
+  the game's own AI and Ped War's targeting read these.
 - **Targeting during the truce**: partner main fighters treat only the police sides (truce police and any law
   war faction) and animals as enemies (not other partners, not partner holdouts); partner holdout fighters treat
-  other partners' holdouts and the police sides as enemies (not any partner main); police forces (truce police
-  and law war factions) are enemies of every partner side. Retargeting, squad and individual pursuit, stalemate
+  other partners' holdouts that are normally enemies (not same-camp allied gangs' holdouts) and the police sides as
+  enemies (not any partner main); police forces (truce police and law war factions) are enemies of every partner
+  side but not of each other, so law war-faction fighters and truce police do not pursue or attack each other.
+  Retargeting, squad and individual pursuit, stalemate
   pushes and transport, car and air crew orders all go through the same partner-aware, holdout-aware enemy test
   (`areEnemiesEx`); each partner's holdout group gets its own squad target and pursuit state. Pursuit cooldown
   memos and stall episodes are keyed by source group and target group (main body or holdouts), so one group
@@ -932,7 +955,9 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   buster orders N` when the war started with it armed.
 - Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
   `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
-  rejection tally per war from the first scan that finds any ped.
+  rejection tally per war from the first scan that finds any ped (it includes `law left for truce N`), and at most
+  one `recruit scan: N law peds left for the police truce` per truce-armed war when ambient law peds are in the
+  recruit radius (0.5.10-dev; those peds are counted and adopted only as truce police).
 - War end: winner, end reason, duration, first death time, deaths per faction, `police A alive/D dead`, pushes,
   waves, `cars sent/arrived/gave up/unloaded`, `aircraft sent S, lost L, rappelled R`, `near cover: on|off`,
   `pursuit orders N, fights started M`, and with escalation on when the war started
