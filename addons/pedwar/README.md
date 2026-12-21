@@ -68,7 +68,7 @@ and safety caps are all menu settings and are saved between sessions.
 - **Finite ammo (0.5.5)** - every armed fighter can be given a limited ammo budget (60, 120, 240 or 480 rounds) and
   switches to melee, retreat or resupply at the anchor when empty. See [Finite ammo](#finite-ammo).
 - **Female-only and male-only factions (0.5.5)** - each faction slot can be restricted to female or male models.
-- **Police truce (0.5.6-dev, off by default)** - in gang-vs-gang wars, enough ambient police in the zone can make the
+- **Police truce (0.5.6-dev, off by default)** - in every formation, enough ambient police in the zone can make the
   gangs hold fire while a share of each gang keeps fighting. See [Police truce](#police-truce).
 - **Moving war (0.5.7-dev, off by default)** - in Follow-player mode, driving fast makes rival cars and crews clash
   on the road ahead while foot, car and transport waves pause. See [Moving war](#moving-war).
@@ -82,6 +82,10 @@ and safety caps are all menu settings and are saved between sessions.
 - **Police needed 1 (0.5.10-dev)** - the **Police needed** list now offers 1, 2, 4, 6 or 8 ambient police (default
   still 4). A war set to 1 starts the truce as soon as one recognised ambient law ped is adopted. See
   [Police truce](#police-truce).
+- **Police truce in every formation (0.5.10-dev)** - the Police truce is no longer limited to gang-vs-gang wars:
+  Gangs, Gangs vs Police and Random all arm it when at least one partner (gang or local) faction is in the war. A
+  law war faction acts as police: its fighters never roll holdouts and are enemies of every partner like the
+  adopted truce police; holdouts are rolled only for partner fighters. See [Police truce](#police-truce).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
 - **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
   despawns or releases the peds, cars, aircraft and blips Ped War owns.
@@ -246,10 +250,11 @@ Addons > Ped War
     Spawn near cover                   prefer spots shielded from the nearest enemy;
                                        may be slightly slower (default off; needs a
                                        newer Kerosene, else an info row says so)
-    Police truce                       gang-vs-gang wars only: enough ambient police in
-                                       the zone make the gangs hold fire while a share of
-                                       each gang keeps fighting (default off; takes effect
-                                       next war; see "Police truce")
+    Police truce                       every formation: enough ambient police in the
+                                       zone make the gangs hold fire while a share of
+                                       each gang keeps fighting; a police faction acts
+                                       as police (default off; takes effect next war;
+                                       see "Police truce")
     Police needed                      1 police | 2 police | 4 police | 6 police | 8 police ambient
                                        police in the zone to trigger (default 4; takes
                                        effect next war)
@@ -599,8 +604,9 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
 
 ## Police truce
 
-**Factions > Police truce** (default **off**) is an optional truce for gang-vs-gang wars, set up by three saved
-settings snapshotted at war start (changing them mid-war takes effect next war):
+**Factions > Police truce** (default **off**) is an optional truce for wars in every formation (Gangs, Gangs vs
+Police and Random, 2-4 factions), set up by three saved settings snapshotted at war start (changing them mid-war
+takes effect next war):
 
 - **Police truce**: on/off (default off).
 - **Police needed**: 1, 2, 4, 6 or 8 ambient police in the area to trigger (default 4).
@@ -611,11 +617,17 @@ other choices up one. A **Police needed** index saved by 0.5.9-dev or earlier no
 (0 -> 1, 1 -> 2, 2 -> 4, 3 -> 6; an old `Police needed=0`, which meant 2, now means 1). Pick the wanted value once
 after upgrading; the default when nothing is saved stays 4.
 
-When it applies: the snapshot is on, the war has no law faction among its plans (formations without a law plan
-qualify: Gangs and Random; Gangs vs Police never does), at least two gang-type factions (gang or local) are in the
-war, and the World API has `ped_adopt`/`ped_release`. Otherwise the war runs normally and the war-start log says
-`police truce off` (plus one `police truce: skipped this war (...)` line when the toggle was on but the war did
-not qualify).
+When it applies (0.5.10-dev): the snapshot is on, the war has at least one **partner** faction - any war faction
+plan that is not a police faction (gang or local) - and the World API has `ped_adopt`/`ped_release` and can create
+the holdout sides. Every formation and faction mix qualifies: Gangs, Gangs vs Police and Random, with gang, local
+and police plans in any combination. A law war faction acts as police for the truce: its fighters are not partners
+and never roll holdouts, and they are enemies of every partner main and holdout just like the adopted truce police.
+With one partner (for example a two-faction Gangs vs Police war, or Random with one gang and one police faction)
+the truce still runs: ambient unowned police are adopted as usual and the partner and its holdouts fight them;
+there is simply no other partner main to pause against. Only a war with no non-law faction at all (if Random ever
+produced one) is skipped. Otherwise the war runs normally and the war-start log says `police truce off` (plus one
+`police truce: skipped this war (...)` line when the toggle was on but the war did not qualify; the skip reasons
+are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sides not available).
 
 - **Area and detection**: once a second a scan calls `peds_near` on the war zone circle (zone centre, zone radius)
   for the nearest **128 peds of any kind** (Kerosene does not clamp the cap; the list comes from the game's
@@ -648,28 +660,33 @@ not qualify).
   not recruits: no recruit counters, no arm or ammo queue entries (escalation upgrades skip them too), never
   anti-air gunners, never relocated or caught up. While a truce is active, further ambient police found by the
   1 Hz scan are adopted as truce reinforcements while the cap allows (logged, rate-limited).
-- **Holdouts**: at truce start every living fighter of each gang faction is rolled once against **Truce
-  holdouts**; the rolled ones become holdout fighters and are moved with `ped_set_side` to a per-gang holdout
-  side (`pedwar_holdout_<gang>`; four extra addon sides, ten owned sides in total, within Kerosene's 16-side
-  limit; the base six are created once per session and the holdout sides only when a truce-eligible war starts,
-  each slot at most once). New spawns, recruits, and car, air and transport crews converted during the truce
-  roll the same chance and get the holdout side through one shared side helper; a crew keeps its roll only while
-  the truce is running, and a fighter only carries a holdout flag while a truce is active. With 0% no holdout
-  side is used.
+- **Holdouts**: at truce start every living fighter of each partner (non-law) faction is rolled once against
+  **Truce holdouts**; the rolled ones become holdout fighters and are moved with `ped_set_side` to a per-partner
+  holdout side (`pedwar_holdout_<slot>`; four extra addon sides, ten owned sides in total, within Kerosene's
+  16-side limit; the base six are created once per session and the holdout sides only when a truce-eligible war
+  starts, each slot at most once). Law war-faction fighters are not partners and never roll holdouts. New spawns,
+  recruits, and car, air and transport crews of partner factions converted during the truce roll the same chance
+  and get the holdout side through one shared side helper; a crew keeps its roll only while the truce is running,
+  and a fighter only carries a holdout flag while a truce is active. With 0% no holdout side is used.
 - **Relations during the truce** (applied with `side_relation` in both directions for every owned pair, since the
-  native relationship call is one-way): gang main side vs gang main side NEUTRAL; holdout vs holdout (different
-  gangs) HATE; holdout vs any main side NEUTRAL; holdout vs police HATE; main vs police HATE; police and animals
-  HATE everything. Both the game's own AI and Ped War's targeting read these.
-- **Targeting during the truce**: gang main fighters treat only the police as enemies (not other gangs, not
-  holdouts); holdout fighters treat other gangs' holdouts and the police as enemies (not mains); police are
-  enemies of every gang side. Retargeting, squad and individual pursuit, stalemate pushes and transport, car and
-  air crew orders all go through the holdout-aware enemy test; each holdout group gets its own squad target and
-  pursuit state. Pursuit cooldown memos and stall episodes are keyed by source group and target group (main body
-  or holdouts), so one group stalling on a target never puts the other group on cooldown; they, and all squad
-  targets, are reset when a truce starts and again when it ends, so no stale stall or cooldown blocks either
-  side. Holdout fighters are dropped from anti-air gunner duty at once when they roll holdout and the AA pass
-  re-picks main-side gunners. The police side is already in the pursuit and stalemate faction list while any
-  truce police are alive.
+  native relationship call is one-way; 0.5.10-dev covers every formation): partner (non-law war faction) main
+  side vs partner main side NEUTRAL; partner holdout vs partner holdout of a different partner HATE; holdout vs
+  any partner main side (its own or another partner's) NEUTRAL; partner main or holdout vs the truce police side
+  (`kPoliceFaction`) or any law war-faction side (`g_sides[planIdx]` of an `FT_LAW` plan) HATE; the police sides
+  and animals HATE everything. When no truce is active the relation matrix is exactly the formation's normal one
+  (including the Gangs vs Police same-camp NEUTRAL rule). Both the game's own AI and Ped War's targeting read
+  these.
+- **Targeting during the truce**: partner main fighters treat only the police sides (truce police and any law
+  war faction) and animals as enemies (not other partners, not partner holdouts); partner holdout fighters treat
+  other partners' holdouts and the police sides as enemies (not any partner main); police forces (truce police
+  and law war factions) are enemies of every partner side. Retargeting, squad and individual pursuit, stalemate
+  pushes and transport, car and air crew orders all go through the same partner-aware, holdout-aware enemy test
+  (`areEnemiesEx`); each partner's holdout group gets its own squad target and pursuit state. Pursuit cooldown
+  memos and stall episodes are keyed by source group and target group (main body or holdouts), so one group
+  stalling on a target never puts the other group on cooldown; they, and all squad targets, are reset when a
+  truce starts and again when it ends, so no stale stall or cooldown blocks either side. Holdout fighters are
+  dropped from anti-air gunner duty at once when they roll holdout and the AA pass re-picks main-side gunners.
+  The police side is already in the pursuit and stalemate faction list while any truce police are alive.
 - **Truce end**: when no living truce police remain for 3 s continuously (hysteresis), the truce ends. Ambient
   police that can be adopted are taken in as truce police on the same 1 Hz pass and keep the truce open; ambient
   peds that `ped_adopt` refuses (another addon's ped, the player's group) or that do not fit the 48-ped world cap
@@ -776,8 +793,9 @@ gang-vs-gang war. It is snapshotted at war start, so changing it takes effect ne
   partner fighters only get backup orders while they and the wanted cop are inside it.
 - **Vehicle busters**: 0, 25 or 50 % of partner gang fighters (default 25 %) carry an anti-vehicle launcher.
 
-Eligibility: the same gang-vs-gang test as the Police truce (no law faction in the war, at least two gang/local
-factions), plus `ped_adopt`/`ped_release` and `wanted_get` in the World API. When the toggle is on but the war does
+Eligibility: a gang-vs-gang war (no law faction among the plans, at least two gang/local factions), plus
+`ped_adopt`/`ped_release` and `wanted_get` in the World API. (The Police truce itself now works in every
+formation; Wanted backup keeps this narrower rule.) When the toggle is on but the war does
 not qualify, the war log says `wanted backup: skipped this war (reason)` and `wanted backup off`; when it arms, the
 war log says `wanted backup on (radius R m, vehicle busters P%, end delay 5 s)`.
 

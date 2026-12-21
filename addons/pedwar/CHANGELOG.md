@@ -11,6 +11,25 @@ unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requ
 
 ### Added
 
+- Police truce in every formation (0.5.10-dev): the Police truce no longer skips wars with a law plan or with
+  fewer than two gang/local plans. Eligibility is now: toggle on, at least one partner faction (any war plan that
+  is not `FT_LAW`), `ped_adopt`/`ped_release` present and the holdout sides created; the skip line for the new
+  rule is `police truce: skipped this war (no gang or local factions)` (the old law-faction and two-gang skip
+  lines are gone). Partners are the gang/local war factions; a law war faction acts as police: its fighters are
+  never partners, never roll holdouts and stay on their faction side. Relations and targeting (`relationLevelFor`,
+  `applyRelations`, `areEnemiesEx`, and every holdout-aware caller: `nearestEnemyFaction`, `nearestEnemyPed`,
+  `chooseTarget`, `pushFaction`, `pursuitPass`, `updateAntiAir`, `startTruce`, holdout rolls and `fighterSideFor`)
+  now use one partner-aware rule: during a truce partner mains are NEUTRAL to each other and to any partner
+  holdout, holdouts of different partners HATE each other, and every partner main or holdout HATEs the truce
+  police side (`kPoliceFaction`) and every law war-faction side (`g_sides[planIdx]`); the police sides and
+  animals are HATE to everything. With no truce the matrix is exactly the formation's normal one (Gangs vs Police
+  keeps its same-camp NEUTRAL rule). A war with only one partner (e.g. two-faction Gangs vs Police, or Random
+  with one gang and a law faction) still arms and runs the truce (ambient unowned police are adopted as before;
+  war-owned law-faction peds are still excluded by `isWarOwnedHandle`), it just has no second partner main to
+  pause. Zero partners skips with the log line above. The truce start/over format strings no longer repeat the
+  `pedwar: ` prefix (`logf` already adds it). Police needed 1/2/4/6/8, holdout rolls, hysteresis, cooldown,
+  leave-zone release and release on end/stop are unchanged; player relations are unchanged. Still static
+  validation only (not verified in-game); header and VENDORED unchanged.
 - "1 police" option for **Factions > Police needed** (0.5.10-dev): the list is now 1/2/4/6/8 ambient police
   (`kPoliceNeededChoices` = {1, 2, 4, 6, 8}); the default stays 4 (index 2). With need 1 a single recognised
   ambient law ped in the zone is enough to adopt and start the truce (`ambientCount >= g_warTruceNeed` and

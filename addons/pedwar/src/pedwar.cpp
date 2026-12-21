@@ -102,8 +102,9 @@ int g_aaGangs = 1;         // 0.5.0: non-law factions put gunners on incoming ai
 int g_ambientRecruits = 12;  // 0..24
 int g_recruitRadius = 0;     // 50..300; 0 = zone radius
 
-// Police truce (0.5.6, off by default): in a gang-vs-gang war, enough ambient police in the zone make the gangs
-// pause while a share of each gang keeps fighting. Snapshotted at startWar, so changes take effect next war.
+// Police truce (0.5.6, off by default): in every formation, enough ambient police in the zone make the gangs
+// pause while a share of each gang keeps fighting; law war factions act as police and never roll holdouts.
+// Snapshotted at startWar, so changes take effect next war.
 int g_policeTruce = 0;      // off/on
 int g_policeNeededIdx = 2;  // 0..4 -> 1, 2, 4, 6, 8 ambient police in the area (default index 2 = 4)
 int g_truceHoldoutIdx = 2;  // 0..3 -> 0, 10, 25, 40 % holdouts per gang
@@ -354,7 +355,7 @@ int movingCrewPending();
 bool findPlayer(KeroHandle* out);
 float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer);  // defined with retargetAll
-bool isGangFaction(int i);  // defined with the recruit classifier; used by the truce matrix and side helper
+bool isPartnerFaction(int i);  // defined with the recruit classifier; used by the truce matrix, enemy test and side helper
 void releaseTruceCop(Fighter& f, const char* why, bool died);
 int releaseAllTrucePolice(const char* why, bool erase = true);
 void stopTruce(const char* why);
@@ -438,7 +439,7 @@ size_t g_ammoCursor = 0;
 // truce transition and API call (side_relation, ped_adopt, ped_set_side, ped_release) runs on the UI fiber in tickWar.
 constexpr double kTruceCooldown = 20.0;      // seconds after a truce ends before another may start
 constexpr double kTruceEndHysteresis = 3.0;  // seconds with no truce police and no ambient police before it ends
-bool g_warPoliceTruce = false;   // setting on and this war qualifies (gang-vs-gang, no law faction, adopt API present)
+bool g_warPoliceTruce = false;   // setting on and this war qualifies (a partner faction, adopt API and sides present)
 int g_warTruceNeed = 4;          // snapshot: ambient police in the area needed to start
 int g_warTruceHoldoutPct = 25;   // snapshot: holdout share per gang, percent
 bool g_truceActive = false;
@@ -1832,16 +1833,17 @@ int aliveGroups() {
     return n;
 }
 bool sameCamp(int a, int b) { return g_formation == 1 && a < kMaxFactions && b < kMaxFactions && g_plans[a].camp == g_plans[b].camp; }
-// Fighter-aware enemy test (0.5.6 police truce). holdout is only set on gang fighters during an active truce.
+// Fighter-aware enemy test (0.5.6 police truce). holdout is only set on partner fighters during an active truce.
 bool areEnemiesEx(int a, bool holdA, int b, bool holdB) {
     if (a == b) return false;  // same faction: a gang's main body and holdout never fight each other
     if (a == kAnimalFaction || b == kAnimalFaction) return true;   // animals stay hostile to everyone
     if (a == kPoliceFaction || b == kPoliceFaction) return true;   // the police side fights every gang side
     if (g_truceActive && g_warPoliceTruce) {
-        // Truce: gang mains are enemies only of the police faction and animals (handled above); holdout fighters are
-        // enemies of other gangs' holdouts, the police and animals.
-        if (holdA && holdB) return true;   // a != b here: two different gangs' holdouts keep fighting each other
-        return false;                      // holdout vs main and main vs main are neutral while the truce runs
+        // Truce: partner (non-law war faction) mains are neutral toward partner mains and holdouts; partner holdouts
+        // fight other partners' holdouts; law war factions and the police pseudo-faction fight all partners (and each
+        // other). Animals and the police pseudo-faction were handled above.
+        if (!isPartnerFaction(a) || !isPartnerFaction(b)) return true;
+        return holdA && holdB;  // a != b here: two different partners' holdouts keep fighting each other
     }
     return !sameCamp(a, b);
 }
@@ -2077,17 +2079,12 @@ int relationLevelFor(int a, int b) {
     if (a == kPoliceFaction || b == kPoliceFaction) return KEROSENE_REL_HATE;  // the police side fights everyone
     if (a == kAnimalFaction || b == kAnimalFaction) return KEROSENE_REL_HATE;  // animals stay hostile to everyone
     if (g_truceActive && g_warPoliceTruce) {
-        // Truce matrix: gang main sides are NEUTRAL with each other; holdout sides are HATE to other gangs' holdout
-        // sides and NEUTRAL to every main side; police and animals are HATE to all (handled above).
+        // Truce matrix, for every formation: partner (non-law war faction) main sides are NEUTRAL with each other and
+        // with any partner holdout side; holdout sides of different partners HATE each other; police, animals and
+        // law war-faction sides are HATE to everything (police/animals handled above).
+        if (!isPartnerFaction(aSlot) || !isPartnerFaction(bSlot)) return KEROSENE_REL_HATE;
         if (aHold && bHold) return (aSlot == bSlot) ? KEROSENE_REL_NEUTRAL : KEROSENE_REL_HATE;
-        if (aHold || bHold) {
-            const int holdGang = aHold ? aSlot : bSlot;
-            const int otherSlot = aHold ? bSlot : aSlot;
-            if (isGangFaction(holdGang) && isGangFaction(otherSlot)) return KEROSENE_REL_NEUTRAL;
-            return KEROSENE_REL_HATE;
-        }
-        if (isGangFaction(aSlot) && isGangFaction(bSlot)) return KEROSENE_REL_NEUTRAL;
-        return KEROSENE_REL_HATE;
+        return KEROSENE_REL_NEUTRAL;
     }
     // Normal matrix: HATE everywhere except same-camp faction pairs in formation 1 (Gangs vs Police). The holdout
     // sides are unused outside a truce, so they simply read HATE in this state.
@@ -2175,7 +2172,7 @@ bool truceRollHoldout() {
 // or via configureFighter), so a holdout fighter lands on its gang's holdout side while the truce runs and on its
 // normal faction side otherwise.
 uint32_t fighterSideFor(int faction, bool holdout) {
-    if (holdout && g_truceActive && g_warPoliceTruce && faction >= 0 && faction < kMaxFactions && g_holdoutSides[faction])
+    if (holdout && g_truceActive && g_warPoliceTruce && isPartnerFaction(faction) && g_holdoutSides[faction])
         return g_holdoutSides[faction];
     if (faction >= 0 && faction < kSideCount) return g_sides[faction];
     return 0;
@@ -2184,13 +2181,13 @@ uint32_t fighterSideFor(int faction, bool holdout) {
 // ---- spawning (worker jobs) ---------------------------------------------------------------------
 bool coverActive() { return g_spawnCover != 0 && kSpawnCoverSupported; }
 
-// Nearest faction anchor that is actually hostile to `faction` (same-camp factions are allies in Gangs vs Police).
+// Nearest faction anchor that is actually hostile to `faction` under the current relation rules.
 int nearestEnemyFaction(int faction, const KeroVec3& from, const KeroVec3 anchors[kMaxFactions]) {
     int best = -1;
     float bestD = 0.f;
     for (int i = 0; i < g_planCount; ++i) {
         if (i == faction) continue;
-        if (faction < kMaxFactions && sameCamp(faction, i)) continue;
+        if (!areEnemies(faction, i)) continue;
         const float d = dist3(from, anchors[i]);
         if (best < 0 || d < bestD) {
             best = i;
@@ -2755,8 +2752,8 @@ void drainPending() {
     }
     g_spawnedTotal += int(arrived.size());
     for (Fighter& f : arrived) {
-        // 0.5.6 police truce: a gang spawn arriving during a truce rolls the holdout chance before its side is set.
-        if (g_truceActive && g_warPoliceTruce && !f.holdout && isGangFaction(f.faction)) f.holdout = truceRollHoldout();
+        // 0.5.6 police truce: a partner spawn arriving during a truce rolls the holdout chance before its side is set.
+        if (g_truceActive && g_warPoliceTruce && !f.holdout && isPartnerFaction(f.faction)) f.holdout = truceRollHoldout();
         f.buster = rollingBusterFor(f.faction);  // 0.5.8: vehicle-buster roll, once at Fighter creation
         configureFighter(f);
         if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: armed with a finite budget
@@ -3208,7 +3205,7 @@ void drainCars() {
             if (!handleValid(c.crew[i])) continue;
             // 0.5.6 police truce: a gang crew joining during a truce rolls the holdout chance once here; the side
             // helper puts it on the holdout side, and convertCarCrew hands the flag to its Fighter entry.
-            c.crewHoldout[i] = g_truceActive && isGangFaction(c.faction) && truceRollHoldout();
+            c.crewHoldout[i] = g_truceActive && isPartnerFaction(c.faction) && truceRollHoldout();
             const uint32_t side = fighterSideFor(c.faction, c.crewHoldout[i]);
             if (side) g_api->ped_set_side(g_api->context, c.crew[i], side);
             g_api->ped_combat_style(g_api->context, c.crew[i], combatPreset());
@@ -3769,7 +3766,7 @@ void drainAircraft() {
         for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
             if (!handleValid(a.crew[i])) continue;
             // 0.5.6 police truce: gang aircrew joining during a truce roll the holdout chance once here.
-            a.crewHoldout[i] = g_truceActive && isGangFaction(a.faction) && truceRollHoldout();
+            a.crewHoldout[i] = g_truceActive && isPartnerFaction(a.faction) && truceRollHoldout();
             const uint32_t side = fighterSideFor(a.faction, a.crewHoldout[i]);
             if (side) g_api->ped_set_side(g_api->context, a.crew[i], side);
             g_api->ped_combat_style(g_api->context, a.crew[i], combatPreset());
@@ -4414,7 +4411,7 @@ void drainTransports() {
         for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i) {
             if (!handleValid(t.crew[i])) continue;
             // 0.5.6 police truce: gang transport crew joining during a truce roll the holdout chance once here.
-            t.crewHoldout[i] = g_truceActive && isGangFaction(t.faction) && truceRollHoldout();
+            t.crewHoldout[i] = g_truceActive && isPartnerFaction(t.faction) && truceRollHoldout();
             const uint32_t side = fighterSideFor(t.faction, t.crewHoldout[i]);
             if (side) g_api->ped_set_side(g_api->context, t.crew[i], side);
             g_api->ped_combat_style(g_api->context, t.crew[i], combatPreset());
@@ -6109,23 +6106,19 @@ void startWar() {
     g_warMoving = g_movingWar != 0 && hasMovingWarApi();
     g_warMovingSpacing = kMovingSpacingChoices[clampInt(g_movingSpacingIdx, 0, 2)];
     g_warMovingLead = kMovingLeadChoices[clampInt(g_movingLeadIdx, 0, 2)];
-    // 0.5.6 police truce: snapshot the live settings for this war. Only gang-vs-gang wars qualify: no FT_LAW plan
-    // (formation 1 Gangs vs Police has one and never qualifies), at least two FT_GANG/FT_LOCAL factions, and the
-    // adopt/release API present.
+    // 0.5.6 police truce: snapshot the live settings for this war. 0.5.10: every formation qualifies. A war with
+    // at least one partner (non-law: gang or local) faction arms the truce; law war factions act as police and are
+    // never partners or holdouts. Only a war with no partner at all, the adopt/release API or the holdout sides
+    // missing skips it.
     g_warTruceNeed = kPoliceNeededChoices[clampInt(g_policeNeededIdx, 0, 4)];
     g_warTruceHoldoutPct = kTruceHoldoutChoices[clampInt(g_truceHoldoutIdx, 0, 3)];
     g_warPoliceTruce = false;
     if (g_policeTruce) {
-        bool hasLaw = false;
-        int gangPlans = 0;
-        for (int i = 0; i < g_planCount; ++i) {
-            if (g_plans[i].type == FT_LAW) hasLaw = true;
-            if (g_plans[i].type == FT_GANG || g_plans[i].type == FT_LOCAL) ++gangPlans;
-        }
-        if (hasLaw)
-            logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (a law faction is in the war)");
-        else if (gangPlans < 2)
-            logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (fewer than two gang factions)");
+        int partners = 0;
+        for (int i = 0; i < g_planCount; ++i)
+            if (isPartnerFaction(i)) ++partners;
+        if (partners < 1)
+            logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (no gang or local factions)");
         else if (!hasAdopt())
             logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (ped_adopt/ped_release not available)");
         else if (!ensureHoldoutSides())
@@ -6133,8 +6126,8 @@ void startWar() {
         else
             g_warPoliceTruce = true;
     }
-    // 0.5.8 wanted backup: snapshot the live settings for this war. Same gang-vs-gang eligibility as the Police
-    // truce (no FT_LAW plan, at least two FT_GANG/FT_LOCAL factions) plus ped_adopt/ped_release and wanted_get.
+    // 0.5.8 wanted backup: snapshot the live settings for this war. Its own gang-vs-gang eligibility (no law plan,
+    // at least two FT_GANG/FT_LOCAL factions) plus ped_adopt/ped_release and wanted_get.
     g_warBackupRadius = kBackupRadiusChoices[clampInt(g_backupRadiusIdx, 0, 2)];
     g_warBustersPct = kBusterChoices[clampInt(g_bustersIdx, 0, 2)];
     g_warWantedBackup = false;
@@ -6957,12 +6950,13 @@ int tacticalFactions(int* out, int cap) {
 }
 
 // Send half of a faction 60% of the way toward the nearest enemy group's centroid, then fight the nearest enemy.
-// 0.5.6 police truce: a gang's main body and its holdout group are pushed separately, each toward its own enemies.
+// 0.5.6 police truce: a partner faction's main body and its holdout group are pushed separately, each toward its
+// own enemies.
 float nearestEnemyDistance(const Fighter& f, int* factionOut);
 void pushFaction(int faction) {
     int list[kMaxFactions + 2];
     const int listCount = tacticalFactions(list, kMaxFactions + 2);
-    const bool truceGroups = g_truceActive && g_warPoliceTruce && isGangFaction(faction);
+    const bool truceGroups = g_truceActive && g_warPoliceTruce && isPartnerFaction(faction);
     for (int gi = 0; gi < (truceGroups ? 2 : 1); ++gi) {
         const bool holdout = gi == 1;
         KeroVec3 own{};
@@ -6974,7 +6968,7 @@ void pushFaction(int faction) {
             const int other = list[li];
             for (int ti = 0; ti < 2; ++ti) {
                 const bool otherHoldout = ti == 1;
-                if (otherHoldout && !isGangFaction(other)) continue;
+                if (otherHoldout && !isPartnerFaction(other)) continue;
                 if (other == faction && otherHoldout == holdout) continue;
                 if (!areEnemiesEx(faction, holdout, other, otherHoldout)) continue;
                 KeroVec3 c{};
@@ -7158,10 +7152,10 @@ void pursuitPass(double dt) {
     for (int oi = 0; oi < factionCount; ++oi) {
         const int faction = factions[(start + oi) % factionCount];
         if (factionAlive(faction) <= 0) continue;
-        // 0.5.6 police truce: a gang runs two tactical groups, its main body and its holdout fighters. Each group
+        // 0.5.6 police truce: a partner runs two tactical groups, its main body and its holdout fighters. Each group
         // has its own enemies, squad target and reissue timer (g_pursuit / g_holdoutPursuit). Without a truce every
-        // gang fighter has holdout=false, so there is only the main group.
-        const bool truceGroups = g_truceActive && g_warPoliceTruce && isGangFaction(faction);
+        // fighter has holdout=false, so there is only the main group.
+        const bool truceGroups = g_truceActive && g_warPoliceTruce && isPartnerFaction(faction);
         for (int gi = 0; gi < (truceGroups ? 2 : 1); ++gi) {
             const bool holdout = gi == 1;
             KeroVec3 own{};
@@ -7196,7 +7190,7 @@ void pursuitPass(double dt) {
                     const int other = factions[j];
                     for (int ti = 0; ti < 2; ++ti) {
                         const bool otherHoldout = ti == 1;
-                        if (otherHoldout && !isGangFaction(other)) continue;
+                        if (otherHoldout && !isPartnerFaction(other)) continue;
                         if (other == faction && otherHoldout == holdout) continue;
                         if (!areEnemiesEx(faction, holdout, other, otherHoldout)) continue;
                         if (pursueCooling(faction, holdout, other, otherHoldout, now)) continue;
@@ -7534,10 +7528,12 @@ bool isLawPed(const KeroPedInfoV1& info) {
     return info.category == KEROSENE_CATEGORY_LAW || isLawGroup(info) || isLawModelKey(info.model);
 }
 
-// FT_LOCAL factions are gang sides too: "Use locals" converts every gang plan to FT_LOCAL, and the old
+// FT_LOCAL factions are partner factions too: "Use locals" converts every gang plan to FT_LOCAL, and the old
 // FT_GANG-only scan then had nowhere to put a recruited gang ped. Never branch to kPoliceFaction here.
-bool isGangFaction(int i) {
-    return i >= 0 && i < g_planCount && (g_plans[i].type == FT_GANG || g_plans[i].type == FT_LOCAL);
+// Partners = every war faction plan that is not FT_LAW (gangs and locals). The Police Truce pauses partner mains
+// against each other, rolls holdouts only for partner fighters and treats law war factions as police.
+bool isPartnerFaction(int i) {
+    return i >= 0 && i < g_planCount && g_plans[i].type != FT_LAW;
 }
 
 int gangFactionFor(const KeroPedInfoV1& info, int flavour) {
@@ -7545,7 +7541,7 @@ int gangFactionFor(const KeroPedInfoV1& info, int flavour) {
     float best = 1e9f;
     int least = 1 << 29;
     for (int i = 0; i < g_planCount; ++i) {
-        if (!isGangFaction(i)) continue;
+        if (!isPartnerFaction(i)) continue;
         if (flavour >= 0 && std::strcmp(g_plans[i].label, kGangSets[flavour].label) == 0) match = i;
         if (byModel < 0)
             for (int m = 0; m < g_plans[i].modelCount; ++m)
@@ -7830,7 +7826,7 @@ int adoptTrucePolice(const KeroHandle* ambient, int count) {
     return adopted;
 }
 
-// Start the truce: adopt the ambient police found, split every gang into main body and holdout group, flip the
+// Start the truce: adopt the ambient police found, split every partner into main body and holdout group, flip the
 // relation matrix and drop stale pursuit state so the police (and holdouts) become the targets at once.
 void startTruce(const KeroHandle* ambient, int ambientCount) {
     if (g_truceActive) return;
@@ -7851,11 +7847,12 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
     ++g_truceStarts;
     int holdouts = 0, gangs = 0;
     for (int i = 0; i < g_planCount; ++i)
-        if (isGangFaction(i)) ++gangs;
+        if (isPartnerFaction(i)) ++gangs;
     for (Fighter& f : g_fighters) {
         // 0.5.8: wanted cops keep their police side and loadout through a truce too (holdout never applies).
+        // 0.5.10: law plan fighters are not partners, so they never roll holdouts either.
         if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop) continue;
-        f.holdout = isGangFaction(f.faction) && truceRollHoldout();
+        f.holdout = isPartnerFaction(f.faction) && truceRollHoldout();
         if (f.holdout) {
             ++holdouts;
             if (f.aaRole) {  // 0.5.6: an anti-air gunner that turns holdout leaves its crew slot at once
@@ -7872,7 +7869,7 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
     g_retargetTimer = 3.0;  // fresh fight orders on the next tick
     g_pursueTimer = 1.0;    // and a pursuit pass right away
     logf(KEROSENE_LOG_INFO,
-         "pedwar: truce: %d ambient police in the area (need %d): %d gangs pause, %d holdouts keep fighting",
+         "truce: %d ambient police in the area (need %d): %d gangs pause, %d holdouts keep fighting",
          ambientCount, g_warTruceNeed, gangs, holdouts);
 }
 
@@ -7902,7 +7899,7 @@ void endTruce(const char* why) {
     g_retargetTimer = 3.0;
     g_pursueTimer = 1.0;
     logf(KEROSENE_LOG_INFO,
-         "pedwar: truce over after %.0f s: %s; %d truce police released, %d killed this war, %d holdouts back to "
+         "truce over after %.0f s: %s; %d truce police released, %d killed this war, %d holdouts back to "
          "their gangs, cooldown %.0f s",
          held, why, released, g_trucePoliceKilled, holdouts, kTruceCooldown);
 }
@@ -8032,7 +8029,7 @@ int wantedBustersAlive() {
 // Partners: Watching -> every gang-type plan; Join faction A -> faction 0 only; Target -> none. Police and animals
 // are never partners (kPoliceFaction/kAnimalFaction are not gang plans).
 bool wantedAssistFaction(int faction) {
-    if (!g_warWantedBackup || !isGangFaction(faction)) return false;
+    if (!g_warWantedBackup || !isPartnerFaction(faction)) return false;
     if (g_role == 2) return false;
     if (g_role == 1) return faction == 0;
     return true;
@@ -8086,7 +8083,7 @@ int releaseAllWantedCops(const char* why, bool erase) {
 // Fighter creation on the UI fiber, so the flag persists for that fighter's whole life. Cops and animals never roll.
 bool rollingBusterFor(int faction) {
     if (!g_warWantedBackup || g_warBustersPct <= 0) return false;
-    if (!isGangFaction(faction) || faction < 0 || faction >= kMaxFactions) return false;
+    if (!isPartnerFaction(faction) || faction < 0 || faction >= kMaxFactions) return false;
     // 0.5.8 review L4: only partner-faction gang fighters roll as busters (Watching: every gang; Join faction A:
     // faction A only; Target: none) - matches the README wording.
     if (!wantedAssistFaction(faction)) return false;
@@ -8486,9 +8483,9 @@ void recruitPass() {
                 }
             }
         }
-        // 0.5.6 police truce: a gang recruit joining during a truce rolls the holdout chance; fighterSideFor puts
+        // 0.5.6 police truce: a partner recruit joining during a truce rolls the holdout chance; fighterSideFor puts
         // it on the holdout side for the ped_set_side calls below, and configureFighter re-applies the same side.
-        const bool hold = g_truceActive && g_warPoliceTruce && isGangFaction(faction) && truceRollHoldout();
+        const bool hold = g_truceActive && g_warPoliceTruce && isPartnerFaction(faction) && truceRollHoldout();
         const uint32_t side = fighterSideFor(faction, hold);
 
         bool adopted = false;
@@ -9085,10 +9082,12 @@ void buildMenus() {
                                 "How far around the zone recruits are taken (50-300 m; 0 follows the zone radius).",
                                 g_recruitRadius >= 50 ? g_recruitRadius : g_radius, 50, 300, 10, "%d m",
                                 onRecruitRadius, nullptr));
-        // 0.5.6 police truce: saved rows, snapshotted at startWar. Gang-vs-gang wars only (no law faction).
+        // 0.5.6 police truce: saved rows, snapshotted at startWar. Works in every formation; a law war faction acts
+        // as police, partners are the gang/local factions.
         saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Police truce",
-                                   "Gang-vs-gang wars only: enough ambient police in the zone make the gangs hold "
-                                   "fire while a share of each gang keeps fighting. Takes effect next war.",
+                                   "Every war formation: enough ambient police in the zone make the gangs hold "
+                                   "fire while a share of each gang keeps fighting (a police faction acts as "
+                                   "police). Takes effect next war.",
                                    g_policeTruce, onPoliceTruce, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Police needed",
                                  "Ambient police in the zone needed to start a truce. Takes effect next war.",
