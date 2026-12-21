@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.7 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.8 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.13.1-alpha (addon ABI 1.2).
@@ -38,7 +38,11 @@ Notes
 - "When You Go Inside" (station) and "Climb & Vault" are experimental and
   default OFF.
 - Combat data ids are hardcoded for game build 1794606036.
+- A downed (bleeding-out) guard is left alone (no tasks, no clearTasks) until it dies, its health is back at
+  full and it is not ragdolled, or its health holds steady (not ragdolled) for about 4.5 s - then the addon
+  resumes follow/arm/harden. The addon does not heal it, and a reclaim from state.ini adopts a down guard
+  without healing it. 0.1.8 removed the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.7 ready (...)".
+  "Bodyguards+ 0.1.8 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.
