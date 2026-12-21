@@ -1,0 +1,72 @@
+Stat Editor v0.1.0 - install guide
+==================================
+
+Stat Editor is a standalone Kerosene addon: one menu page that edits the
+player's Health, Stamina and Focus by hand, with a Lock toggle per stat that
+keeps the chosen value in place. It is not part of core Kerosene and modifies
+no Kerosene files.
+
+WHAT YOU NEED
+-------------
+- Grand Theft Auto VI (PC) with Kerosene (https://kerosene.gg) installed and
+  Kerosene 0.14.2-alpha or later is recommended; stock Kerosene 0.12/0.13/0.14.2
+  and the ABI 1.6 World-API fork also load the addon.
+- The release zip: kerosene-statedit-v0.1.0.zip
+
+INSTALL
+-------
+1. Close the game.
+2. Open the zip. Copy mods\StatEditor.asi into the addon folder under your
+   GTA VI install, next to Kerosene's own files:
+
+       mods\Kerosene\addons\io.github.atatotata.statedit\StatEditor.asi
+
+   Create the io.github.atatotata.statedit folder if it does not exist.
+3. Start the game and open the Kerosene menu.
+4. Go to Addons -> Stat Editor. The page header reads
+   "Stat Editor: manual player Health, Stamina and Focus".
+
+The README.txt and THIRD-PARTY.md in the zip are documentation only.
+
+FIRST USE
+---------
+- Change "Health Value", "Stamina Value" or "Focus Value" with the stepper:
+  the new value applies immediately.
+- Switch "Lock Health", "Lock Stamina" or "Lock Focus" on to hold the chosen
+  value; the addon re-checks it about every half second and re-applies it if
+  it drifted. Locks start off each session and are not saved.
+- The "... Now" rows show the live values. "Focus Now" shows "off" while Focus
+  is disabled for the current character, and the Focus editor is marked N/A.
+- Each change writes one line to ViceHook.log saying what the game read back
+  ("statedit: ...").
+
+UPGRADING
+---------
+Close the game and replace StatEditor.asi with the new one. Your chosen values
+live in values.ini in the addon folder (managed by Kerosene) and are kept.
+
+UNINSTALL
+---------
+Close the game and delete the folder
+
+    mods\Kerosene\addons\io.github.atatotata.statedit\
+
+Nothing else was changed by the addon.
+
+TROUBLESHOOTING
+---------------
+- No Stat Editor page: look in ViceHook.log for "statedit:" or
+  "addon io.github.atatotata.statedit". "statedit: Stat Editor 0.1.0 ready
+  (...)" means it loaded. A rejected-ABI line means Kerosene is older than
+  addon API 1.0.
+- The Stamina and Focus setters are experimental. Find the
+  "statedit: stamina: set" / "statedit: focus: set" line: the read-back value
+  shows what the game actually accepted.
+- A Lock keeps flipping a stat back: that is the Lock re-applying the chosen
+  value. Switch the Lock off to stop it.
+
+LICENCES
+--------
+MIT. See LICENSE and THIRD-PARTY.md. Not affiliated with Rockstar Games,
+Take-Two, the VIctory authors, ScriptHook VI, ViceHook, or the Kerosene
+authors.

@@ -1,0 +1,579 @@
+// Stat Editor - a standalone Kerosene addon for manually editing the player's Health, Stamina and Focus, with a
+// Lock toggle per stat that keeps the chosen value in place.
+//
+// One page, "Stat Editor": a live readout row per stat (throttled to 0.5 s like core Kerosene's focusText), a
+// numeric editor (Kerosene's add_int / add_float stepper rows) and a Lock toggle. A value applies as soon as it
+// is changed and when its Lock is switched on. The tick re-checks the locks every ~0.45 s and re-applies the
+// chosen value if it drifted; it never touches the player when the player ped is missing or dead.
+//
+// The chosen values are saved through Kerosene's own item_set_saved (values.ini in the addon folder). The Lock
+// toggles are not saved: they start off every session. A saved value that Kerosene hands back on the first
+// frames after load only fills the editors; it is not applied until the player changes something or switches a
+// Lock on.
+//
+// Natives: Health uses the same calls as core Kerosene's Heal (GET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH,
+// SET_ENTITY_HEALTH). Stamina and Focus use named natives only (no unnamed setters, no SET_AMMO_IN_CLIP):
+// the Focus calls are the ones core Kerosene's Focus feature uses, the stamina calls are the ones core's
+// Unlimited Stamina uses (_RESTORE_PED_STAMINA) plus the stamina getters. The stamina and Focus setters are
+// estimated rather than verified in game, so every user change logs what the game read back.
+//
+// Callbacks run on Kerosene's menu fiber: nothing here waits, and there are no jobs. Every native goes through
+// the SEH guard in `gd` (the same helper pattern Bodyguards+ uses): a faulting native is switched off for the
+// session and logged once.
+#define NOMINMAX
+#include "kerosene_addon.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "nativecaller.h"  // ViceHook SDK: vh::invoke
+
+namespace {
+
+using std::string;
+
+const KeroseneApiV1* g_api = nullptr;
+void* g_ctx = nullptr;
+
+// ---------------------------------------------------------------------------------------------------------------
+// logging, time
+// ---------------------------------------------------------------------------------------------------------------
+
+double nowSec() { return double(GetTickCount64()) * 0.001; }
+
+string fmt(const char* f, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    return buf;
+}
+
+void klog(int level, const char* f, ...) {
+    if (!g_api) return;
+    char buf[512];
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    g_api->log(g_ctx, level, buf);
+}
+
+// Rate-limited log: at most one line a second, and a burst keeps only the newest line, written once the window
+// has passed (see flushThrottled in onTick). Used for the setter read-backs so a field test can tell what the
+// estimated stamina / Focus setters did without flooding ViceHook.log.
+struct Throttled {
+    double nextAt = 0;
+    string pending;
+};
+void throttledLog(Throttled& t, double now, const string& line) {
+    if (now >= t.nextAt) {
+        klog(0, "%s", line.c_str());
+        t.nextAt = now + 1.0;
+        t.pending.clear();
+    } else {
+        t.pending = line;
+    }
+}
+void flushThrottled(Throttled& t, double now) {
+    if (!t.pending.empty() && now >= t.nextAt) {
+        klog(0, "%s", t.pending.c_str());
+        t.pending.clear();
+        t.nextAt = now + 1.0;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// natives (ViceHook SDK, third_party\vicehook\inc\natives.h; the function names are the ones natives.h uses)
+// ---------------------------------------------------------------------------------------------------------------
+
+enum : uint64_t {
+    N_PLAYER_PED = 0x6471F11FF69D8A77ull,        // PLAYER_PED_ID()
+    N_EXISTS = 0xD1F0E9882BD42914ull,            // DOES_ENTITY_EXIST(p)
+    N_IS_PED = 0xD225B15A307E896Eull,            // IS_ENTITY_A_PED(p)
+    N_IS_DEAD = 0x18AFB44582A4E077ull,           // IS_ENTITY_DEAD(p)
+    N_ENTITY_HEALTH = 0x158C3F087DC97878ull,     // GET_ENTITY_HEALTH(p)
+    N_ENTITY_MAX_HEALTH = 0x92E8F3C3EA28A89Full, // GET_ENTITY_MAX_HEALTH(p, FALSE)
+    N_SET_HEALTH = 0x742054EA53D89812ull,        // SET_ENTITY_HEALTH(p, value, Entity{}, FALSE, FALSE)
+    N_GET_STAMINA = 0x76C5574A88A5E358ull,       // _GET_PED_STAMINA(p) -> float
+    N_GET_MAX_STAMINA = 0x49EC11AA34BD501Dull,   // _GET_PED_MAX_STAMINA(p) -> float
+    N_RESET_STAMINA = 0x38FC39F2C9AEC500ull,     // _RESET_PED_STAMINA(p)
+    N_RESTORE_STAMINA = 0x76405DE098A97F2Full,   // _RESTORE_PED_STAMINA(p, amount) (core: 100.f = full)
+    N_CHANGE_STAMINA = 0x3F1794613C2B48ABull,    // _CHANGE_PED_STAMINA(p, delta) -> BOOL
+    N_SPECIAL_ENABLED = 0xA062B76B21937A68ull,   // IS_SPECIAL_ABILITY_ENABLED(p, 0)
+    N_SPECIAL_AMOUNT = 0xCB46515410D66217ull,    // VI_GET_PLAYER_SPECIAL_ABILITY_AMOUNT(p, 0) -> float
+    N_SPECIAL_CHARGE = 0x8C63A2329E25363Cull,    // VI_CHARGE_SPECIAL_ABILITY(p, 0, amount, TRUE, FALSE)
+    N_SPECIAL_RESET = 0x5C6F8422C801AE63ull,     // VI_RESET_PLAYER_SPECIAL_ABILITY(p, 0)
+};
+
+namespace gd {
+
+struct OffEntry {
+    uint64_t id;
+};
+OffEntry g_offs[64];
+int g_offCount = 0;
+
+bool off(uint64_t id) {
+    for (int i = 0; i < g_offCount; ++i)
+        if (g_offs[i].id == id) return true;
+    return false;
+}
+
+void markOff(uint64_t id, const char* name) {
+    for (int i = 0; i < g_offCount; ++i)
+        if (g_offs[i].id == id) return;
+    if (g_offCount < int(sizeof g_offs / sizeof g_offs[0])) g_offs[g_offCount++].id = id;
+    klog(1, "statedit: native %s (0x%016llX) faulted: off for this session", name, (unsigned long long)id);
+}
+
+template <class R, class... A>
+R ncall(uint64_t id, const char* name, A... a) {
+    if (off(id)) return R{};
+    __try {
+        return vh::invoke<R>(id, a...);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        markOff(id, name);
+        return R{};
+    }
+}
+
+template <class... A>
+void ncallv(uint64_t id, const char* name, A... a) {
+    if (off(id)) return;
+    __try {
+        vh::invoke<void>(id, a...);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        markOff(id, name);
+    }
+}
+
+}  // namespace gd
+
+using gd::ncall;
+using gd::ncallv;
+
+// ---------------------------------------------------------------------------------------------------------------
+// the player ped
+// ---------------------------------------------------------------------------------------------------------------
+
+bool same(const Entity& a, const Entity& b) { return a.a == b.a && a.b == b.b; }
+
+Entity playerPed() { return ncall<Entity>(N_PLAYER_PED, "PLAYER_PED_ID"); }
+
+bool isPed(const Entity& e) {
+    return e.valid() && ncall<bool>(N_EXISTS, "DOES_ENTITY_EXIST", e) && ncall<bool>(N_IS_PED, "IS_ENTITY_A_PED", e);
+}
+
+// Alive and a ped: every apply re-checks this right before touching the game, and the locks skip everything
+// while it does not hold (loading screen, dead player, respawn).
+bool alive(const Entity& e) { return isPed(e) && !ncall<bool>(N_IS_DEAD, "IS_ENTITY_DEAD", e); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// settings and state (the chosen values; Locks start off every session)
+// ---------------------------------------------------------------------------------------------------------------
+
+constexpr int kHealthEditorMax = 1000, kHealthStep = 5, kHealthInit = 100;
+constexpr float kStaminaEditorMax = 200.f, kStaminaStep = 5.f, kStaminaInit = 100.f;
+constexpr float kFocusEditorMax = 100.f, kFocusStep = 0.5f;
+constexpr float kFocusInit = 13.f;    // core Kerosene: Focus level 1 holds about 13, 7 per full charge
+constexpr float kFocusCharge = 100.f; // core Kerosene's kFocusCharge (one full VI_CHARGE_SPECIAL_ABILITY call)
+constexpr float kStaminaEps = 0.5f, kFocusEps = 0.25f;
+constexpr double kLockEvery = 0.45, kReadEvery = 0.5, kFocusFullTtl = 30.0;
+constexpr double kAcceptAfter = 0.5;  // saved-value restores arrive right after init; changes before this are not applied
+
+int g_healthWant = kHealthInit;
+float g_staminaWant = kStaminaInit;
+float g_focusWant = kFocusInit;
+bool g_lockHealth = false, g_lockStamina = false, g_lockFocus = false;
+
+// The Focus level the last apply actually reached (it can overshoot the target because a charge has a
+// minimum size, and it is clamped to the character's full meter). The Focus lock re-applies when the meter
+// drops below this, so a target above full or a coarse charge never starts a re-apply loop.
+float g_focusHold = 0.f;
+bool g_focusHoldSet = false;  // the last apply ran with Focus enabled on this character
+// Full Focus meter as the game counts it, learned by charging until a charge adds nothing (core refillFocus
+// loop). Cached per ped for a while.
+Entity g_fullPed{};
+double g_fullAt = -1e9;
+float g_fullVal = 0.f;
+bool g_focusBadgeNa = false;
+
+Throttled g_logHealth, g_logStamina, g_logFocus;
+double g_initAt = 0, g_lastLock = 0;
+bool g_acceptChanges = false;
+
+// Menu rows (0 = not created).
+KeroMenu g_page = 0;
+KeroItem g_itHealthValue = 0, g_itStaminaValue = 0, g_itFocusValue = 0;
+
+// ---------------------------------------------------------------------------------------------------------------
+// stat reads and applies
+// ---------------------------------------------------------------------------------------------------------------
+
+int maxHealthOf(const Entity& p) {
+    const int m = ncall<int>(N_ENTITY_MAX_HEALTH, "GET_ENTITY_MAX_HEALTH", p, 0);
+    return m > 0 ? m : 1;
+}
+int healthOf(const Entity& p) { return ncall<int>(N_ENTITY_HEALTH, "GET_ENTITY_HEALTH", p); }
+
+float maxStaminaOf(const Entity& p) {
+    const float m = ncall<float>(N_GET_MAX_STAMINA, "_GET_PED_MAX_STAMINA", p);
+    return m > 0.f ? m : 100.f;
+}
+float staminaOf(const Entity& p) { return ncall<float>(N_GET_STAMINA, "_GET_PED_STAMINA", p); }
+
+bool focusEnabled(const Entity& p) { return ncall<bool>(N_SPECIAL_ENABLED, "IS_SPECIAL_ABILITY_ENABLED", p, 0); }
+float focusAmountOf(const Entity& p) { return ncall<float>(N_SPECIAL_AMOUNT, "VI_GET_PLAYER_SPECIAL_ABILITY_AMOUNT", p, 0); }
+void focusReset(const Entity& p) { ncallv(N_SPECIAL_RESET, "VI_RESET_PLAYER_SPECIAL_ABILITY", p, 0); }
+void focusCharge(const Entity& p, float amount) {
+    ncallv(N_SPECIAL_CHARGE, "VI_CHARGE_SPECIAL_ABILITY", p, 0, amount, 1, 0);
+}
+
+// Health: the same call shape as core Kerosene's Heal (GET_ENTITY_MAX_HEALTH(p, FALSE) then
+// SET_ENTITY_HEALTH(p, value, Entity{}, FALSE, FALSE)). The choice is clamped to 1..current max.
+void applyHealth(const Entity& p, int want, const char* what) {
+    const int mx = maxHealthOf(p);
+    const int v = std::min(std::max(want, 1), mx);
+    ncallv(N_SET_HEALTH, "SET_ENTITY_HEALTH", p, v, Entity{}, 0, 0);
+    const int read = healthOf(p);
+    throttledLog(g_logHealth, nowSec(), fmt("statedit: %s %d -> read back %d (max %d)", what, v, read, mx));
+}
+
+// Stamina: reset to 0, restore the target (core's Unlimited Stamina calls _RESTORE_PED_STAMINA(p, 100.f)),
+// read back; if that is not near the target, try the change-style call with the difference. Read-back logged.
+float applyStamina(const Entity& p, float want, const char* what) {
+    const float mx = maxStaminaOf(p);
+    const float target = std::min(std::max(want, 0.f), mx);
+    ncallv(N_RESET_STAMINA, "_RESET_PED_STAMINA", p);
+    if (target > 0.f) ncallv(N_RESTORE_STAMINA, "_RESTORE_PED_STAMINA", p, target);
+    float read = staminaOf(p);
+    if (std::fabs(read - target) > kStaminaEps) {
+        ncall<bool>(N_CHANGE_STAMINA, "_CHANGE_PED_STAMINA", p, target - read);
+        read = staminaOf(p);
+    }
+    throttledLog(g_logStamina, nowSec(), fmt("statedit: %s %.1f -> read back %.1f (max %.1f)", what, target, read, mx));
+    return read;
+}
+
+// Focus: reset to 0, then charge in steps until the meter is at the target or a charge adds nothing (core's
+// refillFocus loop, bounded to 64 charges). 0 just resets. The full meter depends on the character's Focus
+// level: it is learned by charging until no change and cached (g_fullVal). The first full charge tells how much
+// one charge adds on this character; a target below that is approached with a scaled charge amount.
+float applyFocus(const Entity& p, float want, const char* what) {
+    if (!focusEnabled(p)) {
+        g_focusHold = 0.f;
+        g_focusHoldSet = false;
+        throttledLog(g_logFocus, nowSec(), "statedit: focus: this character's Focus is off; nothing changed");
+        return 0.f;
+    }
+    const double t = nowSec();
+    focusReset(p);
+    float read = focusAmountOf(p);
+    if (want <= 0.f) {
+        g_focusHold = read;
+        g_focusHoldSet = true;
+        throttledLog(g_logFocus, t, fmt("statedit: %s 0.0 -> read back %.2f", what, read));
+        return read;
+    }
+    // Full: charge until a charge adds nothing.
+    float was = read;
+    int charges = 0;
+    for (int i = 0; i < 64; ++i) {
+        focusCharge(p, kFocusCharge);
+        const float cur = focusAmountOf(p);
+        if (cur <= was + 0.01f) break;
+        was = cur;
+        ++charges;
+    }
+    const float full = was;
+    g_fullPed = p;
+    g_fullAt = t;
+    g_fullVal = full;
+    float readback = full;
+    if (want < full - 0.01f && full > 0.f && charges > 0) {
+        focusReset(p);
+        const float per = full / float(charges);  // what one full charge adds on this character
+        for (int i = 0; i < 64; ++i) {
+            const float cur = focusAmountOf(p);
+            if (cur >= want - 0.01f) break;
+            const float remain = want - cur;
+            const float step = remain < per ? kFocusCharge * (remain / per) : kFocusCharge;
+            focusCharge(p, step);
+            const float after = focusAmountOf(p);
+            if (after <= cur + 0.001f) break;
+        }
+        readback = focusAmountOf(p);
+    }
+    g_focusHold = readback;
+    g_focusHoldSet = true;
+    throttledLog(g_logFocus, t, fmt("statedit: %s %.2f -> read back %.2f (full %.2f)", what, want, readback, full));
+    return readback;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// live readout rows (throttled 0.5 s; the function runs every frame while the row is drawn, so keep it cheap)
+// ---------------------------------------------------------------------------------------------------------------
+
+double g_rdHealthNext = 0, g_rdStaminaNext = 0, g_rdFocusNext = 0;
+char g_rdHealth[64] = "", g_rdStamina[64] = "", g_rdFocus[64] = "";
+
+void readHealth(void*, char* out, uint32_t cap) {
+    const double t = nowSec();
+    if (t >= g_rdHealthNext) {
+        g_rdHealthNext = t + kReadEvery;
+        const Entity p = playerPed();
+        if (!alive(p)) snprintf(g_rdHealth, sizeof g_rdHealth, "no player");
+        else snprintf(g_rdHealth, sizeof g_rdHealth, "%d / %d", healthOf(p), maxHealthOf(p));
+    }
+    snprintf(out, cap, "%s", g_rdHealth);
+}
+
+void readStamina(void*, char* out, uint32_t cap) {
+    const double t = nowSec();
+    if (t >= g_rdStaminaNext) {
+        g_rdStaminaNext = t + kReadEvery;
+        const Entity p = playerPed();
+        if (!alive(p)) snprintf(g_rdStamina, sizeof g_rdStamina, "no player");
+        else snprintf(g_rdStamina, sizeof g_rdStamina, "%.1f / %.1f", staminaOf(p), maxStaminaOf(p));
+    }
+    snprintf(out, cap, "%s", g_rdStamina);
+}
+
+void readFocus(void*, char* out, uint32_t cap) {
+    const double t = nowSec();
+    if (t >= g_rdFocusNext) {
+        g_rdFocusNext = t + kReadEvery;
+        const Entity p = playerPed();
+        if (!alive(p)) snprintf(g_rdFocus, sizeof g_rdFocus, "no player");
+        else if (!focusEnabled(p)) snprintf(g_rdFocus, sizeof g_rdFocus, "off");
+        else if (same(p, g_fullPed) && t - g_fullAt < kFocusFullTtl && g_fullVal > 0.f)
+            snprintf(g_rdFocus, sizeof g_rdFocus, "%.1f / %.1f", focusAmountOf(p), g_fullVal);
+        else snprintf(g_rdFocus, sizeof g_rdFocus, "%.1f", focusAmountOf(p));
+    }
+    snprintf(out, cap, "%s", g_rdFocus);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// row callbacks (menu fiber - quick work only, never WAIT)
+// ---------------------------------------------------------------------------------------------------------------
+
+void onHealthChanged(int32_t v) {
+    g_healthWant = std::min(std::max(int(v), 1), kHealthEditorMax);
+    if (!g_acceptChanges) return;  // a saved value restored at load: kept in the editor, not applied yet
+    const Entity p = playerPed();
+    if (!alive(p)) {
+        klog(1, "statedit: health: no live player ped; value %d kept for the next apply", g_healthWant);
+        return;
+    }
+    applyHealth(p, g_healthWant, "health: set");
+}
+
+void onStaminaChanged(float v) {
+    g_staminaWant = std::min(std::max(v, 0.f), kStaminaEditorMax);
+    if (!g_acceptChanges) return;
+    const Entity p = playerPed();
+    if (!alive(p)) {
+        klog(1, "statedit: stamina: no live player ped; value %.1f kept for the next apply", g_staminaWant);
+        return;
+    }
+    applyStamina(p, g_staminaWant, "stamina: set");
+}
+
+void onFocusChanged(float v) {
+    g_focusWant = std::min(std::max(v, 0.f), kFocusEditorMax);
+    if (!g_acceptChanges) return;
+    const Entity p = playerPed();
+    if (!alive(p)) {
+        klog(1, "statedit: focus: no live player ped; value %.2f kept for the next apply", g_focusWant);
+        return;
+    }
+    applyFocus(p, g_focusWant, "focus: set");
+}
+
+// Switching a Lock on applies the chosen value at once.
+void onLockHealth(int32_t on) {
+    g_lockHealth = on != 0;
+    g_logHealth.nextAt = 0;  // a Lock switch always logs its apply right away
+    if (g_lockHealth) onHealthChanged(g_healthWant);
+}
+
+void onLockStamina(int32_t on) {
+    g_lockStamina = on != 0;
+    g_logStamina.nextAt = 0;
+    if (g_lockStamina) onStaminaChanged(g_staminaWant);
+}
+
+void onLockFocus(int32_t on) {
+    g_lockFocus = on != 0;
+    g_logFocus.nextAt = 0;
+    if (g_lockFocus) onFocusChanged(g_focusWant);
+}
+
+void updateFocusBadge(bool enabled) {
+    if (!g_api || !KEROSENE_API_HAS(g_api, item_set_badge) || !g_itFocusValue) return;
+    const bool na = !enabled;
+    if (na == g_focusBadgeNa) return;
+    g_focusBadgeNa = na;
+    g_api->item_set_badge(g_ctx, g_itFocusValue, na ? KEROSENE_BADGE_NA : KEROSENE_BADGE_NONE);
+}
+
+// Every frame (Kerosene calls the tick each frame): flush rate-limited log lines, then every ~0.45 s check
+// the locks and re-apply the chosen value if the stat drifted.
+void onTick(void*, double) {
+    if (!g_api) return;
+    const double t = nowSec();
+    flushThrottled(g_logHealth, t);
+    flushThrottled(g_logStamina, t);
+    flushThrottled(g_logFocus, t);
+    if (!g_acceptChanges && t - g_initAt >= kAcceptAfter) g_acceptChanges = true;
+    if (t - g_lastLock < kLockEvery) return;
+    g_lastLock = t;
+    const Entity p = playerPed();
+    if (!alive(p)) return;  // never apply on a missing or dead player ped
+    const bool focusOn = focusEnabled(p);
+    updateFocusBadge(focusOn);
+    if (g_lockHealth) {
+        const int mx = maxHealthOf(p);
+        const int target = std::min(std::max(g_healthWant, 1), mx);
+        if (healthOf(p) != target) applyHealth(p, target, "health lock: re-applied");
+    }
+    if (g_lockStamina) {
+        const float mx = maxStaminaOf(p);
+        const float target = std::min(std::max(g_staminaWant, 0.f), mx);
+        if (std::fabs(staminaOf(p) - target) > kStaminaEps) applyStamina(p, target, "stamina lock: re-applied");
+    }
+    if (g_lockFocus && focusOn) {
+        // 0 holds the meter empty; any other value holds the level the last apply reached (applied once first).
+        const float cur = focusAmountOf(p);
+        const bool drift = g_focusWant <= 0.f ? cur > kFocusEps : (!g_focusHoldSet || cur < g_focusHold - kFocusEps);
+        if (drift) applyFocus(p, g_focusWant, "focus lock: re-applied");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// menu
+// ---------------------------------------------------------------------------------------------------------------
+
+void buildMenu() {
+    void* c = g_ctx;
+    g_page = g_api->menu_create(c, "Stat Editor");
+    if (!g_page) return;
+    const bool header = KEROSENE_API_HAS(g_api, add_header);
+    const bool save = KEROSENE_API_HAS(g_api, item_set_saved);
+    if (header) g_api->add_header(c, g_page, "Stat Editor: manual player Health, Stamina and Focus");
+
+    // Health
+    if (header) g_api->add_header(c, g_page, "Health");
+    g_api->add_info(c, g_page, "Health Now", "Your current Health and your character's maximum Health.", readHealth, nullptr);
+    g_itHealthValue = g_api->add_int(c, g_page, "Health Value",
+                                     "The Health to set: 1 up to your character's maximum (a higher choice is clamped to the "
+                                     "maximum). Applies as soon as you change it; Lock Health holds it.",
+                                     g_healthWant, 1, kHealthEditorMax, kHealthStep, "%d", [](void*, int32_t v) { onHealthChanged(v); },
+                                     nullptr);
+    if (save && g_itHealthValue) g_api->item_set_saved(c, g_itHealthValue, 1);
+    g_api->add_toggle(c, g_page, "Lock Health",
+                      "Holds Health at Health Value: re-applied about every half second if it goes down or up. Never while "
+                      "the player ped is missing or dead.",
+                      0, [](void*, int32_t v) { onLockHealth(v); }, nullptr);
+
+    // Stamina
+    if (header) g_api->add_header(c, g_page, "Stamina");
+    g_api->add_info(c, g_page, "Stamina Now", "Your current Stamina and your character's maximum Stamina.", readStamina, nullptr);
+    g_itStaminaValue = g_api->add_float(c, g_page, "Stamina Value",
+                                        "The Stamina to set: 0 up to your character's maximum (a higher choice is clamped; the "
+                                        "setter is experimental - ViceHook.log shows what the game read back). Applies as soon as "
+                                        "you change it; Lock Stamina holds it.",
+                                        g_staminaWant, 0.f, kStaminaEditorMax, kStaminaStep, "%.0f",
+                                        [](void*, float v) { onStaminaChanged(v); }, nullptr);
+    if (save && g_itStaminaValue) g_api->item_set_saved(c, g_itStaminaValue, 1);
+    g_api->add_toggle(c, g_page, "Lock Stamina",
+                      "Holds Stamina at Stamina Value: re-applied about every half second if it drifts. Never while the player "
+                      "ped is missing or dead.",
+                      0, [](void*, int32_t v) { onLockStamina(v); }, nullptr);
+
+    // Focus
+    if (header) g_api->add_header(c, g_page, "Focus");
+    g_api->add_info(c, g_page, "Focus Now",
+                    "Your current Focus meter; \"off\" when Focus is disabled for this character. The full value depends on "
+                    "your Focus level and is shown once the addon has learned it.",
+                    readFocus, nullptr);
+    g_itFocusValue = g_api->add_float(c, g_page, "Focus Value",
+                                      "The Focus meter to set: 0 empties it; a value at or above the full meter fills it (the "
+                                      "meter is charged in steps, so the result can land a little above the choice - "
+                                      "ViceHook.log shows what the game read back). Marked N/A while Focus is off for this "
+                                      "character. Applies as soon as you change it; Lock Focus holds it.",
+                                      g_focusWant, 0.f, kFocusEditorMax, kFocusStep, "%.1f",
+                                      [](void*, float v) { onFocusChanged(v); }, nullptr);
+    if (save && g_itFocusValue) g_api->item_set_saved(c, g_itFocusValue, 1);
+    g_api->add_toggle(c, g_page, "Lock Focus",
+                      "Holds Focus at Focus Value: re-applied about every half second when the meter drops below it. Does "
+                      "nothing while Focus is off for this character or the player ped is missing or dead.",
+                      0, [](void*, int32_t v) { onLockFocus(v); }, nullptr);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// exports
+// ---------------------------------------------------------------------------------------------------------------
+
+extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* out) {
+    if (!out) return KEROSENE_BAD_ARG;
+    out->size = sizeof(KeroseneAddonInfoV1);
+    out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
+    // The oldest addon API this needs: 1.0. Everything newer (add_header, item_set_saved, item_set_badge) is
+    // behind KEROSENE_API_HAS, so reporting the header's minor (6 in the vendored World-API fork, 3 in stock
+    // 0.14.2) would make stock Kerosene 0.14.2 and older 1.x builds refuse it.
+    out->abi_minor = 0;
+    out->flags = 0;
+    snprintf(out->id, sizeof out->id, "io.github.atatotata.statedit");
+    snprintf(out->name, sizeof out->name, "Stat Editor");
+    snprintf(out->version, sizeof out->version, "0.1.0");
+    return KEROSENE_OK;
+}
+
+extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
+    if (!api) return KEROSENE_BAD_ARG;
+    // Require only the stock prefix fields this addon calls unconditionally (ABI 1.0 rows, log, register_tick).
+    // The vendored header is the World-API fork's ABI 1.6 superset of stock 0.14.2 (ABI 1.3); a full-size check
+    // would refuse stock Kerosene 0.14.2 (minor 3) and older 1.x builds. The optional fields are behind KEROSENE_API_HAS at use.
+    if (api->abi_major != KEROSENE_ADDON_ABI_MAJOR || !KEROSENE_API_HAS(api, register_tick) ||
+        !KEROSENE_API_HAS(api, menu_create) || !KEROSENE_API_HAS(api, add_toggle) ||
+        !KEROSENE_API_HAS(api, add_int) || !KEROSENE_API_HAS(api, add_float) ||
+        !KEROSENE_API_HAS(api, add_info) || !KEROSENE_API_HAS(api, log))
+        return KEROSENE_UNSUPPORTED_ABI;
+    g_api = api;
+    g_ctx = api->context;
+    g_initAt = nowSec();
+    g_acceptChanges = false;
+    g_lastLock = 0;
+    g_focusHold = 0.f;
+    g_focusHoldSet = false;
+    g_fullPed = Entity{};
+    g_fullAt = -1e9;
+    g_focusBadgeNa = false;
+    g_logHealth = Throttled{};
+    g_logStamina = Throttled{};
+    g_logFocus = Throttled{};
+    buildMenu();
+    api->register_tick(g_ctx, onTick, nullptr);
+    klog(0, "statedit: Stat Editor %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.0",
+         api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
+    return KEROSENE_OK;
+}
+
+extern "C" KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown(void) {
+    // Nothing to undo: the stats are the player's own game state, the Locks are off and the tick stops with us.
+    g_api = nullptr;
+    g_ctx = nullptr;
+    g_lockHealth = g_lockStamina = g_lockFocus = false;
+}
