@@ -41,6 +41,34 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   Version bumped 0.5.11-dev -> 0.5.12-dev. Validation is static/build only (build `/W4` clean, 3 exports), not
   verified in-game.
 
+### Fixed
+
+- No-weapon fallback review fixes (0.5.11-dev fix carried in 0.5.12-dev):
+  - Finite ammo was bypassed while an empty episode was running: the `ped_ammo_get` `BAD_ARG` re-check in the
+    empty pass queued an arm check for any finite fighter not on the bat, including one Kerosene had stripped
+    mid-episode or one with a melee bat give pending, which could hand out fresh T0 guns and undo When Empty
+    Melee/Retreat/Resupply. The check now only runs for a fighter that has not reached the empty state yet
+    (`ammoEmptyAction == -1`, no melee bat pending or given, not on the bat), once per episode and then every
+    10 s while it is still marked unarmed (the re-check skips the deferral and is not counted again).
+  - The bat-only / unarmed flags were sticky: `meleeFallback` was set by the melee bat give and never cleared,
+    so a fighter stayed pinned to the Assault (CHASE) style, was skipped by the combat-style refresh and was
+    counted as no-gun in telemetry forever. Flags are now cleared when `ped_ammo_get` reads rounds again, when
+    a resupply result arrives, or when any arm step reports a real gun (`WPN_ARMED`); the style is refreshed
+    again and telemetry shows the current state. The melee bat give (`ARM_MELEE`) only sets the bat-only flag
+    (and the Assault pin) when the fighter actually holds the bat.
+  - `KEROSENE_PEDFLAG_ARMED` (`IS_PED_ARMED(ped, 2)`, unverified whether it means "gun") was read right after
+    `ped_arm_set`, whose collection give can land late, and its "no" marked the fighter unarmed, which made
+    `retargetAll` walk it into 6 m instead of shooting. A "yes" is still trusted, but "no" is only evidence
+    together with `ped_ammo_set`/`ped_ammo_get` answering `BAD_ARG` on the weapon in hand; dead/gone peds and
+    failed reads are unknown and change nothing; without `ped_ammo_get` nothing is marked and normal fight
+    orders stay. A positive "nothing in hand" verdict now queues a deferred re-verify on the worker about one
+    second later (`ARM_RECHECK`, held in the arm queue until due; the T0 give loadout is not retried when it
+    just ran) before the bat is handed out; the bat give failing leaves the fighter positively unarmed
+    (walk-to-target, falling back to `ped_fight` when the target position is unknown).
+  - The no-weapon summary counter counts arm episodes once, not every 10 s re-check; anti-air gunners and
+    vehicle busters that fall back to the Heavy set get the same re-verify / T0 / bat fallback (truce and wanted
+    cops still never enter the arm queue), and the README wording on that is corrected.
+
 ## [Unreleased] - 0.5.11-dev
 
 ### Added

@@ -344,8 +344,11 @@ bool ammoMeleePending = false;     // melee bat give queued on the worker, resul
 bool ammoMeleeRetry = false;       // the bat give failed once: retry it on a later pass
 bool ammoMeleeSidearm = false;     // melee mode: the sidearm was re-given and tracked once (do not loop it)
 int ammoMeleeTries = 0;            // bat give attempts queued this empty episode
-    // 0.5.12 no-weapon fallback: meleeFallback = the worker found no weapon in hand after arming and gave the
-    // Baseball Bat (equipped); unarmed = that fallback failed too (the fighter is walked to its target instead).
+    // 0.5.12 no-weapon fallback (current state, not history): meleeFallback = the worker positively found nothing
+    // in hand after arming and gave the Baseball Bat (equipped; bat-only, pinned Assault); unarmed = positively
+    // nothing in hand and the bat give failed too (the fighter is walked to its target instead). Both are cleared
+    // again when a real gun is found (rounds in hand again, or an arm step reports WPN_ARMED). A flag-only "not
+    // armed" read never sets either flag (unknown, normal fight orders stay).
     bool meleeFallback = false;
     bool unarmed = false;
     double noWeaponAt = -1e9;          // last time the empty pass queued a no-weapon check for this fighter
@@ -958,8 +961,29 @@ struct ArmItem {
     // 0.5.5 finite ammo kinds: 0 = arm (loadout / tier set), 1 = cap the rounds in hand only (no re-give),
     // 2 = resupply (re-give the loadout, then cap), 3 = melee (give the proven bat once after Kerosene strips the
     // gun; type 1 = also re-give and equip the T0 sidearm and track it, 0 = bat only).
+    // 0.5.12 review: 4 = deferred re-verify (~1 s after an arm step found nothing in hand, before the bat is
+    // handed out); giveTried = the T0 give loadout already ran for this ped (skip it on the re-check);
+    // recheckTick = a periodic 10 s re-check of an already unarmed fighter (no deferral, not counted again);
+    // notBefore = steady_clock seconds before which the item waits in the queue.
+    bool giveTried = false;
+    bool recheckTick = false;
+    double notBefore = 0.0;
 };
-enum { ARM_ARM = 0, ARM_AMMO_ONLY = 1, ARM_RESUPPLY = 2, ARM_MELEE = 3 };
+enum { ARM_ARM = 0, ARM_AMMO_ONLY = 1, ARM_RESUPPLY = 2, ARM_MELEE = 3, ARM_RECHECK = 4 };
+// 0.5.12: what an arm step found the ped holding (AmmoJobResult.weapon / armSpawnedFighter result).
+enum {
+    WPN_NOT_CHECKED = -1,  // leave the fighter's no-gun flags alone (melee/plain outcomes without a check)
+    WPN_UNARMED = 0,       // positive "nothing in hand" and no fallback could be given: walk-to-target orders
+    WPN_ARMED = 1,         // a real gun (finite cap in hand, ped_ammo_get OK, or the armed flag says yes)
+    WPN_MELEE = 2,         // the melee fallback (baseball bat) was given: bat-only fighter, pinned Assault
+    WPN_UNKNOWN = 3,       // dead, gone or a failed read: change nothing
+    WPN_RECHECK = 4        // deferred: a re-verify is queued, nothing to report yet
+};
+// 0.5.12 review: short re-verify before the bat is handed out (the engine loadout collection may land late).
+constexpr double kWeaponRecheckDelay = 1.0;
+double steadyNowSeconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 std::vector<ArmItem> g_armPending;
 std::mutex g_armMutex;
 std::atomic<bool> g_armBusy{false};
@@ -1480,16 +1504,29 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
 // result: a ped with no weapon in hand first gets the T0 give loadout (ped_give_weapon, which also starts
 // finite tracking when it lands) and, if that lands nothing either, the proven melee weapon (Baseball Bat,
 // equipped) so it fights hand-to-hand on the normal retarget / pursuit orders.
-// Worker fiber: 1 armed, 0 alive with no weapon in hand, -1 dead or gone.
+// 0.5.12 review: evidence rules. IS_PED_ARMED(ped, 2) (PEDFLAG_ARMED) is a signal Kerosene's notes call
+// unverified, and it is read right after ped_arm_set, whose collection give may land a moment later. So "yes"
+// is trusted, "no" alone is not: "nothing in hand" is only taken from ped_ammo_set / ped_ammo_get with weapon 0
+// answering BAD_ARG (Kerosene's heldWeapon() found no weapon in hand). A dead/gone ped or a failed read is
+// unknown and changes nothing; without ped_ammo_get the flag's "no" also stays unknown (the fighter keeps
+// normal fight orders and is never marked unarmed on the flag alone).
+// Worker fiber: WW_ARMED = a weapon is in hand, WW_NONE = positively nothing in hand, WW_UNKNOWN = no verdict.
+enum { WW_ARMED = 1, WW_NONE = 0, WW_UNKNOWN = 2 };
 int workerWeaponState(KeroHandle ped, int32_t ammoRc) {
-    if (!g_api || !handleValid(ped)) return -1;
+    if (!g_api || !handleValid(ped)) return WW_UNKNOWN;
+    if (ammoRc == KEROSENE_OK && warAmmoOn()) return WW_ARMED;  // the finite cap tracked the gun in hand
     KeroPedInfoV1 info{};
     info.size = sizeof info;
     // ped_info is a read-only call and allowed on the worker (same use as the buster re-arm job).
-    if (g_api->ped_info(g_api->context, ped, &info) != KEROSENE_OK || info.alive != 1) return -1;
-    if (ammoRc == KEROSENE_OK) return 1;  // a gun was in hand and ped_ammo_set tracked it
-    // Finite off (or the set failed): IS_PED_ARMED(ped, 2) from PEDFLAG_ARMED decides.
-    return (info.flags & KEROSENE_PEDFLAG_ARMED) ? 1 : 0;
+    if (g_api->ped_info(g_api->context, ped, &info) != KEROSENE_OK || info.alive != 1) return WW_UNKNOWN;
+    if (info.flags & KEROSENE_PEDFLAG_ARMED) return WW_ARMED;  // "yes" is trusted
+    if (ammoRc == KEROSENE_BAD_ARG) return WW_NONE;            // ped_ammo_set found nothing in hand
+    if (!hasAmmoGet()) return WW_UNKNOWN;                      // the flag's "no" alone is not evidence
+    int32_t total = 0;
+    const int32_t rc = g_api->ped_ammo_get(g_api->context, ped, 0u, &total);
+    if (rc == KEROSENE_OK || rc == KEROSENE_UNSUPPORTED) return WW_ARMED;  // in hand (tracked, or untracked)
+    if (rc == KEROSENE_BAD_ARG) return WW_NONE;  // heldWeapon() found nothing: positive evidence
+    return WW_UNKNOWN;                           // dead, gone or not owned any more: conclude nothing
 }
 
 // Worker fiber: give the proven melee weapon, equipped (the ped has no gun to keep in hand). Called directly,
@@ -1512,60 +1549,83 @@ int32_t giveMeleeFallback(KeroHandle ped) {
     return rc;
 }
 
-// Worker fiber: the ped is alive and has no weapon in hand. With tryGive the T0 give loadout is tried first
-// (skipped when the caller just ran the give loadout and nothing landed), then the melee bat.
-// Returns 0 armed, 1 melee fallback given, -1 still unarmed (no give API or the bat give failed).
-int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive) {
-    g_armNoWeaponSeen.fetch_add(1);
+// Worker fiber: the ped is alive and has nothing in hand. With tryGive the T0 give loadout is tried first
+// (skipped when the caller just ran the give loadout and nothing landed), then the melee bat. Returns WPN_ARMED
+// (the give loadout landed), WPN_MELEE (bat given), WPN_UNARMED (the bat give failed: nothing could be given)
+// or WPN_UNKNOWN (no ped_give_weapon: nothing tried, no conclusion, normal fight orders stay). countSeen: add
+// this sighting to the war summary counter (once per arm episode, not on the periodic 10 s re-checks).
+int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bool countSeen) {
+    if (countSeen) g_armNoWeaponSeen.fetch_add(1);
     if (ammoWarnDue(AMMO_WARN_NOWEAPON)) {
-        if (tryGive && hasGiveWeapon())
+        if (!hasGiveWeapon())
+            logf(KEROSENE_LOG_INFO, "armed: no weapon in hand after %s; no ped_give_weapon to fall back on, normal fight orders stay", why);
+        else if (tryGive)
             logf(KEROSENE_LOG_INFO, "armed: no weapon in hand after %s; trying the T0 give loadout", why);
         else
             logf(KEROSENE_LOG_INFO, "armed: no weapon in hand after %s; giving the melee fallback", why);
     }
-    if (!hasGiveWeapon()) return -1;
+    if (!hasGiveWeapon()) return WPN_UNKNOWN;
     if (tryGive) {
         bool gave = false;
         giveWeaponsFor(ped, type, 0, &gave);
-        if (gave) return 0;
+        if (gave) return WPN_ARMED;
     }
-    return giveMeleeFallback(ped) == KEROSENE_OK ? 1 : -1;
+    return giveMeleeFallback(ped) == KEROSENE_OK ? WPN_MELEE : WPN_UNARMED;
+}
+
+void pushArmItem(const ArmItem& item);  // defined with the arm-queue helpers below (UI or worker fiber, mutex-guarded)
+// Worker fiber: defer the verdict once - queue an ARM_RECHECK item for about a second later (the engine
+// loadout collection may land late, so the bat is not handed out on the first look). True when queued.
+bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried) {
+    if (!hasGiveWeapon()) return false;  // no fallback to hand out: nothing to wait for
+    ArmItem it;
+    it.h = ped;
+    it.type = type;
+    it.kind = ARM_RECHECK;
+    it.giveTried = giveTried;
+    it.notBefore = steadyNowSeconds() + kWeaponRecheckDelay;
+    pushArmItem(it);
+    return true;
 }
 
 // Worker fiber: after an arm step that may have applied finite ammo (ammoRc = its ped_ammo_set result, or
-// KEROSENE_UNSUPPORTED when none was tried) verify the ped really holds a weapon.
-// Returns 0 armed, 1 melee fallback given, -1 still unarmed (or dead/gone).
-int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why) {
+// KEROSENE_UNSUPPORTED when none was tried) verify the ped really holds a weapon. deferAllowed: a "nothing in
+// hand" verdict queues the ~1 s re-verify instead of giving the bat at once. Returns a WPN_* code.
+int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why, bool deferAllowed, bool countSeen) {
     const int st = workerWeaponState(ped, ammoRc);
-    if (st != 0) return st > 0 ? 0 : -1;
-    return noWeaponFallback(ped, type, why, true);
+    if (st == WW_ARMED) return WPN_ARMED;
+    if (st == WW_UNKNOWN) return WPN_UNKNOWN;
+    if (deferAllowed && deferWeaponRecheck(ped, type, false)) return WPN_RECHECK;
+    return noWeaponFallback(ped, type, why, true, countSeen);
 }
 
 // Worker fiber: the engine loadout (ped_arm_set index), the finite cap when the war runs finite, then verify.
 int armEngineLoadout(KeroHandle ped, int type, int setIdx, const char* why) {
-    if (!g_api) return -1;
+    if (!g_api) return WPN_UNKNOWN;
     g_api->ped_arm_set(g_api->context, ped, setIdx);
     const int32_t ammoRc = warAmmoOn() ? applyFiniteAmmo(ped, ammoBudget()) : KEROSENE_UNSUPPORTED;
-    return ensureWorkerWeapon(ped, type, ammoRc, why);
+    return ensureWorkerWeapon(ped, type, ammoRc, why, true, true);
 }
 
 // Arms a fighter spawned on the worker fiber. Escalation on and the API present: tier loadout; escalation
 // on without ped_give_weapon: the tier's giveWeaponSet; escalation off: the old heavy set. 0.5.12: every path
-// verifies the ped really holds a weapon (T0 give loadout, then the melee bat fallback).
-// Returns 0 armed, 1 melee fallback given, -1 still unarmed (callers mark the Fighter for walk-to-target orders).
+// verifies the ped really holds a weapon (short re-verify, T0 give loadout, then the melee bat fallback).
+// Returns a WPN_* code (WPN_MELEE = bat given, WPN_UNARMED = nothing could be given).
 int armSpawnedFighter(KeroHandle ped, int type) {
-    if (!g_api) return -1;
+    if (!g_api) return WPN_UNKNOWN;
     if (g_escalation) {
         const int tier = std::max(0, g_escTier.load());
         if (hasGiveWeapon()) {
             bool gave = false;
             const int32_t rc = giveWeaponsFor(ped, type, tier, &gave);
-            if (gave) return 0;
+            if (gave) return WPN_ARMED;
             // Nothing landed: giveWeaponsFor ran ped_arm_set. Check what the ped really holds (a gun may still be
-            // in hand); the give loadout was already tried, so only the melee fallback is left.
+            // in hand); the give loadout was already tried, so only the re-check and the melee fallback are left.
             const int st = workerWeaponState(ped, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED);
-            if (st != 0) return st > 0 ? 0 : -1;
-            return noWeaponFallback(ped, type, "tier loadout", false);
+            if (st == WW_ARMED) return WPN_ARMED;
+            if (st == WW_UNKNOWN) return WPN_UNKNOWN;
+            if (deferWeaponRecheck(ped, type, true)) return WPN_RECHECK;
+            return noWeaponFallback(ped, type, "tier loadout", false, true);
         }
         return armEngineLoadout(ped, type, armSetForTier(tier), "tier set");
     }
@@ -1612,12 +1672,15 @@ void pushArmItem(const ArmItem& item) {
     g_armPending.push_back(item);
 }
 // Cap the rounds in hand only (no re-give): the armed-recruit path and the UI-fiber arm_set fallbacks. 0.5.12:
-// the worker item also verifies the ped really holds a weapon (T0 give loadout, then the melee bat fallback).
-void queueAmmoOnly(KeroHandle ped, int type = 0) {
+// the worker item also verifies the ped really holds a weapon (short re-verify, T0 give loadout, then the melee
+// bat fallback). recheckTick = the periodic 10 s re-check of a fighter already marked unarmed: it skips the
+// deferral and is not counted in the no-weapon summary counter again.
+void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false) {
     ArmItem it;
     it.h = ped;
     it.type = type;
     it.kind = ARM_AMMO_ONLY;
+    it.recheckTick = recheckTick;
     pushArmItem(it);
 }
 // Resupply at a retreat anchor: re-give the loadout (ped_give_weapon), then set the finite budget again.
@@ -1636,6 +1699,17 @@ void queueMeleeGive(KeroHandle ped, bool sidearm) {
     it.type = sidearm ? 1 : 0;
     it.kind = ARM_MELEE;
     pushArmItem(it);
+}
+
+// 0.5.12 review: the fighter has a real gun again (rounds in hand again, or an arm step found a weapon): drop
+// the bat-only / unarmed flags and release the Assault (CHASE) pin by marking the style dirty, so retargetAll
+// re-applies the war's combat preset and the telemetry no-gun counts stay current.
+void clearNoGunFlags(Fighter& f) {
+    const bool had = f.meleeFallback || f.unarmed;
+    f.meleeFallback = false;
+    f.unarmed = false;
+    f.noWeaponAt = -1e9;  // a later empty episode starts its own re-check clock
+    if (had) g_styleDirty = true;
 }
 
 // UI fiber: drain the worker's melee/resupply/no-weapon outcomes into the fighters (clears pending flags, counts
@@ -1663,7 +1737,10 @@ void applyAmmoResults() {
                 f.ammoMeleeGiven = true;
                 f.ammoMeleeRetry = false;
                 f.ammoMeleeSidearm = true;  // the secondary re-arm ran; never give the sidearm again
-                f.meleeFallback = true;     // 0.5.12: holding the bat, not a gun
+                // 0.5.12: holding the bat, not a gun (melee pin). Cleared again by clearNoGunFlags as soon as
+                // rounds are in hand again or an arm step finds a real gun.
+                f.meleeFallback = true;
+                f.unarmed = false;
             } else if (!f.ammoMeleeGiven && f.ammoMeleeTries < kAmmoMeleeTries) {
                 f.ammoMeleeRetry = true;  // the bat give failed: retry once on a later pass (one log line)
             }
@@ -1674,14 +1751,21 @@ void applyAmmoResults() {
             f.ammoResupplyCounting = (r.rc == KEROSENE_OK);
             f.ammoEmptyAt = g_elapsed;
         }
-        // 0.5.12: the arm step's no-weapon check: remember whether this fighter now carries the melee fallback
-        // bat or is still unarmed (walk-to-target orders in retargetAll).
-        if (r.weapon >= 0) {
-            f.meleeFallback = r.weapon == 2;
-            f.unarmed = r.weapon == 0;
-            // A bat-only fighter: pin Assault (CHASE) like the empty-fighter melee path, so a stale Cover/Stand
-            // style cannot freeze it.
-            if (f.meleeFallback) g_api->ped_combat_style(g_api->context, f.h, KEROSENE_COMBAT_CHASE);
+        // 0.5.12: the arm step's verdict (current state, not history). WPN_ARMED: a real gun - clear the no-gun
+        // flags and the CHASE pin. WPN_MELEE: holding the bat - pin Assault (CHASE) like the empty-fighter melee
+        // path, so a stale Cover/Stand style cannot freeze it. WPN_UNARMED: positive "nothing in hand" and no
+        // fallback could be given - walk-to-target orders in retargetAll. WPN_UNKNOWN / WPN_RECHECK /
+        // WPN_NOT_CHECKED: leave the flags as they are.
+        if (r.weapon == WPN_ARMED) {
+            clearNoGunFlags(f);
+        } else if (r.weapon == WPN_MELEE) {
+            f.meleeFallback = true;
+            f.unarmed = false;
+            f.noWeaponAt = -1e9;
+            g_api->ped_combat_style(g_api->context, f.h, KEROSENE_COMBAT_CHASE);
+        } else if (r.weapon == WPN_UNARMED) {
+            f.meleeFallback = false;
+            f.unarmed = true;
         }
     }
 }
@@ -1703,7 +1787,9 @@ void ammoEmptyPass() {
         int32_t total = 0;
         const int32_t rc = g_api->ped_ammo_get(g_api->context, f.h, 0u, &total);
         if (rc == KEROSENE_OK && total > 0) {
-            // Rounds again (resupply landed, or picked a weapon up): clear the empty state quietly.
+            // Rounds again (resupply landed, or picked a weapon up): clear the empty state quietly. 0.5.12 review:
+            // a real gun is in hand again, so the bat-only / unarmed flags and the CHASE pin go too.
+            clearNoGunFlags(f);
             if (f.ammoResupplyCounting) {
                 f.ammoResupplyCounting = false;
                 ++g_ammoResupplied;  // counted here, on the UI fiber, once the worker's refill is visible
@@ -1727,13 +1813,16 @@ void ammoEmptyPass() {
                 f.ammoMeleeRetry = false;
                 ++f.ammoMeleeTries;
             }
-            // 0.5.12: BAD_ARG = nothing in hand (the gun was stripped or never landed). Queue the worker's
-            // no-weapon check again, unless this fighter already carries the melee fallback; one still unarmed
-            // is re-checked every 10 s. A fighter without the fallback is checked once.
-            if (rc == KEROSENE_BAD_ARG && hasGiveWeapon() && !f.meleeFallback &&
-                (!f.unarmed ? f.noWeaponAt < -1e8 : g_elapsed - f.noWeaponAt >= 10.0)) {
+            // 0.5.12: BAD_ARG = nothing in hand. 0.5.12 review: only for a fighter that has NOT reached the empty
+            // state yet (ammoEmptyAction == -1, no melee bat give pending or given). A fighter Kerosene stripped
+            // mid-episode, or one holding the bat / its re-given sidearm, must keep its When Empty Melee / Retreat
+            // / Resupply behaviour - queueing an arm check there could hand it fresh T0 guns and undo that. One
+            // check per empty episode, then one re-check every 10 s while it is still marked unarmed (the re-check
+            // skips the deferral and is not counted again in the summary).
+            if (rc == KEROSENE_BAD_ARG && hasGiveWeapon() && f.ammoEmptyAction == -1 && !f.ammoMeleePending &&
+                !f.ammoMeleeGiven && !f.meleeFallback && g_elapsed - f.noWeaponAt >= 10.0) {
                 f.noWeaponAt = g_elapsed;
-                queueAmmoOnly(f.h, f.type);
+                queueAmmoOnly(f.h, f.type, f.unarmed);
             }
             continue;
         }
@@ -1822,12 +1911,33 @@ void armJob(void* user) {
             if (handleValid(it.h)) {
                 if (it.kind == ARM_AMMO_ONLY) {
                     // 0.5.12: cap the rounds in hand, no re-give; then verify the ped really holds a weapon (the
-                    // UI-fiber arm_set fallback or the finite cap alone ran before this item): T0 give loadout,
-                    // then the melee bat fallback. The outcome sets the Fighter's meleeFallback / unarmed flags.
+                    // UI-fiber arm_set fallback or the finite cap alone ran before this item): short re-verify, T0
+                    // give loadout, then the melee bat fallback. The outcome sets the Fighter's flags. A periodic
+                    // re-check of an already unarmed fighter skips the deferral and is not counted again.
                     int32_t rc = KEROSENE_OK;
-                    if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());
-                    const int w = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "arm set");
-                    postAmmoResult(it.h, ARM_AMMO_ONLY, rc, w == 0 ? 1 : w == 1 ? 2 : 0);
+                    const int32_t ammoRc = warAmmoOn() ? (rc = applyFiniteAmmo(it.h, ammoBudget())) : KEROSENE_UNSUPPORTED;
+                    int w;
+                    if (it.recheckTick) {
+                        const int st = workerWeaponState(it.h, ammoRc);
+                        w = st == WW_ARMED ? WPN_ARMED
+                          : st == WW_UNKNOWN ? WPN_UNKNOWN
+                                             : noWeaponFallback(it.h, it.type, "arm set", true, false);
+                    } else {
+                        w = ensureWorkerWeapon(it.h, it.type, ammoRc, "arm set", true, true);
+                    }
+                    postAmmoResult(it.h, ARM_AMMO_ONLY, rc, w);
+                } else if (it.kind == ARM_RECHECK) {
+                    // 0.5.12 review: the short re-verify (~1 s after the arm step found nothing in hand). The
+                    // engine loadout collection may have landed meanwhile. A real gun → armed; still nothing →
+                    // the T0 give loadout (unless it just ran: giveTried) and then the melee bat.
+                    int32_t rc = KEROSENE_OK;
+                    const int32_t ammoRc = warAmmoOn() ? (rc = applyFiniteAmmo(it.h, ammoBudget())) : KEROSENE_UNSUPPORTED;
+                    const int st = workerWeaponState(it.h, ammoRc);
+                    int w;
+                    if (st == WW_ARMED) w = WPN_ARMED;
+                    else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
+                    else w = noWeaponFallback(it.h, it.type, "arm set", !it.giveTried, true);
+                    postAmmoResult(it.h, ARM_RECHECK, rc, w);
                 } else if (it.kind == ARM_MELEE) {
                     // 0.5.5 melee: Kerosene stripped the empty primary. Give the proven bat (not equipped: the game
                     // falls back to the sidearm), then, once per fighter (type 1), re-give and equip the T0 sidearm
@@ -1866,28 +1976,33 @@ void armJob(void* user) {
                         g_api->ped_arm_set(g_api->context, it.h, g_escalation ? armSetForTier(ctx->tier) : 2);
                         if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());
                     }
-                    // 0.5.12: a resupply that left no gun in hand gets the same verification as any arm step.
-                    const int w = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "resupply");
-                    postAmmoResult(it.h, ARM_RESUPPLY, rc, w == 0 ? 1 : w == 1 ? 2 : 0);
+                    // 0.5.12: a resupply that left no gun in hand gets the same verification as any arm step. No
+                    // deferral here (the fighter already waited out the resupply hold) and not counted again in
+                    // the no-weapon summary counter: a real gun → armed, nothing in hand → the bat fallback.
+                    const int w = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "resupply", false, false);
+                    postAmmoResult(it.h, ARM_RESUPPLY, rc, w);
                 } else {
                     // 0.5.12: plain arm. Escalation + ped_give_weapon: tier loadout, verified (a gun that landed
-                    // counts as armed; otherwise the T0 give loadout was already tried, so the melee bat is next).
-                    // Escalation off / no give API: the finite cap only, then the full verification.
+                    // counts as armed; otherwise the T0 give loadout was already tried, so the short re-verify and
+                    // the melee bat come next). Escalation off / no give API: the finite cap only, then the full
+                    // verification (short re-verify first).
                     int32_t rc = KEROSENE_OK;
-                    int w = 0;
+                    int w = WPN_UNKNOWN;
                     if (g_escalation && hasGiveWeapon()) {
                         bool gave = false;
                         rc = giveWeaponsFor(it.h, it.type, ctx->tier, &gave);
                         if (gave) {
-                            w = 1;  // a gun landed
+                            w = WPN_ARMED;  // a gun landed
                         } else {
                             const int st = workerWeaponState(it.h, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED);
-                            w = st > 0 ? 1 : st < 0 ? 0 : (noWeaponFallback(it.h, it.type, "arm", false) == 1 ? 2 : 0);
+                            if (st == WW_ARMED) w = WPN_ARMED;
+                            else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
+                            else if (deferWeaponRecheck(it.h, it.type, true)) w = WPN_RECHECK;
+                            else w = noWeaponFallback(it.h, it.type, "arm", false, true);
                         }
                     } else {
                         if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());  // escalation-off fallback: cap weapon 0
-                        const int st = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "arm");
-                        w = st == 0 ? 1 : st == 1 ? 2 : 0;
+                        w = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "arm", true, true);
                     }
                     postAmmoResult(it.h, ARM_ARM, rc, w);
                 }
@@ -1902,10 +2017,17 @@ void pumpArmQueue() {
     if (!(hasGiveWeapon() || warAmmoOn()) || g_armBusy.load() || !g_api) return;
     ArmJobCtx* ctx = new ArmJobCtx;
     {
+        // 0.5.12 review: a deferred re-verify (ARM_RECHECK) waits in the queue until its ~1 s delay has passed;
+        // items behind it that are ready go first so the deferral cannot stall the queue.
+        const double now = steadyNowSeconds();
         std::lock_guard<std::mutex> lock(g_armMutex);
-        while (!g_armPending.empty() && int(ctx->items.size()) < 6) {
-            ctx->items.push_back(g_armPending.front());
-            g_armPending.erase(g_armPending.begin());
+        for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < 6;) {
+            if (g_armPending[i].notBefore > now) {
+                ++i;
+                continue;
+            }
+            ctx->items.push_back(g_armPending[i]);
+            g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
         }
     }
     if (ctx->items.empty()) {
@@ -2491,17 +2613,19 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
             continue;
         }
         // Spawned: fall through to the fighter setup below with `name`, `q` and `h` in scope.
-        // 0.5.12: arm status 1 = no weapon in hand, the melee bat fallback was given; -1 = still unarmed (the
-        // fighter gets walk-to-target orders in retargetAll instead of standing around).
-        int armStatus = 0;
+        // 0.5.12: arm verdict (WPN_*): WPN_MELEE = nothing in hand was found and the melee bat fallback was given;
+        // WPN_UNARMED = nothing in hand and the bat give failed too (walk-to-target orders in retargetAll instead
+        // of standing around). WPN_RECHECK (a re-verify is queued), WPN_UNKNOWN (dead/gone or a failed read) and
+        // WPN_ARMED leave both flags false: normal fight orders.
+        int armStatus = WPN_NOT_CHECKED;
         if (plan.type != FT_ANIMAL) armStatus = armSpawnedFighter(h, plan.type);
         Fighter f{};
         f.h = h;
         f.faction = faction;
         f.type = plan.type;
         f.animal = plan.type == FT_ANIMAL;
-        f.meleeFallback = armStatus == 1;
-        f.unarmed = armStatus < 0;
+        f.meleeFallback = armStatus == WPN_MELEE;
+        f.unarmed = armStatus == WPN_UNARMED;
         f.alive = true;
         f.configured = false;
         f.accuracy = randomAccuracy();
@@ -6176,8 +6300,10 @@ void aaArmJob(void* user) {
         if (finite) applyFiniteAmmo(h, launcherAmmo);  // in-hand launcher, capped (weapon 0)
         if (!ok) {
             g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout
-            // 0.5.12: the Heavy set can leave the gunner empty-handed; verify (T0 give loadout, then the melee bat).
-            ensureWorkerWeapon(h, 0, KEROSENE_UNSUPPORTED, "anti-air fallback set");
+            // 0.5.12: the Heavy set can leave the gunner empty-handed; verify (short re-verify, T0 give loadout,
+            // then the melee bat). A gunner that ends up with the bat is pinned Assault by applyAmmoResults; AA
+            // gunners keep their target orders from updateAntiAir.
+            ensureWorkerWeapon(h, 0, KEROSENE_UNSUPPORTED, "anti-air fallback set", true, true);
         }
     }
     delete ctx;
@@ -7129,16 +7255,18 @@ void retargetAll() {
         const KeroHandle target = chooseTarget(f, g_havePlayer);
         if (!handleValid(target)) continue;
         if (f.unarmed) {
-            // 0.5.12: no weapon could be given (no ped_give_weapon, or the melee fallback failed too). A weaponless
-            // ped is not driven by TASK_COMBAT_PED in this build, so walk it to its target and order the fight once
-            // it is close: it is never left standing.
+            // 0.5.12: positive "nothing in hand" and even the bat give failed (flag-only "not armed" reads never
+            // set this). A weaponless ped is not driven by TASK_COMBAT_PED in this build, so walk it to its target
+            // and order the fight once it is close: it is never left standing. Unknown target position (0.5.12
+            // review): fall back to the normal fight order rather than skipping it.
             KeroVec3 at{};
-            if (targetPositionFor(target, at)) {
-                if (dist3(f.pos, at) <= 6.f) g_api->ped_fight(g_api->context, f.h, target);
-                else g_api->ped_go_to(g_api->context, f.h, at, 2.0f);
-                ++noGunOrders;
-                ++noGunUnarmed;
+            if (targetPositionFor(target, at) && dist3(f.pos, at) > 6.f) {
+                g_api->ped_go_to(g_api->context, f.h, at, 2.0f);
+            } else {
+                g_api->ped_fight(g_api->context, f.h, target);
             }
+            ++noGunOrders;
+            ++noGunUnarmed;
             continue;
         }
         if (f.meleeFallback) {
@@ -8705,8 +8833,9 @@ void busterArmJob(void* user) {
             ++res.armed;
         } else {
             g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout fallback
-            // 0.5.12: verify the fallback really armed the buster (T0 give loadout, then the melee bat).
-            ensureWorkerWeapon(h, 0, KEROSENE_UNSUPPORTED, "buster fallback set");
+            // 0.5.12: verify the fallback really armed the buster (short re-verify, T0 give loadout, then the
+            // melee bat fallback - a buster that ends up bat-only is pinned Assault by applyAmmoResults).
+            ensureWorkerWeapon(h, 0, KEROSENE_UNSUPPORTED, "buster fallback set", true, true);
             ++res.fallback;
         }
     }
