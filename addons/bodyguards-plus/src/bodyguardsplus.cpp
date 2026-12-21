@@ -934,6 +934,10 @@ struct Guard {
     string name;
     Entity target, pursue, post, wp, ride;
     double deadAt = 0, seatSince = 0, exitSince = 0, taskedAt = 0, stuckSince = 0, leashAt = 0;
+    // Ride tracking (0.1.9): rideAt is the last time the guard was seen inside g.ride or was seated into it;
+    // a remembered ride that has not been real for a few seconds is dropped (see think()). The two log
+    // times throttle the vehicle leave / fight-on-foot pursuit lines.
+    double rideAt = 0, rideLogAt = 0, ridePursueLogAt = 0;
     float lastDist = 0;
     bool regrouping = false, stepping = false, banished = false;
     float stepOff = 0;
@@ -1518,7 +1522,7 @@ void endPursuit(Guard& g, const char* reason, double now, bool keepTarget = fals
         klog(0, "%s stops pursuing (%s)", g.name.c_str(), reason);
         g.pursueLogAt = now;
     }
-    // Only chase failures go on cooldown. Everything else (ended, target down, in a vehicle, guard down,
+    // Only chase failures go on cooldown. Everything else (ended, target down, guard down,
     // station, ...) is not a failure of this target and must not create or extend a memo: in a war the
     // old always-remember rule put every target on a squad 30-90 s cooldown the moment it fired a shot
     // (0.1.6 field log: 51 "(ended)" stops, 6 "cooling down (89 s left)" lines).
@@ -1621,7 +1625,7 @@ void provokeTarget(const Entity& p, const Entity& guard, double now) {
 
 void timelineFollow(Guard& g, const Entity& target, float behind, double now);
 
-void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, bool riding, Entity gv) {
+void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, Entity gv) {
     if (!g.pursueActive) return;
     Entity p = g.pursue;
     if (!(g_gangPursue || g_hostilePursue) || g_hold || (g.station != 0) || preempting ||
@@ -1637,8 +1641,16 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
         endPursuit(g, "out of range", now);
         return;
     }
-    if (riding || gv.valid()) {
-        endPursuit(g, "in a vehicle", now);
+    // 0.1.9: the player getting into a car no longer ends an active pursuit. A guard on foot keeps
+    // pursuing on foot; a guard sitting in a vehicle does not fight from the seat: think() asks it to
+    // leave (it is seated with a pursuit target, so it is a leave candidate there) and the phase-1
+    // progress clock is held while it climbs out so the leave delay is not read as a stall.
+    if (gv.valid()) {
+        g.pursueProgressAt = now;
+        if (now - g.ridePursueLogAt > kPursueLogGap) {
+            klog(0, "%s keeps pursuing from a vehicle: getting out to fight on foot", g.name.c_str());
+            g.ridePursueLogAt = now;
+        }
         return;
     }
     const int hp = health(p);
@@ -1996,6 +2008,7 @@ void seat(Guard& g, const Entity& v) {
     ncallv(N_INTO_VEH, "SET_PED_INTO_VEHICLE", g.ped, v, s);
     g.ride = v;
     g.seatSince = 0;
+    g.rideAt = g_now;
 }
 
 int pursuingCount() {
@@ -2351,23 +2364,69 @@ void think(double now) {
         if (g_ride && !g_hold && !g_stationed && riding) {
             if (same(gv, veh)) {
                 g.ride = veh;
+                g.rideAt = now;
                 g.seatSince = 0;
-            } else if (!gv.valid()) {
+            } else if (!gv.valid() && !g.pursueActive && !g.target.valid() && g_foes.empty() && g.exitSince == 0) {
                 if (g.seatSince == 0) g.seatSince = now;
                 else if (now - g.seatSince > 2.5 && dist(at, here) < 60.f) seat(g, veh);
+            } else {
+                // Seated elsewhere, leaving, or busy on foot (pursuit / fight): do not count toward a seat.
+                g.seatSince = 0;
             }
         }
-        if (!g_stationed && !riding && !gv.valid() && same(g.ride, veh) && g.ride.valid()) {
-            ncallv(N_LEAVE_VEH, "TASK_LEAVE_ANY_VEHICLE", g.ped, 0, 0);
-            if (g.exitSince == 0) g.exitSince = now;
-            else if (now - g.exitSince > 4.0) {
+        // leave the ride vehicle (0.1.9). Before 0.1.9 this tested `same(g.ride, veh)` while you were on
+        // foot, when veh is empty: g.ride had to be 0 and valid at once, so the leave task was dead code
+        // and a guard seated with you never got out. Now:
+        //   - the guard is seated (gv valid) in any vehicle while you are not in its remembered ride
+        //     vehicle (you are on foot, you switched cars, or the guard was left behind), or
+        //   - the guard is seated in your ride vehicle (or any vehicle) while you ride, but it has work
+        //     that is done on foot: an active pursuit, a foe, or a pursuit candidate it could take. It
+        //     gets out first; fighting/pursuit tasking below is skipped while gv is valid.
+        // The leave is asked once and the 4 s fallback moves the ped out; the leave is not re-tasked
+        // every tick (re-tasking restarts it).
+        const bool inRide = gv.valid() && g.ride.valid() && same(gv, g.ride);
+        const bool inYourRide = riding && g.ride.valid() && same(veh, g.ride);
+        const bool wantOut = gv.valid() && !g_hold &&
+                             (g.pursueActive || !g_foes.empty() ||
+                              (!g.target.valid() && !cands.empty() && pursuingCount() < g_gangPoint &&
+                               hasWeaponForFight(g.ped)));
+        if (inRide) g.rideAt = now;
+        if (!g_stationed && gv.valid() && (!inYourRide || wantOut)) {
+            if (g.exitSince == 0) {
+                ncallv(N_LEAVE_VEH, "TASK_LEAVE_ANY_VEHICLE", g.ped, 0, 0);
+                g.exitSince = now;
+                if (now - g.rideLogAt > 2.0) {
+                    klog(0, "%s leaving the vehicle (%s)", g.name.c_str(),
+                         !inYourRide ? (riding ? "you changed vehicles" : "you are on foot") : "to fight on foot");
+                    g.rideLogAt = now;
+                }
+            } else if (now - g.exitSince > 4.0) {
                 ncallv(N_SET_COORDS, "SET_ENTITY_COORDS", g.ped, slotPos(me, mySlot), 0, 0, 0, 0, 0.f);
                 ncallv(N_SET_HEADING, "SET_ENTITY_HEADING", g.ped, heading(me));
                 g.ride = Entity{};
                 g.exitSince = 0;
+                g.seatSince = 0;
+                if (now - g.rideLogAt > 2.0) {
+                    klog(0, "%s would not leave the vehicle: moved out", g.name.c_str());
+                    g.rideLogAt = now;
+                }
             }
-        } else if (!gv.valid()) {
+        } else if (!gv.valid() && g.exitSince != 0) {
+            // Out of the vehicle after a leave: forget the ride so nothing treats it as still seated
+            // (ride-with-you may seat it again, regroup/climb no longer see a stale ride).
+            if (now - g.rideLogAt > 2.0) {
+                klog(0, "%s left the vehicle", g.name.c_str());
+                g.rideLogAt = now;
+            }
+            g.ride = Entity{};
             g.exitSince = 0;
+            g.seatSince = 0;
+        } else if (!inRide && g.ride.valid() && now - g.rideAt > 3.0) {
+            // The remembered ride was never taken (you drove off while the guard was waiting to be seated)
+            // or the guard is in some other vehicle: drop the stale ride.
+            g.ride = Entity{};
+            g.exitSince = 0;
+            g.seatSince = 0;
         }
 
         if (g.station != 0) {
@@ -2399,7 +2458,9 @@ void think(double now) {
             for (const Foe& f : g_foes)
                 if (alive(f.ped)) registerTarget(g.ped, f.ped);
 
-        if (!g_foes.empty() && !g.pursueActive) {
+        // No fighting from a seat (0.1.9): a guard seated in a vehicle is leaving it above (wantOut covers
+        // this foe) and fights on foot once gv is clear.
+        if (!g_foes.empty() && !g.pursueActive && !gv.valid()) {
             // pick the nearest live foe, direct (aimed at you) first
             Entity best{};
             float bestD = 1e9f;
@@ -2426,10 +2487,13 @@ void think(double now) {
         const bool pursuingOwn = g.pursueActive && g.target.valid() && same(g.pursue, g.target);
         const bool preempting = g.target.valid() && isFoe(g.target) && !pursuingOwn;
         if (g.pursueActive) {
-            updatePursuit(g, preempting, now, here, radius, riding, gv);
+            updatePursuit(g, preempting, now, here, radius, gv);
             if (g.pursueActive) continue;
         }
-        if (!preempting && !g.target.valid() && !riding && !gv.valid() && pursuingCount() < g_gangPoint) {
+        // 0.1.9: no `!riding` gate. An on-foot guard pursues on foot while you are in a vehicle (the old
+        // gate meant auto-pursuit never engaged while riding). A guard seated in a vehicle is gated by
+        // `!gv.valid()`: it is asked to leave above and starts the pursuit once it is out.
+        if (!preempting && !g.target.valid() && !gv.valid() && pursuingCount() < g_gangPoint) {
             if (!hasWeaponForFight(g.ped)) {
                 if (now - g.unarmedLogAt > 30.0) {
                     klog(1, "%s has no weapon for pursuit: arming", g.name.c_str());
@@ -2448,6 +2512,10 @@ void think(double now) {
                     g.taskedAt = 0;
                     g.pursueLastDist = gd;
                     timelineFollow(g, p, meleeFighter(g.ped) ? 0.5f : 1.5f, now);
+                    if (riding && now - g.rideLogAt > 2.0) {
+                        klog(0, "%s: pursuit on foot while you are in a vehicle", g.name.c_str());
+                        g.rideLogAt = now;
+                    }
                     return true;
                 };
                 for (const Cand& c : cands) {
@@ -2512,8 +2580,8 @@ void think(double now) {
             g.lastDist = d;
         }
 
-        // in line of fire: step aside
-        if (!g_foes.empty()) {
+        // in line of fire: step aside (not from a seat: taskFollow would cancel the leave task)
+        if (!g_foes.empty() && !gv.valid()) {
             for (const Foe& f : g_foes) {
                 if (!alive(f.ped)) continue;
                 if (inLineOfFire(at, coords(f.ped), here)) {
@@ -3198,7 +3266,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.8");
+    snprintf(out->version, sizeof out->version, "0.1.9");
     return KEROSENE_OK;
 }
 
@@ -3224,7 +3292,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.8",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.9",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

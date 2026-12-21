@@ -3,6 +3,37 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.9] - 2026-12-21
+
+### Fixed
+
+- Fixed: guards who got into a car with the player never got out. The exit branch in `think()` tested
+  `!riding && !gv.valid() && same(g.ride, veh) && g.ride.valid()`: with the player on foot `veh` is empty, so
+  `same(g.ride, veh)` demanded `g.ride == 0` while `g.ride.valid()` demanded the opposite. The condition could
+  never be true, `TASK_LEAVE_ANY_VEHICLE` was dead code, and the 4 s `SET_ENTITY_COORDS` fallback inside it could
+  never run either. Now a guard that is seated (`GET_VEHICLE_PED_IS_USING` valid) while the player is not in its
+  remembered ride vehicle (player on foot, player switched cars, guard left behind) is asked to leave once
+  (`<name> leaving the vehicle (you are on foot | you changed vehicles)`); the 4 s fallback
+  (`<name> would not leave the vehicle: moved out`) stays, and once the guard is out the remembered ride is
+  cleared (`<name> left the vehicle`). A ride that was never taken (the player drove off first) is dropped after
+  3 s. Guards on foot are never told to leave. The exit does not depend on Ride With You (turning the setting off
+  while a guard sits in your car still gets it out); hold and station behave as before.
+- Fixed: auto-pursuit never engaged while the player was in a vehicle, and an active pursuit ended the moment
+  the player got into one. The pursuit start was gated on `!riding`, and `updatePursuit()` ended any pursuit with
+  `in a vehicle` when the player was riding or the guard sat in any vehicle. Now:
+  - on-foot guards start and continue pursuits on foot while you are in a vehicle
+    (`<name>: pursuit on foot while you are in a vehicle`);
+  - a guard seated in a vehicle does not fight from the seat (`TASK_COMBAT_PED`, step-aside, chase follow and
+    the fight scan are all skipped while it is in a vehicle). With a pursuit target, a foe, or a takeable
+    pursuit candidate it is asked to leave (`<name> leaving the vehicle (to fight on foot)`, one leave task and
+    the 4 s fallback); its pursuit stays active while it gets out (`<name> keeps pursuing from a vehicle: getting
+    out to fight on foot`, phase-1 stall clock held), and it fights on foot once out. While it is engaged it is
+    not seated again; once it has no target or foe, Ride With You seats it again as before;
+  - an active pursuit is no longer ended by the player driving; it still ends for target down, out of range,
+    timeout, stall, wanted level 3+, hold, station, preemption and the other existing reasons;
+  - the 0.25 s no-op/throttle/fight-let-go and cooldown memo behaviour is unchanged, and held/stationed guards
+    do not start pursuits.
+
 ## [0.1.8] - 2026-12-21
 
 ### Fixed
