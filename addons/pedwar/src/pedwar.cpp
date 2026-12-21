@@ -105,9 +105,12 @@ int g_recruitRadius = 0;     // 50..300; 0 = zone radius
 // Police truce (0.5.6, off by default): in a gang-vs-gang war, enough ambient police in the zone make the gangs
 // pause while a share of each gang keeps fighting. Snapshotted at startWar, so changes take effect next war.
 int g_policeTruce = 0;      // off/on
-int g_policeNeededIdx = 1;  // 0..3 -> 2, 4, 6, 8 ambient police in the area
+int g_policeNeededIdx = 2;  // 0..4 -> 1, 2, 4, 6, 8 ambient police in the area (default index 2 = 4)
 int g_truceHoldoutIdx = 2;  // 0..3 -> 0, 10, 25, 40 % holdouts per gang
-const int kPoliceNeededChoices[4] = {2, 4, 6, 8};
+// 0.5.10: "1 police" added at index 0, shifting the old choices up by one. values.ini saves the list index, so a
+// "Police needed" value saved by 0.5.9 or earlier (0..3 -> 2, 4, 6, 8) now selects the next-lower count (0 -> 1,
+// 1 -> 2, 2 -> 4, 3 -> 6; old index 0 = 2 now means 1). Accepted for this development build; the default stays 4.
+const int kPoliceNeededChoices[5] = {1, 2, 4, 6, 8};
 const int kTruceHoldoutChoices[4] = {0, 10, 25, 40};
 
 // Moving war (0.5.7, off by default): rolling road skirmishes while the player drives in Follow-player mode.
@@ -6109,7 +6112,7 @@ void startWar() {
     // 0.5.6 police truce: snapshot the live settings for this war. Only gang-vs-gang wars qualify: no FT_LAW plan
     // (formation 1 Gangs vs Police has one and never qualifies), at least two FT_GANG/FT_LOCAL factions, and the
     // adopt/release API present.
-    g_warTruceNeed = kPoliceNeededChoices[clampInt(g_policeNeededIdx, 0, 3)];
+    g_warTruceNeed = kPoliceNeededChoices[clampInt(g_policeNeededIdx, 0, 4)];
     g_warTruceHoldoutPct = kTruceHoldoutChoices[clampInt(g_truceHoldoutIdx, 0, 3)];
     g_warPoliceTruce = false;
     if (g_policeTruce) {
@@ -8887,7 +8890,7 @@ void KEROSENE_CALL onAmbientRecruits(void*, int32_t value) { g_ambientRecruits =
 void KEROSENE_CALL onRecruitRadius(void*, int32_t value) { g_recruitRadius = clampInt(value, 50, 300); }
 // 0.5.6 police truce rows (snapshotted in startWar, so changes take effect next war).
 void KEROSENE_CALL onPoliceTruce(void*, int32_t value) { g_policeTruce = value ? 1 : 0; }
-void KEROSENE_CALL onPoliceNeeded(void*, int32_t value) { g_policeNeededIdx = clampInt(value, 0, 3); }
+void KEROSENE_CALL onPoliceNeeded(void*, int32_t value) { g_policeNeededIdx = clampInt(value, 0, 4); }
 void KEROSENE_CALL onTruceHoldouts(void*, int32_t value) { g_truceHoldoutIdx = clampInt(value, 0, 3); }
 // 0.5.7 moving war rows (snapshotted in startWar, so changes take effect next war).
 void KEROSENE_CALL onMovingWar(void*, int32_t value) { g_movingWar = value ? 1 : 0; }
@@ -8995,8 +8998,8 @@ const char* const kTrModeOptions[] = {"Auto", "Cars only", "Mixed"};
 // 0.5.5 finite ammo option lists (counts passed to add_list must match these sizes: 4 and 3).
 const char* const kAmmoBudgetOptions[] = {"60 rounds", "120 rounds", "240 rounds", "480 rounds"};
 const char* const kAmmoEmptyOptions[] = {"Melee", "Retreat", "Resupply at anchor"};
-// 0.5.6 police truce option lists (counts passed to add_list must match these sizes: 4 and 4).
-const char* const kPoliceNeededOptions[] = {"2 police", "4 police", "6 police", "8 police"};
+// 0.5.6 police truce option lists (counts passed to add_list must match these sizes: 5 and 4).
+const char* const kPoliceNeededOptions[] = {"1 police", "2 police", "4 police", "6 police", "8 police"};
 const char* const kTruceHoldoutOptions[] = {"0%", "10%", "25%", "40%"};
 const char* const kMovingSpacingOptions[] = {"15 s", "20 s", "30 s"};
 const char* const kMovingLeadOptions[] = {"140 m", "180 m", "220 m"};
@@ -9089,7 +9092,7 @@ void buildMenus() {
                                    g_policeTruce, onPoliceTruce, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Police needed",
                                  "Ambient police in the zone needed to start a truce. Takes effect next war.",
-                                 kPoliceNeededOptions, 4, g_policeNeededIdx, onPoliceNeeded, nullptr));
+                                 kPoliceNeededOptions, 5, g_policeNeededIdx, onPoliceNeeded, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce holdouts",
                                  "Share of each gang that keeps fighting during a truce. Takes effect next war.",
                                  kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr));
@@ -9414,8 +9417,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_ammoBudgetIdx = clampInt(g_ammoBudgetIdx, 0, 3);
     g_ammoEmpty = clampInt(g_ammoEmpty, 0, 2);
     // 0.5.6 police truce: clamp the saved values (indices into kPoliceNeededChoices / kTruceHoldoutChoices).
+    // 0.5.10: kPoliceNeededChoices has 5 entries; a saved index from 0..3 now maps to 1/2/4/6 (see the table at the top).
     g_policeTruce = g_policeTruce ? 1 : 0;
-    g_policeNeededIdx = clampInt(g_policeNeededIdx, 0, 3);
+    g_policeNeededIdx = clampInt(g_policeNeededIdx, 0, 4);
     g_truceHoldoutIdx = clampInt(g_truceHoldoutIdx, 0, 3);
     // 0.5.7 moving war: clamp the saved values (indices into kMovingSpacingChoices / kMovingLeadChoices).
     g_movingWar = g_movingWar ? 1 : 0;
@@ -9455,7 +9459,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.9-dev: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.10-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -9534,7 +9538,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.9-dev");
+    std::snprintf(out->version, sizeof out->version, "0.5.10-dev");
     return KEROSENE_OK;
 }
 

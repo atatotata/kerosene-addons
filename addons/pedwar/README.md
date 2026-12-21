@@ -34,7 +34,7 @@ Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stage
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.9-dev** (a development build; tagged releases are on the
+Current version: **0.5.10-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
@@ -79,6 +79,9 @@ and safety caps are all menu settings and are saved between sessions.
   and Security & Guards peds count as police (the same four categories Kerosene's ESP labels "Police"), law peds
   riding in vehicles count for the Police truce, and a rate-limited scan line reports the unadopted ambient law
   around the zone; truce police that leave the zone are released after 3 scans. See [Police truce](#police-truce).
+- **Police needed 1 (0.5.10-dev)** - the **Police needed** list now offers 1, 2, 4, 6 or 8 ambient police (default
+  still 4). A war set to 1 starts the truce as soon as one recognised ambient law ped is adopted. See
+  [Police truce](#police-truce).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
 - **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
   despawns or releases the peds, cars, aircraft and blips Ped War owns.
@@ -247,7 +250,7 @@ Addons > Ped War
                                        the zone make the gangs hold fire while a share of
                                        each gang keeps fighting (default off; takes effect
                                        next war; see "Police truce")
-    Police needed                      2 police | 4 police | 6 police | 8 police ambient
+    Police needed                      1 police | 2 police | 4 police | 6 police | 8 police ambient
                                        police in the zone to trigger (default 4; takes
                                        effect next war)
     Truce holdouts                     0% | 10% | 25% | 40% of each gang keeps fighting
@@ -600,8 +603,13 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
 settings snapshotted at war start (changing them mid-war takes effect next war):
 
 - **Police truce**: on/off (default off).
-- **Police needed**: 2, 4, 6 or 8 ambient police in the area to trigger (default 4).
+- **Police needed**: 1, 2, 4, 6 or 8 ambient police in the area to trigger (default 4).
 - **Truce holdouts**: 0%, 10%, 25% or 40% of each gang keeps fighting during the truce (default 25%).
+
+Saved setting note (0.5.10-dev): `values.ini` stores the list index, and adding "1 police" at index 0 shifted the
+other choices up one. A **Police needed** index saved by 0.5.9-dev or earlier now picks the next-lower count
+(0 -> 1, 1 -> 2, 2 -> 4, 3 -> 6; an old `Police needed=0`, which meant 2, now means 1). Pick the wanted value once
+after upgrading; the default when nothing is saved stays 4.
 
 When it applies: the snapshot is on, the war has no law faction among its plans (formations without a law plan
 qualify: Gangs and Random; Gangs vs Police never does), at least two gang-type factions (gang or local) are in the
@@ -688,7 +696,7 @@ not qualify).
   is `LAW` or its group is COP; a truce cop inside the zone but beyond the 128th nearest ped of the scan for 3
   passes in a row would be released as having left the area; the 48-ped world cap is shared with the war's own fighters, so a nearly full cap
   leaves no room for truce police (the truce then ends); the truce does not stop the game's wanted system or
-  scripted police, only the war's own factions. Not verified in-game yet - 0.5.9-dev is build-validated only.
+  scripted police, only the war's own factions. Not verified in-game yet - 0.5.10-dev is build-validated only.
 
 ## Moving war
 

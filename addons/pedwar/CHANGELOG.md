@@ -7,6 +7,19 @@ the custom Kerosene World API fork (fork addon ABI 1.6, minor 6, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
 unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
 
+## [Unreleased] - 0.5.10-dev
+
+### Added
+
+- "1 police" option for **Factions > Police needed** (0.5.10-dev): the list is now 1/2/4/6/8 ambient police
+  (`kPoliceNeededChoices` = {1, 2, 4, 6, 8}); the default stays 4 (index 2). With need 1 a single recognised
+  ambient law ped in the zone is enough to adopt and start the truce (`ambientCount >= g_warTruceNeed` and
+  `adopted >= g_warTruceNeed` both hold at 1; holdout rolls, the `police truce on (need 1, holdouts H%)` log line
+  and the 3 s end rule are unchanged). Saved settings note: `values.ini` stores the list index, so a
+  **Police needed** index saved by 0.5.9-dev or earlier now selects the next-lower count (0 -> 1, 1 -> 2, 2 -> 4,
+  3 -> 6; old index 0 = 2 now means 1). Accepted for this development build; no migration is attempted.
+  Static validation only (not verified in-game); header and VENDORED unchanged.
+
 ## [Unreleased] - 0.5.9-dev
 
 ### Added
