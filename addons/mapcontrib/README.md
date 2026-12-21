@@ -1,7 +1,8 @@
 # Map ESP Contributor (MapContrib) - Kerosene addon
 
 Map ESP Contributor ("MapContrib") as a standalone `.asi` addon for **stock
-Kerosene 0.10.0 and later** (addon ABI **1.1**). It keeps an up-to-date copy of
+Kerosene 0.14.2-alpha and later** (re-vendored against 0.14.2-alpha; it reports
+addon ABI **1.1** and still loads on 0.10.0 and newer). It keeps an up-to-date copy of
 the **Open GTA 6 Map** marker data for Kerosene's Map ESP, and opens the Open
 GTA 6 Map's GitHub issue forms pre-filled with your in-game position so you can
 report a missing location or a wrong marker. Nothing is submitted without you
@@ -16,8 +17,11 @@ reviewing it in the browser.
 
 ## Requirements
 
-- Kerosene **0.10.0 or newer** (addon ABI **1.1**), with **ViceHook** as
-  shipped with it (the player-position natives come from ViceHook).
+- Kerosene **0.14.2-alpha or newer** (the vendored header and SDK are from
+  0.14.2-alpha; addon ABI up to 1.3, while this addon reports ABI **1.1** and
+  still loads on Kerosene 0.10.0 or newer), with **ViceHook** as shipped with
+  it (the player-position natives come from ViceHook; the vendored SDK is
+  ViceHook 0.28.1).
 - Internet access from the game process for **Update markers** and for opening
   the GitHub pages in your browser.
 
@@ -142,7 +146,7 @@ This finds `cl.exe` through `vswhere`, builds with `/W4`, and writes
 environment variables:
 
 ```
-set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; stock ABI 1.1)
+set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; header ABI 1.3 from 0.14.2-alpha - the addon still reports ABI 1.1)
 set VICEHOOK_SDK=C:\path\to\vicehook                  (contains inc\natives.h and lib\ViceHook.lib or ViceHook.def)
 build.bat
 ```
@@ -176,9 +180,13 @@ log lines, native hashes, the feature table and the deviations of 1.1.0.
 
 - Code: MIT, copyright (c) 2026 atatotata. See `LICENSE` and
   `THIRD-PARTY.md`.
-- Addon API header: stock Kerosene 0.12.0-alpha (ABI 1.1), by NaVAWU.
-- ViceHook SDK: MIT, copyright (c) 2026 Ethan Aldrich; `natives.h` data from
-  the ScriptHook VI GTA VI NativeDB, CC BY 4.0. See `third_party/vicehook/`.
+- Addon API header: Kerosene v0.14.2-alpha (stock ABI 1.3 table, by NaVAWU
+  and Kyuhl; 1.2 spawn calls by Kyuhl) with the atatotata fork's World API
+  tail (fork ABI 1.6, minor 6). The addon itself reports and uses only ABI
+  1.1. See `include/VENDORED.md`.
+- ViceHook SDK: ViceHook 0.28.1 from Kerosene v0.14.2-alpha, MIT, copyright
+  (c) 2026 Ethan Aldrich; `natives.h` data from the ScriptHook VI GTA VI
+  NativeDB, CC BY 4.0. See `third_party/vicehook/`.
 - Marker data: **Open GTA 6 Map** by fbritoferreira
   (https://fbritoferreira.github.io/gta6/), CC BY 4.0, with underlying
   landmark data from gtadb.org and contributors, CC BY 4.0. Map ESP Contributor

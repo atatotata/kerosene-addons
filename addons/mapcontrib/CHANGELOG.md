@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- Re-vendored for upstream Kerosene **v0.14.2-alpha** (`0d799f4`), no
+  behaviour change:
+  - `include/kerosene_addon.h` replaced byte-for-byte (SHA-256
+    `C46C112F2D8C751F71A1B07E814297EBDFD2EA71685557763B69374F3975122E`) from the fork branch `feature/world-api-0.14.2`
+    (`212cf01`): stock addon ABI 1.3 prefix plus the fork's World API tail
+    (fork ABI 1.6, minor 6).
+  - `kerosene_addon_info` now reports `abi_major = 1`, `abi_minor = 1` as
+    explicit literals, not `KEROSENE_ADDON_ABI_MINOR` (which is 6 in the fork
+    header). No fork-only World API field is used.
+  - `third_party/vicehook` re-vendored from `sdk/vicehook` at tag
+    `v0.14.2-alpha`: ViceHook **0.28.1** official release (adds `VERSION`
+    and the updated `LICENSE`, `NOTICE.md`, `inc/main.h`, `inc/types.h`,
+    `inc/natives.h`; `inc/nativecaller.h` unchanged). `ViceHook.def` now
+    lists 265 exports; `lib/ViceHook.lib` regenerated from it with `lib.exe`.
+  - `nativeInit(uint64_t)`, `nativePush64(uint64_t)` and
+    `uint64_t* nativeCall()` are unchanged; the two raw-hash natives are
+    called as before. Builds clean with `/W4` and still exports exactly the
+    three addon entry points.
+
 ## 1.1.0 - 2026-12-15
 
 Rewritten from scratch after the original 1.0 source was lost. The behaviour
