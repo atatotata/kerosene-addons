@@ -1,0 +1,10 @@
+# Build and package output at the monorepo root (each addon also carries its own .gitignore for its subfolder)
+/build/
+/dist/
+release-body.md
+
+# Logs and editor / OS noise
+*.log
+.vs/
+Thumbs.db
+desktop.ini

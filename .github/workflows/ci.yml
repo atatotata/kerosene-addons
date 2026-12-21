@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - addon: pedwar
+            name: Ped War
+            dir: addons/pedwar
+            asi: PedWar.asi
+            package: ./tools/package.ps1 -NoBuild
+          - addon: bodyguards-plus
+            name: Bodyguards+
+            dir: addons/bodyguards-plus
+            asi: build/BodyguardsPlus.asi
+            package: ./package.ps1
+          - addon: mapesp
+            name: Map ESP
+            dir: addons/mapesp
+            asi: build/MapEsp.asi
+            package: ./package.ps1
+          - addon: lootesp
+            name: Loot ESP
+            dir: addons/lootesp
+            asi: build/LootEsp.asi
+            package: ./package.ps1
+          - addon: mapcontrib
+            name: MapContrib
+            dir: addons/mapcontrib
+            asi: build/MapContrib.asi
+            package: ./package.ps1
+          - addon: statedit
+            name: Stat Editor
+            dir: addons/statedit
+            asi: build/StatEditor.asi
+            package: ./package.ps1
+          - addon: worldtimers
+            name: World Timers
+            dir: addons/worldtimers
+            asi: build/WorldTimers.asi
+            package: ./package.ps1
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # `< nul` feeds EOF to build.bat's pause, so the step never waits for a key.
+      - name: Build addon
+        shell: cmd
+        working-directory: ${{ matrix.dir }}
+        run: cmd /d /c "call build.bat < nul"
+
+      - name: Check exports
+        shell: pwsh
+        working-directory: ${{ matrix.dir }}
+        run: |
+          $asi = '${{ matrix.asi }}'
+          $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+          if (-not $dumpbin) { throw 'dumpbin.exe was not found on PATH' }
+          $lines = & $dumpbin /nologo /exports $asi
+          $names = @($lines | ForEach-Object {
+            if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)\s*$') { $Matches[1] }
+          })
+          $names | ForEach-Object { Write-Host "export: $_" }
+          $expected = @('kerosene_addon_info', 'kerosene_addon_init', 'kerosene_addon_shutdown')
+          if ($names.Count -ne 3) { throw "Expected exactly 3 exports in $asi, found $($names.Count)" }
+          foreach ($e in $expected) {
+            if ($names -notcontains $e) { throw "Missing export: $e" }
+          }
+
+      - name: URL-construction self-check
+        if: matrix.addon == 'mapcontrib'
+        shell: cmd
+        working-directory: ${{ matrix.dir }}
+        run: cmd /d /c "tools\selfcheck.bat"
+
+      - name: Package
+        shell: pwsh
+        working-directory: ${{ matrix.dir }}
+        run: ${{ matrix.package }}
+
+      - name: Upload build and package outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.addon }}-artifacts
+          path: |
+            ${{ matrix.dir }}/${{ matrix.asi }}
+            ${{ matrix.dir }}/dist/*
+          if-no-files-found: error

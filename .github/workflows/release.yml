@@ -1,0 +1,200 @@
+name: Release
+
+# Tag convention: <prefix>-v<version>, pushed on a commit reachable from main.
+#   pedwar-v*         -> addons/pedwar
+#   bodyguardsplus-v* -> addons/bodyguards-plus
+#   mapesp-v*         -> addons/mapesp
+#   lootesp-v*        -> addons/lootesp
+#   mapcontrib-v*     -> addons/mapcontrib
+#   statedit-v*       -> addons/statedit
+#   worldtimers-v*    -> addons/worldtimers
+on:
+  push:
+    tags:
+      - 'pedwar-v*'
+      - 'bodyguardsplus-v*'
+      - 'mapesp-v*'
+      - 'lootesp-v*'
+      - 'mapcontrib-v*'
+      - 'statedit-v*'
+      - 'worldtimers-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve addon from the tag
+        id: addon
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $prefixes = [ordered]@{
+            'pedwar'         = 'pedwar'
+            'bodyguardsplus' = 'bodyguards-plus'
+            'mapesp'         = 'mapesp'
+            'lootesp'        = 'lootesp'
+            'mapcontrib'     = 'mapcontrib'
+            'statedit'       = 'statedit'
+            'worldtimers'    = 'worldtimers'
+          }
+          $asiByDir = @{
+            'pedwar'          = 'PedWar.asi'
+            'bodyguards-plus' = 'build/BodyguardsPlus.asi'
+            'mapesp'          = 'build/MapEsp.asi'
+            'lootesp'         = 'build/LootEsp.asi'
+            'mapcontrib'      = 'build/MapContrib.asi'
+            'statedit'        = 'build/StatEditor.asi'
+            'worldtimers'     = 'build/WorldTimers.asi'
+          }
+          $dir = $null
+          foreach ($prefix in $prefixes.Keys) {
+            if ($tag -like "${prefix}-v*") { $dir = $prefixes[$prefix]; break }
+          }
+          if (-not $dir) { throw "Tag '$tag' does not start with a known addon release prefix (pedwar-v*, bodyguardsplus-v*, mapesp-v*, lootesp-v*, mapcontrib-v*, statedit-v*, worldtimers-v*)" }
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+          "asi=$($asiByDir[$dir])" >> $env:GITHUB_OUTPUT
+          Write-Host "Tag $tag -> addons/$dir"
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # `< nul` feeds EOF to build.bat's pause, so the step never waits for a key.
+      - name: Build addon
+        shell: cmd
+        working-directory: addons/${{ steps.addon.outputs.dir }}
+        run: cmd /d /c "call build.bat < nul"
+
+      - name: Check exports
+        shell: pwsh
+        working-directory: addons/${{ steps.addon.outputs.dir }}
+        run: |
+          $asi = '${{ steps.addon.outputs.asi }}'
+          $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+          if (-not $dumpbin) { throw 'dumpbin.exe was not found on PATH' }
+          $lines = & $dumpbin /nologo /exports $asi
+          $names = @($lines | ForEach-Object {
+            if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)\s*$') { $Matches[1] }
+          })
+          $names | ForEach-Object { Write-Host "export: $_" }
+          $expected = @('kerosene_addon_info', 'kerosene_addon_init', 'kerosene_addon_shutdown')
+          if ($names.Count -ne 3) { throw "Expected exactly 3 exports in $asi, found $($names.Count)" }
+          foreach ($e in $expected) {
+            if ($names -notcontains $e) { throw "Missing export: $e" }
+          }
+
+      - name: URL-construction self-check
+        if: steps.addon.outputs.dir == 'mapcontrib'
+        shell: cmd
+        working-directory: addons/mapcontrib
+        run: cmd /d /c "tools\selfcheck.bat"
+
+      # Ped War: read the Kerosene repo and commit pinned in include/VENDORED.md and build that
+      # trainer, so the with-Kerosene-WorldAPI zip ships the matching Kerosene.asi. The checkout lands
+      # in <workspace>/kerosene, outside addons/pedwar; only the Ped War steps below use it.
+      - name: Read the Kerosene pin (Ped War)
+        id: pin
+        if: steps.addon.outputs.dir == 'pedwar'
+        shell: pwsh
+        working-directory: addons/pedwar
+        run: |
+          $vendored = Get-Content -Raw -LiteralPath 'include/VENDORED.md'
+          if ($vendored -notmatch '\*\*Commit:\*\* `([0-9a-fA-F]{40})`') {
+            throw 'include/VENDORED.md does not pin a full 40-character commit'
+          }
+          $sha = $Matches[1]
+          if ($vendored -notmatch '\*\*Source repo:\*\* (\S+)') {
+            throw 'include/VENDORED.md does not name a source repo'
+          }
+          $repo = $Matches[1] -replace '^https?://github\.com/', '' -replace '\.git$', '' -replace '/$', ''
+          "kerosene_sha=$sha" >> $env:GITHUB_OUTPUT
+          "kerosene_repo=$repo" >> $env:GITHUB_OUTPUT
+          Write-Host "Kerosene $repo@$sha"
+
+      - name: Check out Kerosene at the vendored commit (Ped War)
+        if: steps.addon.outputs.dir == 'pedwar'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pin.outputs.kerosene_repo }}
+          ref: ${{ steps.pin.outputs.kerosene_sha }}
+          path: kerosene
+
+      # Kerosene's build.bat finds MSVC (or uses the one ilammy set up) and builds
+      # ViceHook.lib from the SDK's .def, so it needs no Python or extra SDK paths.
+      - name: Build Kerosene.asi (Ped War)
+        if: steps.addon.outputs.dir == 'pedwar'
+        shell: cmd
+        working-directory: kerosene
+        run: cmd /d /c "call build.bat < nul"
+
+      - name: Package release files
+        shell: pwsh
+        working-directory: addons/${{ steps.addon.outputs.dir }}
+        run: |
+          if ('${{ steps.addon.outputs.dir }}' -eq 'pedwar') {
+            # Two zips: PedWar-<version>.zip and PedWar-<version>-with-Kerosene-WorldAPI.zip.
+            ./tools/package.ps1 -NoBuild -KeroseneDir (Join-Path $env:GITHUB_WORKSPACE 'kerosene')
+          } else {
+            ./package.ps1
+          }
+
+      # Ped War's packager writes zips only; give every zip a .sha256 so the release attaches one for each.
+      - name: Ensure SHA-256 files for every zip
+        shell: pwsh
+        working-directory: addons/${{ steps.addon.outputs.dir }}
+        run: |
+          Get-ChildItem -Path 'dist' -Filter '*.zip' -File | ForEach-Object {
+            $shaFile = "$($_.FullName).sha256"
+            if (-not (Test-Path -LiteralPath $shaFile)) {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)" | Set-Content -LiteralPath $shaFile -Encoding ASCII
+              Write-Host "Wrote $shaFile"
+            }
+          }
+
+      - name: Write release body from the addon CHANGELOG
+        shell: pwsh
+        working-directory: addons/${{ steps.addon.outputs.dir }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $lines = Get-Content -LiteralPath 'CHANGELOG.md'
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^## ') { $start = $i; break }
+          }
+          if ($start -ge 0) {
+            $end = $lines.Count
+            for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^## ') { $end = $i; break }
+            }
+            $section = ($lines[$start..($end - 1)] -join "`n").Trim()
+          } else {
+            $section = "Release $tag"
+            Write-Warning 'CHANGELOG.md has no "## " section; using the tag name as the release body'
+          }
+          $body = "``$tag`` - addons/${{ steps.addon.outputs.dir }}`n`n$section"
+          Set-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'release-body.md') -Value $body -Encoding utf8
+
+      - name: Upload release files as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.addon.outputs.dir }}-${{ github.ref_name }}
+          path: addons/${{ steps.addon.outputs.dir }}/dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            addons/${{ steps.addon.outputs.dir }}/dist/*.zip
+            addons/${{ steps.addon.outputs.dir }}/dist/*.zip.sha256
+          body_path: release-body.md
+          fail_on_unmatched_files: true
+          token: ${{ secrets.GITHUB_TOKEN }}
