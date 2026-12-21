@@ -32,16 +32,17 @@ aircraft and boats.
 
 Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
-(fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
+(fork addon ABI **1.9**, minor 9; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.10-dev** (a development build; tagged releases are on the
+Current version: **0.5.11-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
-still loads — it declares addon ABI minor 1, never the header's 6 — but every World API field fails
+still loads — it declares addon ABI minor 1, never the header's 9 — but every World API field fails
 `KEROSENE_API_HAS`, so its page shows only the World API requirement stub row and the addon stays inert. On
 older World API builds the Finite Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`)
-and ammo stays infinite there.
+and ammo stays infinite there. On World API builds older than 1.9 (no `world_ped_limit`) the world-ped cap
+falls back to the compiled 48.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -91,14 +92,20 @@ and safety caps are all menu settings and are saved between sessions.
   allied same-camp gangs stay neutral to each other. While the truce is armed, ambient law peds are not recruited
   into a law faction; they are left for the truce. See [Police truce](#police-truce).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
-- **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
-  despawns or releases the peds, cars, aircraft and blips Ped War owns.
+- **Configurable world-ped cap (0.5.11-dev)** - Ped War reads the host's active per-addon ped cap through the
+  World API 1.9 `world_ped_limit` getter (Kerosene's `Settings > Advanced > Addon Settings > Limits > Max World
+  Peds`, default 48, range 8..512) on every call. **Max total peds** now ranges 8..512 (default 40 unchanged);
+  the effective cap is the smaller of Max total peds and the host cap, so with the host default 48 nothing
+  changes, and raising the host setting raises the limit. Older hosts without the getter fall back to 48.
+- **Safety caps and clean-up** - Max total peds (8-512, default 40; the effective cap is min(Max total, host
+  Max World Peds, default 48)), max cars alive, Clean up now, and every stop path despawns or releases the
+  peds, cars, aircraft and blips Ped War owns.
 
 ## Requirements and compatibility
 
 - The **LarpCity GTA VI emulator** (or a compatible build) with **ViceHook**
   installed. Kerosene runs on ViceHook.
-- **Kerosene with the World API**: the custom World API fork (fork addon ABI 1.6, built on upstream Kerosene
+- **Kerosene with the World API**: the custom World API fork (fork addon ABI 1.9, built on upstream Kerosene
   **0.14.2-alpha**). Stock Kerosene 0.14.2-alpha has no World API fields. The `-with-Kerosene-WorldAPI`
   release zip bundles a Kerosene build from the pinned fork commit.
 - **Game build 1.0.2.1** (GTA VI Xbox Series), the build Kerosene targets, on Windows PC. Faction model names and
@@ -112,12 +119,13 @@ On stock Kerosene 0.14.2-alpha, or any Kerosene without the World API fields, th
 page shows only the World API requirement stub row and the addon stays inert.
 
 The addon declares addon ABI **1.1** (`abi_minor = 1`) so release Kerosene 0.10.2 does not reject it for a
-higher minor; it never reports the header's minor 6. The Kerosene loader only rejects a major mismatch, and the
+higher minor; it never reports the header's minor 9. The Kerosene loader only rejects a major mismatch, and the
 World API fields are detected with `KEROSENE_API_HAS`.
 
 | Kerosene host | What Ped War does |
 | --- | --- |
-| World API fork (fork addon ABI 1.6, on upstream 0.14.2-alpha) | Full feature set |
+| World API fork (fork addon ABI 1.9, on upstream 0.14.2-alpha) | Full feature set; world-ped cap honouring the host's Max World Peds setting (default 48, 8..512) |
+| Older World API builds without `world_ped_limit` (before World API 1.9) | War runs; world-ped cap falls back to the compiled 48 |
 | Older World API builds without `ped_ammo_set` | War runs; Finite Ammo rows show `Needs Kerosene with ped_ammo_set (ABI 1.3)` and ammo stays infinite |
 | Stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) | Loads, shows only the World API requirement stub row, stays inert |
 
@@ -138,7 +146,7 @@ Grab a zip from [Releases](https://github.com/atatotata/kerosene-pedwar/releases
   folder). Use it for a fresh install or when your Kerosene does not have the
   World API yet.
 
-The bundled Kerosene is the custom **World API fork** (addon ABI 1.6) rebased on
+The bundled Kerosene is the custom **World API fork** (addon ABI 1.9) rebased on
 upstream **Kerosene 0.14.2-alpha**, MIT-licensed (see `LICENSE-Kerosene`). It is
 not an official Kerosene build. Once the World API lands in an official
 Kerosene release, delete `Kerosene.asi` and the `Kerosene\` folder and install
@@ -204,19 +212,21 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `feature/world-api-0.14.2` @ `212cf01`
-(`212cf011b6fb3f4ece6897baf0f57a0c166067e0`): the custom World API fork (fork ABI 1.6, minor 6) rebased on
+The current header comes from `atatotata/Kerosene` `feature/world-api-0.14.2` @ `aeb8e62`
+(`aeb8e62e052597bde479a2e65f21faf7446920ac`): the custom World API fork (fork ABI 1.9, minor 9) rebased on
 upstream Kerosene v0.14.2-alpha. It keeps every stock ABI 1.3 field first and unchanged (so stock 0.14.2-alpha
-offsets match) and appends the World API fields after them, ending with `item_give` and `world_timers_reset`
-(neither used by Ped War). Copied byte-for-byte from that branch. The pinned commit is in `include\VENDORED.md`
-and the release workflow builds the bundled Kerosene from that exact commit.
+offsets match) and appends the World API fields after them, ending with `body_shape_copy_clear` and
+`world_ped_limit` (World API 1.9's configurable per-addon owned-ped cap getter). Copied byte-for-byte from that
+branch. The pinned commit is in `include\VENDORED.md` and the release workflow builds the bundled Kerosene from
+that exact commit.
 
 Ped War is compiled against this header (rebuild required whenever the header changes, because the World API
 offsets after the stock 1.3 fields shift), still declares `abi_minor = 1`, and gates every World API call with
 `KEROSENE_API_HAS`; it does not check `sizeof(KeroseneApiV1)`. On stock Kerosene 0.14.2-alpha (ABI 1.3 table)
 all those checks are false, so Ped War loads, shows only the World API requirement stub row and stays inert.
-0.5.5 still needs the fork's World API for full function; on older World API builds without `ped_ammo_set` the
-Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`) and ammo stays infinite.
+On older World API builds without `ped_ammo_set` the Ammo rows show as unavailable (`Needs Kerosene with
+ped_ammo_set (ABI 1.3)`) and ammo stays infinite; without `world_ped_limit` (World API < 1.9) the world-ped cap
+falls back to the compiled 48.
 
 To build and package a release locally, run `tools\package.ps1`. It builds and
 writes `dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md`, `INSTALL.txt`
@@ -327,8 +337,9 @@ Addons > Ped War
     Faction blips                      on/off (default off)
   Safety >
     Clean up now                       despawn everything this addon owns
-    Max total peds                     cap on peds owned at once (default 40, World API cap 48)
-    World ped cap                      info row: effective cap after Kerosene's world-ped limit
+    Max total peds                     cap on peds owned at once (default 40, range 8-512)
+    World ped cap                      info row: effective cap = min(Max total peds, host
+                                       Max World Peds, default 48, range 8-512)
 ```
 
 ## How it fights
@@ -474,7 +485,7 @@ Each car has a small state machine:
   converted immediately.
 
 Cars are limited to `min(Max cars alive, 12)` at once and their crew is budgeted against the same
-`min(Max total, 48)` ped cap as the fighters; a wave that would not fit is skipped and logged. A
+`min(Max total, worldPedLimit())` ped cap as the fighters; a wave that would not fit is skipped and logged. A
 `KEROSENE_LIMIT` stops car waves for the rest of the war (one warning). When **Police cars** is on, the first
 car of a wave is a police car with law crew only when that wave reinforces a law faction; it reinforces the war's
 single police faction when there is one, and otherwise joins a dedicated police side that hates every faction.
@@ -663,8 +674,8 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
   count (on foot and in vehicles are tallied separately) and can be adopted too; `ped_adopt` may refuse an
   in-vehicle ped, in which case it is skipped like any other refusal on a later scan.
 - **Truce start**: when at least **Police needed** ambient police are in the area and the 20 s cooldown after a
-  previous truce has elapsed, they are adopted with `ped_adopt` (including law peds in vehicles, up to the 48-ped
-  world cap; a `KEROSENE_LIMIT`
+  previous truce has elapsed, they are adopted with `ped_adopt` (including law peds in vehicles, up to the active
+  world-ped cap, default 48; a `KEROSENE_LIMIT`
   stops the adoption for that pass and is logged, rate-limited). The truce starts only when at least **Police
   needed** of them were actually adopted; a short attempt hands back whatever was adopted and logs (rate-limited)
   that not enough could be adopted. Adopted peds become `Fighter` entries on the police side (`kPoliceFaction`,
@@ -712,7 +723,8 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
   The police side is already in the pursuit and stalemate faction list while any truce police are alive.
 - **Truce end**: when no living truce police remain for 3 s continuously (hysteresis), the truce ends. Ambient
   police that can be adopted are taken in as truce police on the same 1 Hz pass and keep the truce open; ambient
-  peds that `ped_adopt` refuses (another addon's ped, the player's group) or that do not fit the 48-ped world cap
+  peds that `ped_adopt` refuses (another addon's ped, the player's group) or that do not fit the active world-ped
+  cap (default 48)
   do not block the end (ending frees no slot for them either). On end the normal relation matrix is restored,
   holdout flags are cleared and living fighters are put back on their faction sides, any surviving adopted truce
   police are released (`ped_release`, entries removed without despawn), pursuit state is reset and the 20 s
@@ -734,7 +746,7 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
   very dense crowd some police can be beyond the cut for a pass; the law model tables are static copies of
   Kerosene's `peds.txt` categories, so a model added there later is only recognised if its `ped_info().category`
   is `LAW` or its group is COP; a truce cop inside the zone but beyond the 128th nearest ped of the scan for 3
-  passes in a row would be released as having left the area; the 48-ped world cap is shared with the war's own fighters, so a nearly full cap
+  passes in a row would be released as having left the area; the world-ped cap (host Max World Peds, default 48) is shared with the war's own fighters, so a nearly full cap
   leaves no room for truce police (the truce then ends); the truce does not stop the game's wanted system or
   scripted police, only the war's own factions. Not verified in-game yet - 0.5.10-dev is build-validated only.
 
@@ -874,15 +886,22 @@ not verified in-game yet - 0.5.8-dev is build-validated only.
 
 ## World-ped cap
 
-Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
-compiled constant is treated as the live limit. At war start Ped War picks `effective cap = min(Max total,
-48)`; **Max total peds** therefore means "peds owned at once". The initial deployment and every reinforcement
-wave are clamped to it. Dead fighters are despawned by a batched worker job 8 s after death, so their world-ped
-slots come back and a wave's room is `min(max alive - alive, cap - owned live)`, where owned live excludes
-despawned peds. When a setting exceeds the cap it logs `pedwar: capped by Kerosene limit 48`, and the first wave
-that has no room logs `pedwar: wave skipped: alive a/max m, owned o/cap c`. The effective cap is shown on
-**Safety > World ped cap**. If a spawn still returns `KEROSENE_LIMIT`, that wave stops, a single warning is
-logged, and it is not retried.
+Kerosene enforces a per-addon cap on owned world peds (spawned peds, vehicle/boat/air crews and adopted truce
+police). Since World API 1.9 the host exposes it as `world_ped_limit`: the active **Settings > Advanced > Addon
+Settings > Limits > Max World Peds** value (default 48, range 8..512, applied by the host immediately). Ped War
+calls the getter each time the cap is read (war start, the menu info row, fallback wave room), so no stale
+value is cached; a pre-init call or an implausible answer (outside 8..512, 0 for an invalid context) falls back
+to the compiled `KEROSENE_MAX_WORLD_PEDS` (48), as do older World API hosts without the getter.
+
+**Max total peds** (default 40, range 8..512) means "peds owned at once". At war start Ped War picks
+`effective cap = min(Max total, worldPedLimit())`; the initial deployment and every reinforcement wave
+(including car, air and transport crews) are clamped to it. Dead fighters are despawned by a batched worker
+job 8 s after death, so their world-ped slots come back and a wave's room is
+`min(max alive - alive, cap - owned live)`, where owned live excludes despawned peds. When a setting exceeds
+the cap it logs `pedwar: capped by Kerosene limit L` (L is the live host limit, 48 by default), and the first
+wave that has no room logs `pedwar: wave skipped: alive a/max m, owned o/cap c`. The effective cap is shown on
+**Safety > World ped cap** as `E peds (Kerosene limit L)`. If a spawn still returns `KEROSENE_LIMIT`, that wave
+stops, a single warning is logged, and it is not retried.
 
 ## Logging
 
@@ -1018,7 +1037,7 @@ sponsored by Rockstar Games or Take-Two Interactive.
 
 ### Do I need Kerosene with the World API fork?
 
-Yes, for full function. Ped War is built against the custom Kerosene World API fork (fork addon ABI 1.6, rebased on
+Yes, for full function. Ped War is built against the custom Kerosene World API fork (fork addon ABI 1.9, rebased on
 upstream Kerosene 0.14.2-alpha). Stock Kerosene 0.14.2-alpha still accepts the addon, but its page then shows only
 the World API requirement stub row and the addon stays inert. The easiest route is the
 `PedWar-<version>-with-Kerosene-WorldAPI.zip` release zip, which bundles a Kerosene build from the pinned fork
@@ -1042,12 +1061,13 @@ the player's bodyguards and peds owned by other addons.
 Generally yes. Addons are separate `.asi` files, and Ped War puts fighters only on relationship sides it created
 itself: game-owned groups are never touched, adopted peds are released with `ped_release` instead of despawned, and
 other addons' peds are left alone. Keep in mind that Ped War budgets its own fighters, crews and cars against
-Kerosene's limits (48 owned world peds and 12 vehicles at once), and that the more peds and vehicles are active at
+Kerosene's limits (per-addon world peds: `Max World Peds`, default 48, range 8..512; and 12 vehicles at once), and that the more peds and vehicles are active at
 once, the more work the game build has to do.
 
 ### Will Ped War cause lag or crashes?
 
-Ped War can field up to 40 peds (the World API cap is 48) and up to 12 vehicles at once, so busy settings are heavy
+Ped War can field up to **Max total peds** (default 40, range 8..512; the effective cap is also limited by the host's
+**Max World Peds** setting, default 48, range 8..512) and up to 12 vehicles at once, so busy settings are heavy
 for the game build. Spawning runs as small batches on Kerosene's worker fiber (at most 3 fighters per job), as do
 arming and clean-up jobs, so the frame tick never waits on them; dead fighters are despawned after 8 s to free
 world-ped slots. If
@@ -1073,10 +1093,11 @@ every 5 s, spawn, car, air and transport events, and a war-end summary. See [Log
 - **Rows that read `Needs newer Kerosene` or `Needs Kerosene with ped_ammo_set (ABI 1.3)`** - the Kerosene you run
   lacks that World API call. Only that feature is unavailable (the row is replaced by an info row); the rest of the
   war still runs. Trains read "Trains (disabled: unsafe)" since 0.5.4 and never run.
-- **A wave is skipped or the log says `capped by Kerosene limit 48` / `KEROSENE_LIMIT`** - the world-ped or vehicle
-  cap was reached, usually with dead fighters still awaiting their 8 s corpse clean-up or with another addon holding
-  slots. The next wave retries; lower **Max total peds** or **Max cars alive** if it keeps happening. **Safety >
-  Clean up now** despawns everything Ped War owns.
+- **A wave is skipped or the log says `capped by Kerosene limit N` / `KEROSENE_LIMIT`** - the host's world-ped
+  cap (`Max World Peds`, default 48) or the vehicle cap was reached, usually with dead fighters still awaiting
+  their 8 s corpse clean-up or with another addon holding slots. The next wave retries; raise **Max World Peds**
+  under Kerosene's **Settings > Advanced > Addon Settings > Limits** (range 8..512) or lower **Max total peds** /
+  **Max cars alive** if it keeps happening. **Safety > Clean up now** despawns everything Ped War owns.
 - **Something goes wrong in game** - filter `ViceHook.log` for `pedwar:` and attach those lines to a bug report.
 
 ## Related projects
@@ -1106,4 +1127,4 @@ every 5 s, spawn, car, air and transport events, and a war-end summary. See [Log
 
 Ped War is MIT-licensed; see [LICENSE](LICENSE). Author: otattemita <otakun@outlook.com>.
 
-The optional with-Kerosene release zip bundles Kerosene (MIT, [LICENSE-Kerosene](https://github.com/ACDevkit/Kerosene/blob/master/LICENSE)) built from the custom World API fork (ABI 1.6) rebased on upstream 0.14.2-alpha. It is not an official Kerosene build.
+The optional with-Kerosene release zip bundles Kerosene (MIT, [LICENSE-Kerosene](https://github.com/ACDevkit/Kerosene/blob/master/LICENSE)) built from the custom World API fork (ABI 1.9) rebased on upstream 0.14.2-alpha. It is not an official Kerosene build.

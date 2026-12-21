@@ -3,9 +3,36 @@
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own `addon_info.version`, not a SemVer promise. Ped War is built against
-the custom Kerosene World API fork (fork addon ABI 1.6, minor 6, rebased on
+the custom Kerosene World API fork (fork addon ABI 1.9, minor 9, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
-unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
+unavailable and (before World API 1.9) the world-ped cap falls back to the compiled 48, and on stock Kerosene
+0.14.2-alpha it shows only the World API requirement stub and stays inert.
+
+## [Unreleased] - 0.5.11-dev
+
+### Added
+
+- Configurable host world-ped cap (0.5.11-dev): Ped War now reads Kerosene's active per-addon owned-ped cap
+  through the World API 1.9 getter `world_ped_limit` (feature-detected with `KEROSENE_API_HAS(api, world_ped_limit)`;
+  header ABI minor 9, final field at offset 1352 after `body_shape_copy_clear`). The getter is called every time
+  `worldPedLimit()` is needed (war start, the Safety > World ped cap info row, and every wave room/limit warning),
+  so the host setting applies immediately and no value is cached. The answer is accepted only within
+  `KEROSENE_WORLD_PEDS_MIN`..`KEROSENE_WORLD_PEDS_MAX` (8..512); a pre-init state, an out-of-range answer or an
+  invalid context (0) falls back to the compiled `KEROSENE_MAX_WORLD_PEDS` (48), as do older World API hosts
+  without the getter, so stock and older Kerosene still load and run safely. Host setting: Kerosene
+  Settings > Advanced > Addon Settings > Limits > Max World Peds (default 48, range 8..512, applied immediately).
+- Own **Max total peds** narrowed no more: range widened from 8..48 to `KEROSENE_WORLD_PEDS_MIN`..
+  `KEROSENE_WORLD_PEDS_MAX` (8..512) in `onMaxTotal`, the load path and the Safety menu row (step 4); default
+  stays 40 and saved values up to 512 now load instead of clamping to 48. `kPursuitRoster` is sized to
+  `KEROSENE_WORLD_PEDS_MAX` (was 64) so the pursuit scratch arrays cover the whole range. The effective cap
+  formula is unchanged: `g_effectiveCap > 0 ? g_effectiveCap : min(g_maxTotal, worldPedLimit())`, so with the
+  host default 48 nothing changes until Max World Peds is raised. Menu descriptions and logs now refer to the
+  live host limit (default 48); max alive, cars and other limits are unchanged.
+- Header re-vendored to ABI 1.9 from `atatotata/Kerosene` `feature/world-api-0.14.2` @
+  `aeb8e62e052597bde479a2e65f21faf7446920ac` (commit `aeb8e62`; `include/kerosene_addon.h` and
+  `include/VENDORED.md` refreshed with `tools/vendor-header.ps1`). README/INSTALL updated (ABI 1.9, 8..512,
+  host Max World Peds setting, fallback 48). Version bumped 0.5.10-dev -> 0.5.11-dev. Validation is static/build
+  only; not verified in-game. The 0.5.10-dev police-truce entries below are unchanged.
 
 ## [Unreleased] - 0.5.10-dev
 

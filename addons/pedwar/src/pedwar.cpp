@@ -69,7 +69,7 @@ int g_waves = 0;           // reinforcement waves on/off
 int g_waveInterval = 45;   // seconds, 20..120
 int g_waveSize = 4;        // peds per wave, 1..8
 int g_maxAliveWave = 32;   // reinforcements stop at this many alive, cap 40
-int g_maxTotal = 40;       // cap on owned peds at once, cap 48
+int g_maxTotal = 40;       // cap on owned peds at once, own range 8..512; the effective cap is also capped by the host's world-ped limit (default 48)
 int g_role = 0;            // 0 watching, 1 join faction A, 2 target
 int g_keepWanted = 1;      // clear wanted while the war runs if it was 0 at start
 int g_blips = 0;           // faction blips on/off
@@ -552,7 +552,7 @@ constexpr float kPursuitProgress = 5.0f; // metres of closing that counts as pro
 constexpr double kPursuitBurst = 15.0;   // failures within this window are one burst
 constexpr double kPursuitDecay = 60.0;   // a target retried this long after a cooldown starts fresh
 constexpr double kPursuitIdle = 8.0;     // no HP drop / nearby death this long: idle
-constexpr int kPursuitRoster = 64;       // on-foot member scratch list (max owned peds is 48)
+constexpr int kPursuitRoster = KEROSENE_WORLD_PEDS_MAX;  // on-foot member scratch list (max owned peds is 512)
 
 struct PursuitMemo {
     int faction = -1;
@@ -1777,9 +1777,18 @@ void logf(int level, const char* fmt, ...) {
     logLine(level, body);
 }
 
-// Kerosene enforces a per-addon cap of KEROSENE_MAX_WORLD_PEDS owned peds. The World API has no getter for the
-// live value, so the compiled constant from kerosene_addon.h is authoritative: it is the value the server checks.
-int worldPedLimit() { return int(KEROSENE_MAX_WORLD_PEDS); }
+// Kerosene enforces a per-addon cap on owned world peds. World API 1.9 adds world_ped_limit(), which returns the
+// host's active cap (host setting Addon Settings > Limits > Max World Peds, default 48, range 8..512); it is read
+// on every call so host setting changes are never cached. Hosts without the getter, and a pre-init or out-of-range
+// answer (0 = invalid ctx), fall back to the compiled legacy default KEROSENE_MAX_WORLD_PEDS (48). Callable from
+// the UI or a worker fiber, whichever asks.
+int worldPedLimit() {
+    if (g_api && KEROSENE_API_HAS(g_api, world_ped_limit)) {
+        const int limit = g_api->world_ped_limit(g_api->context);
+        if (limit >= KEROSENE_WORLD_PEDS_MIN && limit <= KEROSENE_WORLD_PEDS_MAX) return limit;
+    }
+    return int(KEROSENE_MAX_WORLD_PEDS);
+}
 int ownedPedCount() {
     int n = 0;
     for (const Fighter& f : g_fighters)
@@ -7952,7 +7961,7 @@ void stopTruce(const char* why) {
 // End rule: the truce ends after kTruceEndHysteresis seconds with no living truce police. Ambient peds are
 // adopted first in the same pass, so ambient police that can be adopted become live truce police and hold the
 // truce open; ambient peds that ped_adopt refuses (another addon's ped, the player's group) or that do not fit
-// the 48-ped world cap (KEROSENE_LIMIT) do not block the end, since releasing the truce cannot free a slot for
+// the active world-ped cap (KEROSENE_LIMIT) do not block the end, since releasing the truce cannot free a slot for
 // them either.
 constexpr int kTruceScanCap = 128;
 void trucePass(double sinceLast) {
@@ -7979,7 +7988,7 @@ void trucePass(double sinceLast) {
     g_truceAmbientInVeh = inVeh;
     if (ambientCount > g_truceAmbientPeak) g_truceAmbientPeak = ambientCount;
     // 0.5.9 M1: a truce cop that leaves the zone (e.g. a law ped adopted out of a car that drives away) would keep
-    // trucePoliceAlive() > 0, hold the 3 s end rule and a 48-ped slot, and keep drawing gang fighters after it.
+    // trucePoliceAlive() > 0, hold the 3 s end rule and a world-ped slot, and keep drawing gang fighters after it.
     // The zone scan already returns the nearest kTruceScanCap peds around the zone centre inside g_radius, so a
     // living truce cop inside the zone is in `near`. No extra ped_info call: match handles against `near` and
     // release (ped_release, never despawn, blip removed, "left the area") after kTruceZoneMisses consecutive
@@ -8955,7 +8964,7 @@ void KEROSENE_CALL onWaves(void*, int32_t value) { g_waves = value ? 1 : 0; }
 void KEROSENE_CALL onWaveInterval(void*, int32_t value) { g_waveInterval = clampInt(value, 20, 120); }
 void KEROSENE_CALL onWaveSize(void*, int32_t value) { g_waveSize = clampInt(value, 1, 8); }
 void KEROSENE_CALL onMaxAliveWave(void*, int32_t value) { g_maxAliveWave = clampInt(value, 4, 40); }
-void KEROSENE_CALL onMaxTotal(void*, int32_t value) { g_maxTotal = clampInt(value, 8, 48); }
+void KEROSENE_CALL onMaxTotal(void*, int32_t value) { g_maxTotal = clampInt(value, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX); }
 void KEROSENE_CALL onCarWaves(void*, int32_t value) { g_carWaves = value ? 1 : 0; }
 void KEROSENE_CALL onCarInterval(void*, int32_t value) { g_carInterval = clampInt(value, 30, 180); }
 void KEROSENE_CALL onCarsPerWave(void*, int32_t value) { g_carsPerWave = clampInt(value, 1, 3); }
@@ -9285,10 +9294,12 @@ void buildMenus() {
         g_api->add_action(ctx, g_safetyMenu, "Clean up now", "Despawn everything this addon spawned.",
                           onCleanNow, nullptr);
         saveItem(g_api->add_int(ctx, g_safetyMenu, "Max total peds",
-                                "Cap on peds owned at once; the World API caps at 48.", g_maxTotal, 8, 48, 4,
-                                "%d", onMaxTotal, nullptr));
+                                "Cap on peds owned at once (8-512). Also limited by Kerosene's Max World Peds setting (default 48).",
+                                g_maxTotal, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX, 4, "%d", onMaxTotal,
+                                nullptr));
         g_api->add_info(ctx, g_safetyMenu, "World ped cap",
-                        "Effective cap after Kerosene's per-addon world-ped limit.", capText, nullptr);
+                        "Effective cap: the smaller of Max total peds and Kerosene's Max World Peds setting (default 48).",
+                        capText, nullptr);
     }
 }
 
@@ -9426,7 +9437,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     g_radius = clampInt(g_radius, 50, 300);
     g_engageRange = clampInt(g_engageRange, 20, 120);
-    g_maxTotal = clampInt(g_maxTotal, 8, 48);
+    g_maxTotal = clampInt(g_maxTotal, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX);
     g_escStepMin = clampInt(g_escStepMin, 1, 10);
     g_escMaxTier = clampInt(g_escMaxTier, 1, 4);
     g_escStartTier = clampInt(g_escStartTier, 0, std::min(2, g_escMaxTier));
@@ -9489,7 +9500,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.10-dev: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.11-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -9568,7 +9579,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.10-dev");
+    std::snprintf(out->version, sizeof out->version, "0.5.11-dev");
     return KEROSENE_OK;
 }
 
