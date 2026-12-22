@@ -3,7 +3,7 @@
 // stops reacting to ALL ambient events (gunfire, fights), not only the player. It is therefore held narrowly
 // (two distinct fresh blind looks, unblocked, beyond 4 m, getter answered FALSE) and released at once on anything
 // that says the situation changed, and only on the flag we set ourselves (getter must answer FALSE before we
-// set it, TRUE before we clear it). Never GET_CURRENT_TARGET_FOR_PED. Accuracy, tasks and combat are never
+// set it; we clear it unless the getter says it is already clear). Never GET_CURRENT_TARGET_FOR_PED. Accuracy, tasks and combat are never
 // touched here.
 #include "sight.h"
 
@@ -230,12 +230,10 @@ Step tryRelease(Held& d, double t) {
         return Step::Retry;
     }
     // 2. getter still TRUE: the flag is ours to clear (FALSE = someone else already cleared it, or never set)
-    BOOL cur = FALSE;
-    if (!call<BOOL>(kGetBlock, "GET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &cur, toEntity(d.h))) {
-        if (g_set.debug) logf("[calm] release %llx:%llx retry: getter did not answer", ua(d.h), ub(d.h));
-        return Step::Retry;
-    }
-    if (cur == FALSE) { finishRelease(d, t, "already clear"); return Step::Done; }
+    // No answer: the record says we set it, so clear it anyway rather than leave the ped deaf to everything.
+    BOOL cur = TRUE;
+    const bool curOk = call<BOOL>(kGetBlock, "GET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &cur, toEntity(d.h));
+    if (curOk && cur == FALSE) { finishRelease(d, t, "already clear"); return Step::Done; }
     // 3. set FALSE
     if (existsState(d.h) != 1) return Step::Retry;
     if (!callVoid(kSetBlock, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", toEntity(d.h), BOOL(FALSE))) {
@@ -248,8 +246,8 @@ Step tryRelease(Held& d, double t) {
     if (ex2 < 0) return Step::Retry;
     BOOL back = TRUE;
     if (!call<BOOL>(kGetBlock, "GET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &back, toEntity(d.h))) {
-        if (g_set.debug) logf("[calm] release %llx:%llx retry: read-back did not answer", ua(d.h), ub(d.h));
-        return Step::Retry;
+        finishRelease(d, t, "set FALSE, read-back did not answer");
+        return Step::Done;
     }
     if (back != FALSE) {
         if (g_set.debug) logf("[calm] release %llx:%llx retry: still set after FALSE", ua(d.h), ub(d.h));
@@ -370,6 +368,11 @@ bool tryHold(Cand& c, double t, H pl, const core::Look& lk) {
     d->score = lk.score; d->dist = lk.distance; d->lit = lk.lit;
     d->pos = info.pos;
     d->hpBase = info.health;
+    // Anything that would release this ped next frame (a fight nearby, you aiming at it) refuses the hold now,
+    // so the flag never flickers on and off. Firing and wanted are already covered by noHold.
+    Rel why = kRelSeen;
+    if (releaseReason(*d, t, pl, false, false, &why)) { *d = Held{}; return false; }
+    if (existsState(c.h) != 1) { *d = Held{}; return false; }
     const bool setOk = callVoid(kSetBlock, "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", toEntity(c.h), BOOL(TRUE));
     BOOL back = FALSE;
     const bool readOk = setOk && existsState(c.h) == 1 &&
