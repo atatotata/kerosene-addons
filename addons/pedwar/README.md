@@ -99,7 +99,11 @@ and safety caps are all menu settings and are saved between sessions.
   truce police, and do not fight the truce police; holdouts are rolled only for partner fighters, and holdouts of
   allied same-camp gangs stay neutral to each other. While the truce is armed, ambient law peds are not recruited
   into a law faction; they are left for the truce. See [Police truce](#police-truce).
-- **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
+- **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down. Since 0.5.13-dev a
+  **wanted alliance** is core behaviour (always on, no toggle): while the player has any wanted state (white/hollow/flashing
+  wanted stars, law wanted score, solid/hollow red heat stars), every gang faction in the war and its holdout side is the
+  player's companion and no gang order targets the player, in every role - **Target and Join faction A included**. Law
+  factions, truce police, wanted cops and animals keep their normal relation. See [Wanted backup](#wanted-backup).
 - **Configurable world-ped cap (0.5.11-dev)** - Ped War reads the host's active per-addon ped cap through the
   World API 1.9 `world_ped_limit` getter (Kerosene's `Settings > Advanced > Addon Settings > Limits > Max World
   Peds`, default 48, range 8..512) on every call. **Max total peds** now ranges 8..512 (default 40 unchanged);
@@ -107,8 +111,8 @@ and safety caps are all menu settings and are saved between sessions.
   changes, and raising the host setting raises the limit. Older hosts without the getter fall back to 48.
 - **All-star wanted backup and gendered crews (0.5.12-dev)** - Wanted backup now triggers on every wanted/heat
   star state (hollow white wanted stars, solid red and hollow red heat stars, and the law's wanted score) through
-  World API 1.11 `wanted_state_get()`, called only while the backup is armed for the war, falling back to
-  `wanted_get()` on older hosts; and vehicle, aircraft and
+  World API 1.11 `wanted_state_get()`, read every war since 0.5.13-dev (the wanted alliance uses the same trigger);
+  earlier builds called it only while the backup was armed, and older hosts fall back to `wanted_get()`; and vehicle, aircraft and
   boat crews follow the Faction gender setting (Female only / Male only) through World API 1.12
   `spawn_*_crew_model`. See [Wanted backup](#wanted-backup).
 - **Lower idle polling cost (0.5.12-dev)** - behavior-preserving performance pass: fighters in combat, pursuing,
@@ -426,8 +430,13 @@ Addons > Ped War
   `HATE`; in Gangs vs Police the police camp is `HATE` to every gang and the gangs are `NEUTRAL` to each other.
   Game-owned groups are never touched.
 - When available, `player_side_relation` sets each faction's relation to the player both ways: Watching =
-  `RESPECT`, Target = `HATE`, Join faction A = A `RESPECT`, the rest `HATE`. It is reset to `NEUTRAL` on
-  Stop War, cleanup and addon shutdown. Without that call the target-selection fallback below applies.
+  `RESPECT`, Target = `HATE`, Join faction A = A `RESPECT`, the rest `HATE`. While the **wanted alliance** is active
+  (0.5.13-dev, always on: any wanted star, law score or red heat star on the player) every gang faction and its holdout
+  side is `COMPANION` to the player in every role, Target and Join faction A included; law factions, truce police,
+  wanted cops and animals keep the role relation. The relations are re-applied once a second while a war runs, on
+  role changes, at once when the wanted alliance starts or ends, and when the player ped changes (respawn, character
+  swap, model change). It is reset to `NEUTRAL` on Stop War, cleanup and addon shutdown. Without that call the
+  target-selection fallback below applies.
 - Humans get the Heavy weapon loadout and Assault (chase) combat by default: advance, chase on foot, never
   flee. The nearest enemy is refreshed every 3 s. Stand and Cover map to `KEROSENE_COMBAT_STAND` and
   `KEROSENE_COMBAT_COVER_HOLD`. Per-ped accuracy is randomised: 60-75 for Assault and Cover, 45-55 for Stand.
@@ -511,8 +520,9 @@ Addons > Ped War
   (crew drop, holdout leaving) of a buster who still holds the buster launcher keeps that role. Ex-gunners are not
   re-picked for 15 s. Gunners are not picked while their When Empty state is active or pending (melee bat or
   resupply in flight). `aaArmJob` counts an arm as successful only when the launcher give landed AND the
-  explicit-hash tracking succeeded (finite ammo on), and its Heavy fallback tracks the gun in hand so the ped is
-  never left untracked/infinite; `air N lost` is as before (`lost (shot down)` when AA gunners were assigned and it
+  explicit-hash tracking succeeded (finite ammo on), and its Heavy fallback tracks the gun in hand where the host
+  allows it (a host `KEROSENE_LIMIT` or a failing set can still leave that fallback ped untracked, so the finite
+  cap is best effort there); `air N lost` is as before (`lost (shot down)` when AA gunners were assigned and it
   was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately). Only destroyed aircraft (or dead
   pilots) count as downed, not ones that fly out of range.
 - **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
@@ -538,7 +548,20 @@ Addons > Ped War
 - Faction blips use distinct game colours through `blip_colour` (red, green, blue, yellow, purple) when the
   call is present; otherwise they fall back to distinct blip sprites.
 - Without `player_side_relation`, player role is driven by target selection as a fallback: Watching excludes
-  the player, Join faction A keeps faction A off the player, Target makes everyone hunt the player.
+  the player, Join faction A keeps faction A off the player, Target makes everyone hunt the player. The wanted
+  alliance also applies to target selection: while it is active no gang fighter chooses the player as a target.
+- **Friendly fighters attacking the player (0.5.13-dev).** With World API 1.14 (`ped_targets_player`) a
+  round-robin probe checks a couple of living fighters per tick (UI fiber) for every fighter who should be friendly
+  under the current role and alliance (Watching, Join faction A's partners, every gang during the wanted alliance;
+  animals and AA gunners are skipped). On a hit the side and the side's player relation are re-applied, then the
+  fighter gets a normal new target or a hold order (`ped_go_to` to his own position) when there is none, with a 4 s
+  per-fighter cooldown. This also holds if the player shot gang members first. Fighters in a vehicle are counted and
+  logged but never re-tasked. The host's `ped_fight` is `TASK_COMBAT_PED` and `ped_go_to` is
+  `TASK_GO_TO_COORD_ANY_MEANS`, neither clears tasks first; whether the game replaces the old combat task reliably
+  is unverified in-game (the smallest host addition if it does not would be an exposed task-clear, or a clear
+  before the fight task). When a fighter's last fight order was the player and the player stops being a valid
+  target (role change, wanted alliance starting or ending), the next retarget pass gives him a hold order if he
+  has no other target.
 
 ## Vehicle waves
 
@@ -1051,12 +1074,28 @@ suppressed for the whole war (clearing wanted would close the backup window the 
 setting itself is untouched (the in-game tooltip says so) and it applies again next war, or whenever Wanted
 backup is not armed.
 
+**Wanted alliance (0.5.13-dev, core behaviour, always on, no setting).** While the player has any wanted state -
+wanted stars > 0 (white, hollow or flashing), the law's wanted score > 0, or red heat > 0 (solid or hollow) - every
+partner (non-law) war faction and its holdout side is `KEROSENE_REL_COMPANION` to the player and no gang order may
+target the player, in every role: **Target and Join faction A are overridden for gangs**. Law factions, truce police,
+wanted cops and animals keep their normal relation, and gang-vs-gang fighting and the police truce rules are
+unchanged. This works with Wanted backup on or off: `wanted_state_get()` is read every war when the API has it (each
+call stamps Kerosene's heat look-on-demand). The alliance starts on the transition (relations re-applied at once and
+the fighters re-targeted, so orders on the player are replaced by a new target or a hold order), also when a war
+starts while the player is already wanted. When the state clears the alliance ends after the same 5 s delay as the
+backup and the role's relations return. A heat LOOKING read never starts the alliance and holds an active one for at
+most 8 s. The gamemode log lines are `alliance: gang factions become the player's companions (...)`,
+`alliance: off, wanted state cleared (...)`, `alliance: player ped changed; role relations re-applied` and the
+war-start line, and the summary has `player alliance: on N, off N; hostile to player: detected N (Watching N, Join
+faction A N, Target N), corrected N, hold orders N`.
+
 **How it works (0.5.12-dev: every wanted/heat star state).** While this war has Wanted backup armed, every tick
 on the UI thread the mod makes one `wanted_state_get()` call (World API 1.11) and keeps the result in a per-tick
-snapshot used by the backup pass, the keep-wanted-down check and the telemetry line. A war without Wanted backup
-armed (toggle off, or the war / API did not qualify) never calls `wanted_state_get()`: each call drives Kerosene's
-heat watch, so those wars read only the plain wanted stars with `wanted_get()` and telemetry prints `score n/a`
-and `heat n/a`. The backup is triggered by any of the game's wanted/heat star states: the wanted stars including
+snapshot used by the backup pass, the keep-wanted-down check and the telemetry line. Since 0.5.13-dev that call is
+made every war when the API has it (the wanted alliance above uses the same snapshot), also with Wanted backup off;
+telemetry then prints the score and heat in every war. On hosts without `wanted_state_get` (older Kerosene) the mod
+reads only the plain wanted stars with `wanted_get()` and telemetry prints `score n/a` and `heat n/a`. The backup is
+triggered by any of the game's wanted/heat star states: the wanted stars including
 hollow white (`wanted > 0`), the law's wanted score (`score > 0`, which the game can raise while the stars are
 still hollow white or not yet shown - crime reported, suspect not identified) and the red heat stars (`heat > 0`,
 solid while the stars are up and hollow as the heat drains with no current description). While the records for the
@@ -1089,7 +1128,9 @@ Under Finite Ammo the launcher is capped by its explicit hash to the same launch
 (a twelfth of the fighter budget, at least 3 rounds), and the launcher hash is reported back to the fighter only
 when the tracking succeeded (`applyFiniteAmmo`; if the by-hash set fails, the worker retries on the weapon in hand,
 the launcher just equipped, and requires the launcher hash to read back; otherwise the Heavy fallback runs and
-tracks the fallback gun in hand under the finite budget, never leaving the buster untracked/infinite). A buster
+tracks the fallback gun in hand under the finite budget where the host allows tracking - a host `KEROSENE_LIMIT`
+or a failing set can still leave that fallback ped untracked, it is not claimed to be impossible; the launcher
+role itself is what is bounded below). A buster
 whose launcher gives or re-equips keep failing has a failed launcher role (`failLauncherRole`: no longer a buster,
 no re-arm or re-roll that war, counted in `launcherFails`). The launcher is never re-set on a buster who already
 has it tracked (no fresh rounds from re-arming). Before the launcher replaces the tracker, the tracked rounds of
@@ -1293,6 +1334,14 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   fighters that went to When Empty; role ends = launcher roles ended on a living fighter; arm fails = anti-air arm
   jobs that reported no tracked launcher). A war with empty fighters also logs `pedwar: ammo: resupply outcomes:
   queued Q, succeeded S, failed F, died before refill D`.
+- Wanted alliance and hostile-to-player probe (0.5.13-dev): transitions are logged once each (`pedwar: alliance:
+  gang factions become the player's companions (wanted W, score S, heat H, role R); ...` and `pedwar: alliance: off,
+  wanted state cleared (...); role relations restored`), a player ped change is logged, and each war logs the start
+  line or `alliance: player not wanted at war start`. With World API 1.14 `ped_targets_player` the probe logs at
+  most one line per 10 s: `pedwar: hostile: faction F role R targets the player at D m (on foot|in a vehicle); ...`
+  with how it was corrected (`normal target`, `hold order` or `not re-tasked`), and the summary line `pedwar:
+  player alliance: on N, off N; hostile to player: detected N (Watching N, Join faction A N, Target N), corrected N,
+  hold orders N`. The telemetry line carries `ally 0/1 hostile D/C`.
 - No-weapon fallback (0.5.11-dev, refined 0.5.12-dev): `pedwar: armed: no weapon in hand after <step>; trying
   the T0 give loadout` (or `giving the melee fallback`, or `no ped_give_weapon to fall back on, normal fight
   orders stay`), `pedwar: armed: fighter had no weapon in hand; gave the melee fallback (baseball bat)`,
@@ -1425,8 +1474,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   addon with the game's 64-bit MurmurHash3 model-key algorithm.
 - Safety cap is enforced at spawn time; lowering it during a running war does not despawn existing fighters.
 - **Ped current target:** the World API exposes `ped_info` flags (including `IN_COMBAT`) but no current-target
-  handle, so whether a spawned ped is targeting the player cannot be read; the addon logs that limitation once
-  per war instead of guessing.
+  handle. Without World API 1.14 `ped_targets_player`, whether a spawned ped is targeting the player cannot be read;
+  the addon logs that limitation once per war instead of guessing. With 1.14 the round-robin probe described above
+  reads it (about two `ped_targets_player` calls per tick) and corrects friendly fighters who target the player;
+  the host's fight and go-to tasks do not clear tasks first, so whether the game always drops the old target is
+  unverified in-game.
 - Animal flee (`TASK_FLEE_PED`) is deliberately never used: it crashes this game build.
 
 ## FAQ

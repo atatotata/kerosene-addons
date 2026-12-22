@@ -3,10 +3,10 @@
 `include/kerosene_addon.h` is a verbatim copy of the Kerosene addon API header.
 It is vendored so Ped War builds without a Kerosene trainer checkout.
 
-- **Source repo:** https://github.com/atatotata/Kerosene
-- **Branch:** `feat/wanted-state`
-- **Commit:** `cc6c03d496205a818527a4c52454194e4c2069a0` (`cc6c03d`)
-- **Addon ABI:** 1.13 (World API)
+- **Source repo:** https://github.com/otattemita/Kerosene
+- **Branch:** `ker-wide145`
+- **Commit:** `7de845d` (`7de845d`)
+- **Addon ABI:** 1.14 (World API)
 - **Vendored:** 2026-12-22
 - **License:** MIT (same as Kerosene; see `../LICENSE`)
 

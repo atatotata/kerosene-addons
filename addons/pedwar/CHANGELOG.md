@@ -3,13 +3,34 @@
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own `addon_info.version`, not a SemVer promise. Ped War is built against
-the custom Kerosene World API fork (fork addon ABI 1.13, minor 13, rebased on
+the custom Kerosene World API fork (fork addon ABI 1.14, minor 14, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
 unavailable, (before World API 1.9) the world-ped cap falls back to the compiled 48, (before 1.11) Wanted back
-uses `wanted_get` stars only, and (before 1.12) vehicle, aircraft and boat crews keep the category models; on
+uses `wanted_get` stars only, (before 1.12) vehicle, aircraft and boat crews keep the category models, (before
+1.14) the friendly-fighter hostile-to-player probe is off, and (before 1.13) the police truce scans the nearby list; on
 stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
 
 ## [Unreleased] - 0.5.13-dev
+
+### Added
+
+- **Wanted alliance (core behaviour, always on, no setting, 0.5.13-dev, build-validated only, not verified in
+  game)**: while the player has any wanted state (wanted stars > 0 incl. white/hollow/flashing, law wanted score
+  > 0 or red heat > 0 solid/hollow) every gang (partner, non-law) war faction and its holdout side is
+  `KEROSENE_REL_COMPANION` to the player and no gang order targets the player, in every role; Target and Join
+  faction A are overridden for gangs. Law factions, truce police, wanted cops and animals keep their normal
+  relation; gang-vs-gang fighting and truce rules are unchanged. `wanted_state_get` is now read every war (also
+  with Wanted backup off; the backup logic itself stays gated). Starts and ends on the transition (5 s end delay,
+  same as backup; a heat LOOKING read never starts it and holds an active alliance at most 8 s), replaces existing
+  player orders at once (new target or hold order) and works when a war starts while already wanted. Relations are
+  re-applied once a second and on a player ped change, and re-targeted right away on a role change.
+- **Friendly-fire-to-player probe (needs World API 1.14 `ped_targets_player`, vendored header 7de845d)**:
+  round-robin, at most 2 fighters per tick on the UI fiber; on a hit the side and player relation are re-applied and
+  the fighter gets a normal target or a hold order (per-fighter 4 s cooldown, fighters in vehicles counted but not
+  re-tasked). Logs rate-limited `hostile:` lines and summary/telemetry counts.
+- Logs: `alliance:` on/off/start/ped-change lines, `player alliance: on N, off N; hostile to player: detected N
+  (Watching, Join faction A, Target), corrected N, hold orders N` summary, telemetry `ally 0/1 hostile D/C`.
+- Review carry-over: `launcherSavedRounds = -1` on both failed-job-post paths (AA arm post, buster arm post).
 
 ### Fixed
 

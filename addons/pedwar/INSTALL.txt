@@ -29,7 +29,12 @@ pick falls back to one other enabled transport, and the Police truce
 covers a wider Truce area (Warzone only / 100 / 200 / 300 m, default
 200 m) beyond the warzone radius - needs Kerosene with World API 1.13
 (`peds_near_wide`) for areas beyond your own nearby list, best effort
-otherwise - and caps live truce police at max(need, 8)), all under
+otherwise - and caps live truce police at max(need, 8)); 0.5.13-dev also makes a wanted alliance
+core behaviour (always on, no setting): while the player has any wanted state (white/red stars, law
+score or heat) every gang faction and holdout is the player's companion in every role, Target and
+Join faction A included, and friendly fighters that still target the player are detected through
+World API 1.14 (ped_targets_player) and re-tasked (needs Kerosene with World API 1.14 for the
+detection; the alliance works on older hosts that have wanted_state_get); all under
 Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 

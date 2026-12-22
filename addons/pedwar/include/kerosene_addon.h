@@ -17,7 +17,8 @@
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
  * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
  * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
- * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model). Check KEROSENE_API_HAS(api, field)
+ * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
+ * after peds_near_wide). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -32,7 +33,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 13u
+#define KEROSENE_ADDON_ABI_MINOR 14u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1563,6 +1564,13 @@ typedef struct KeroseneApiV1 {
      * walk covers a bounded number of lists per cycle, results are reused for a short time and filtered again on
      * every call, so a crowd can keep distant peds out. Returns the number of handles written. */
     uint32_t(KEROSENE_CALL* peds_near_wide)(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap);
+
+    /* ped_targets_player (fork ABI 1.14, minor 14): appended after peds_near_wide. UI fiber only, read-only. Sets *out
+     * to 1 when `ped` is in combat with the player's ped (IS_PED_IN_COMBAT(ped, player), the guarded route core uses)
+     * and 0 otherwise; *out is set to 0 on every failure when out is not NULL. Returns KEROSENE_OK, KEROSENE_BAD_ARG
+     * (out is NULL), KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE (addon not active) or
+     * KEROSENE_ERROR (no player ped). It never uses GET_CURRENT_TARGET_FOR_PED, which faulted on fresh peds. */
+    int32_t(KEROSENE_CALL* ped_targets_player)(void* ctx, KeroHandle ped, int32_t* out);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
