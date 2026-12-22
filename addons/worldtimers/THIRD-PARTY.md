@@ -11,21 +11,24 @@ repository.
 - Licence: MIT. The full notice is also appended to `LICENSE`.
 - Vendored material:
   - `include/kerosene_addon.h` is the addon API header of the Kerosene fork
-    with the World API (`kerosene-worldapi`, branch `feature/world-api-0.14.2`,
-    ABI 1.6 in that fork), byte-copied from that fork. Its stock part is the
-    Kerosene 0.14.2-alpha addon API header (ABI 1.3 table; 1.0 to 1.2 kept
+    with the World API (`kerosene-worldapi` lane `ker-merged`, rebased on
+    upstream 0.14.5-alpha; ABI 1.12 overall in that fork), byte-copied from
+    that fork. Its stock part is the
+    Kerosene 0.14.5-alpha addon API header (ABI 1.3 table; 1.0 to 1.2 kept
     first) by NaVAWU (https://github.com/NaVAWU), from Kerosene pull request
     #30 (1.2 spawning by Kyuhl, pull request #102); the fork's World API
-    fields are appended after it, `world_timers_reset` last. This addon
-    reports addon ABI 1.1 and only expects the `world_timers_reset` field
-    (fork ABI minor 6), feature-detected at run time with `KEROSENE_API_HAS`.
+    fields follow, starting with `world_timers_reset` (the fork's ABI 1.6
+    field, after `item_give`; its contract is unchanged in ABI 1.12). This
+    addon reports addon ABI 1.1 and only expects the `world_timers_reset` field
+    (fork ABI minor 6, still present in minor 12), feature-detected at run
+    time with `KEROSENE_API_HAS`.
   - `src/worldtimers_addon.cpp` is original code written against that public
     header; it calls no game native and includes no Kerosene source.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
 - Upstream: https://github.com/0x000NULL/vicehook. Re-vendored from Kerosene
-  tag `v0.14.2-alpha`, `sdk/vicehook` (the official ViceHook release 0.28.1;
+  tag `v0.14.5-alpha`, `sdk/vicehook` (the official ViceHook release 0.29.2;
   see `third_party/vicehook/VERSION`).
 - Licence: MIT for ViceHook's own code, copyright (c) 2026 Ethan Aldrich.
   The full licence is in `third_party/vicehook/LICENSE`.

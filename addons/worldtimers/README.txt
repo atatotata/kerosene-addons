@@ -18,15 +18,17 @@ Manual actions only: nothing runs at start-up or on a tick, nothing is saved.
 
 Requires
 --------
-- Kerosene 0.14.2-alpha or newer with ViceHook to load the addon (it reports
-  addon ABI 1.1 and never touches the fork's World API 1.6 field unless the
-  host advertises it, so stock 0.14.2-alpha [addon ABI minor 3] and older stock
-  builds from 0.11.0-alpha onward load it too).
-- The reset actions need the custom Kerosene fork with World API 1.6
-  (world_timers_reset; fork ABI minor 6, rebased on upstream 0.14.2-alpha). On
-  stock Kerosene 0.14.2-alpha the addon loads and the page is shown, but
-  Status says "Needs Kerosene World API 1.6 (world_timers_reset)" and the
-  actions do nothing.
+- Kerosene 0.14.5-alpha or newer with ViceHook to load the addon (it reports
+  addon ABI 1.1 and never touches the fork's World API 1.6 field
+  `world_timers_reset` unless the host advertises it, so stock 0.14.5-alpha
+  [addon ABI minor 3] and older stock builds from 0.11.0-alpha onward load it
+  too).
+- The reset actions need the custom Kerosene fork (rebased on upstream
+  0.14.5-alpha; fork ABI 1.12, minor 12, but `world_timers_reset` is still the
+  ABI 1.6 field after item_give with an unchanged contract). On stock
+  Kerosene 0.14.5-alpha the addon loads and the page is shown, but Status says
+  "Needs Kerosene World API 1.6 (world_timers_reset)" and the actions do
+  nothing.
 - The World API call was added for GTA VI build 1.0.2.1 (1794606036); other
   builds are refused by the backend.
 

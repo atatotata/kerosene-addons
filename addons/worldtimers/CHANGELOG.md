@@ -18,16 +18,25 @@
   the Status row says so. It has not been tested in a live game session.
 - Feature-detects `world_timers_reset` with `KEROSENE_API_HAS` (which checks
   `api->size` against the field's offset in `KeroseneApiV1`): on stock
-  Kerosene 0.14.2-alpha (addon ABI minor 3, table ends at `addon_info`, no
+  Kerosene 0.14.5-alpha (addon ABI minor 3, table ends at `addon_info`, no
   World API field) the addon loads and the page shows `Needs Kerosene World
   API 1.6 (world_timers_reset)`; the field is never touched there. On the
-  custom fork (ABI minor 6, `world_timers_reset` last in the table) the check
-  is true and the call is made; its unmapped backend still answers
+  custom fork (ABI 1.12 overall, minor 12; `world_timers_reset` is still the
+  ABI 1.6 field after `item_give`, with later fork fields appended after it)
+  the check is true and the call is made; its unmapped backend still answers
   `-KEROSENE_ERROR`.
-- Rebased on Kerosene 0.14.2-alpha: re-vendored `include/kerosene_addon.h`
-  byte-for-byte from `kerosene-worldapi` branch `feature/world-api-0.14.2`
-  (ABI 1.6, minor 6; stock ABI 1.3 prefix plus the World API tail,
-  `world_timers_reset` still appended last) and re-vendored
+- Updated for Kerosene 0.14.5-alpha: re-vendored `include/kerosene_addon.h`
+  byte-for-byte from the fork (`kerosene-worldapi` lane `ker-merged`, ABI
+  1.12, minor 12; stock ABI 1.3 prefix plus the World API fields,
+  `world_timers_reset` unchanged after `item_give`) and re-vendored
+  `third_party/vicehook` from Kerosene tag `v0.14.5-alpha` `sdk/vicehook`
+  (ViceHook 0.29.2; `ViceHook.lib` is still generated from `ViceHook.def` by
+  `build.bat`). No behaviour change: the addon still reports addon ABI 1.1 and
+  stays inert with the unmapped backend.
+- Rebased on Kerosene 0.14.2-alpha (previous update): re-vendored
+  `include/kerosene_addon.h` byte-for-byte from `kerosene-worldapi` branch
+  `feature/world-api-0.14.2` (ABI 1.6, minor 6; stock ABI 1.3 prefix plus the
+  World API tail, `world_timers_reset` appended last) and re-vendored
   `third_party/vicehook` from Kerosene tag `v0.14.2-alpha` `sdk/vicehook`
   (ViceHook 0.28.1, now with `VERSION`; `ViceHook.lib` is still generated
   from `ViceHook.def` by `build.bat`). No behaviour change: the addon still

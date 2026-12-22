@@ -4,7 +4,7 @@
 //   - vendor restock timers,
 //   - or all of them ("Reset All Open-World Timers").
 //
-// The work happens in Kerosene's World API call `world_timers_reset` (fork World API 1.6, ABI minor 6, appended after `item_give`), which
+// The work happens in Kerosene's World API call `world_timers_reset` (fork World API 1.6 field, appended after `item_give`; the fork header is now ABI 1.12 overall but the call's contract is unchanged), which
 // this addon reaches through the public addon API only. The addon itself is one translation unit: no native calls,
 // no game addresses, nothing runs on its own (every row is a manual action, one post_job worker job at a time).
 //
@@ -15,9 +15,9 @@
 // addon then works unchanged.
 //
 // Hosts:
-//   - custom Kerosene fork with World API 1.6 (KEROSENE_ADDON_ABI_MINOR 6): the call exists, actions are posted to
+//   - custom Kerosene fork with the World API 1.6 field (fork ABI 1.12, KEROSENE_ADDON_ABI_MINOR 12): the call exists, actions are posted to
 //     the worker fiber and their result is shown in the Status row, a notification and a throttled log line.
-//   - stock Kerosene (0.14.2-alpha and other upstream builds: addon ABI minor 3) or an older fork: this addon reports addon ABI 1.1 (the oldest table it needs:
+//   - stock Kerosene (0.14.5-alpha and other upstream builds: addon ABI minor 3) or an older fork: this addon reports addon ABI 1.1 (the oldest table it needs:
 //     menu_create, add_info, add_action, post_job, register_tick, notify, log), so it still loads there; the
 //     `world_timers_reset` field is missing, KEROSENE_API_HAS(api, world_timers_reset) is false, and every action
 //     only says it needs Kerosene World API 1.6. The pointer is never touched on such a host.
@@ -46,7 +46,7 @@ constexpr uint32_t kAll = kHideouts | kFences | kVendors;
 enum class State { kPending, kUnmapped, kDone, kFailed };
 
 const KeroseneApiV1* g_api = nullptr;  // the host's table; nullptr once shut down
-bool g_supported = false;              // the host's table has world_timers_reset (fork World API 1.6)
+bool g_supported = false;              // the host's table has world_timers_reset (fork World API 1.6 field)
 
 // Shared with the worker job (post_job). At most one job is in flight: g_busy stays true from the click until the
 // tick has shown the job's result.
@@ -83,7 +83,7 @@ void KEROSENE_CALL resetJob(void*) {
     const KeroseneApiV1* api = g_api;
     const uint32_t mask = g_jobMask.load();
     int32_t r = -KEROSENE_ERROR;
-    // KEROSENE_API_HAS is the gate: on a host without the field (stock 0.14.2-alpha, ABI minor 3) the pointer is never
+    // KEROSENE_API_HAS is the gate: on a host without the field (stock 0.14.5-alpha, ABI minor 3) the pointer is never
     // touched. post_job is only reached when init found the field, so the check is true here on supported hosts.
     if (api && KEROSENE_API_HAS(api, world_timers_reset)) r = api->world_timers_reset(api->context, mask);
     g_jobResult.store(r);
@@ -228,8 +228,8 @@ extern "C" {
 
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* out) {
     if (!out) return KEROSENE_BAD_ARG;
-    // Deliberately ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the header (5 in the World API fork): this addon's
-    // own rows use no newer table field, and reporting 1.1 keeps it loadable on stock Kerosene 0.14.2-alpha and older.
+    // Deliberately ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the header (12 in the fork header now): this addon's
+    // own rows use no newer table field, and reporting 1.1 keeps it loadable on stock Kerosene 0.14.5-alpha and older.
     // The World API 1.6 field it wants is feature-detected with KEROSENE_API_HAS (which checks api->size against the field offset) in init and the job.
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
     out->abi_minor = 1u;

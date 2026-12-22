@@ -21,19 +21,20 @@ timers on request:
 
 ## Requirements
 
-- **Kerosene 0.14.2-alpha or newer** with **ViceHook** (as shipped with your
-  Kerosene build; the re-vendored SDK is ViceHook 0.28.1). The addon reports
+- **Kerosene 0.14.5-alpha or newer** with **ViceHook** (as shipped with your
+  Kerosene build; the re-vendored SDK is ViceHook 0.29.2). The addon reports
   addon ABI **1.1** (the oldest table its own rows need) and never touches the
-  fork's World API 1.6 field unless the host advertises it (`KEROSENE_API_HAS`,
-  which checks `api->size` against the field's offset), so stock 0.14.2-alpha
-  (addon ABI minor 3) loads it, and so do older stock builds from
-  0.11.0-alpha onward.
+  fork's World API `world_timers_reset` field unless the host advertises it
+  (`KEROSENE_API_HAS`, which checks `api->size` against the field's offset), so
+  stock 0.14.5-alpha (addon ABI minor 3) loads it, and so do older stock builds
+  from 0.11.0-alpha onward.
 - **For the reset actions to do anything:** a Kerosene build with **World API
-  1.6**, the custom fork (`kerosene-worldapi` branch
-  `feature/world-api-0.14.2`, rebased on upstream 0.14.2-alpha; header
-  `KEROSENE_ADDON_ABI_MINOR` 6) that appends `world_timers_reset` to the API
-  table after `item_give` (last field of the table).
-  - On **stock Kerosene 0.14.2-alpha** (addon ABI minor 3, table ends at
+  1.6**, the custom fork (`kerosene-worldapi`; rebased on upstream
+  0.14.5-alpha, header `KEROSENE_ADDON_ABI_MINOR` 12 now: the fork is ABI 1.12
+  overall, but `world_timers_reset` is still the ABI 1.6 field appended after
+  `item_give`, and its contract is unchanged; later fork fields are appended
+  after it).
+  - On **stock Kerosene 0.14.5-alpha** (addon ABI minor 3, table ends at
     `addon_info`) the addon still loads and the World Timers page is created.
     The Status row says *Needs Kerosene World API 1.6
     (world_timers_reset)*, and pressing an action only shows a notification and
@@ -63,7 +64,7 @@ timers on request:
 
 | Row | What it does |
 | --- | --- |
-| **Status** (info row) | `Actions available; timer map pending` until the first reset; then `Timer map not available for this game build` while the backend is unmapped, `Last reset: N timer(s)` after a mapped reset, or `Last reset failed; see the log`. On stock Kerosene 0.14.2-alpha: `Needs Kerosene World API 1.6 (world_timers_reset)`. |
+| **Status** (info row) | `Actions available; timer map pending` until the first reset; then `Timer map not available for this game build` while the backend is unmapped, `Last reset: N timer(s)` after a mapped reset, or `Last reset failed; see the log`. On stock Kerosene 0.14.5-alpha: `Needs Kerosene World API 1.6 (world_timers_reset)`. |
 | **Reset Gang Hideout Timers** | Asks the World API to reset the gang hideout respawn timers (mask `1`). |
 | **Reset Vehicle Fence Timers** | Asks the World API to reset the vehicle-fence sale cooldown and its daily cap (mask `2`). |
 | **Reset Vendor Timers** | Asks the World API to reset the vendor restock timers (mask `4`). |
@@ -81,9 +82,9 @@ key, and no options or data are saved.
 
 | Host | Status row | Pressing an action |
 | --- | --- | --- |
-| Stock Kerosene 0.14.2-alpha (addon ABI minor 3, no `world_timers_reset`) | `Needs Kerosene World API 1.6 (world_timers_reset)` | Notification + one throttled log line: `World Timers: <action>: needs Kerosene World API 1.6 (world_timers_reset); not available on this host`. Nothing posted. |
-| Fork with World API 1.6 (ABI minor 6), backend unmapped (today) | `Actions available; timer map pending`, then `Timer map not available for this game build` | Worker job calls `world_timers_reset(mask)`; the backend logs one throttled `worldtimers:` line, touches nothing and returns `-KEROSENE_ERROR`; the addon notifies/logs `World Timers: <action>: 0 timers reset; timer map not available for this game build`. |
-| Fork with World API 1.6 (ABI minor 6), backend mapped (later) | `Last reset: N timer(s)` | `World Timers: <action>: reset N timer(s)` (or `0 timers reset` when nothing needed clearing). |
+| Stock Kerosene 0.14.5-alpha (addon ABI minor 3, no `world_timers_reset`) | `Needs Kerosene World API 1.6 (world_timers_reset)` | Notification + one throttled log line: `World Timers: <action>: needs Kerosene World API 1.6 (world_timers_reset); not available on this host`. Nothing posted. |
+| Fork, World API 1.6 field (fork ABI 1.12, minor 12), backend unmapped (today) | `Actions available; timer map pending`, then `Timer map not available for this game build` | Worker job calls `world_timers_reset(mask)`; the backend logs one throttled `worldtimers:` line, touches nothing and returns `-KEROSENE_ERROR`; the addon notifies/logs `World Timers: <action>: 0 timers reset; timer map not available for this game build`. |
+| Fork, World API 1.6 field (fork ABI 1.12, minor 12), backend mapped (later) | `Last reset: N timer(s)` | `World Timers: <action>: reset N timer(s)` (or `0 timers reset` when nothing needed clearing). |
 
 A successful reset only reports what the backend actually cleared; a slot that
 faults is skipped and not counted.
@@ -107,7 +108,7 @@ faults is skipped and not counted.
 ## Troubleshooting
 
 - **The addon doesn't show up.** See `docs/ADDONS.md` in the Kerosene
-  repository ("If an addon doesn't show up"): Kerosene 0.14.2-alpha and ViceHook
+  repository ("If an addon doesn't show up"): Kerosene 0.14.5-alpha and ViceHook
   must be installed, and `mods\WorldTimers.asi` must sit in the game's `mods`
   folder.
 - **Status says "Needs Kerosene World API 1.6 (world_timers_reset)".** You are
@@ -137,8 +138,10 @@ package.ps1      runs build.bat, then makes dist\kerosene-worldtimers-v0.1.0.zip
 - `KEROSENE_INCLUDE` (folder containing `kerosene_addon.h`) defaults to
   `include\`; `VICEHOOK_SDK` (folder containing `inc\natives.h`) defaults to
   `third_party\vicehook\`. Override either in the environment.
-- By default the vendored `include\kerosene_addon.h` (World API 1.6 fork
-  header rebased on upstream 0.14.2-alpha's addon ABI 1.3) is used. To build
+- By default the vendored `include\kerosene_addon.h` (World API fork
+  header, ABI 1.12 overall with `world_timers_reset` still the ABI 1.6 field
+  after `item_give`, on top of upstream 0.14.5-alpha's addon ABI 1.3) is used.
+  To build
   against another Kerosene checkout, point `KEROSENE_INCLUDE` at its `include`
   folder; the addon only needs fields that
   exist in every addon ABI 1.1 header, plus the feature-detected
@@ -152,8 +155,9 @@ Repository layout:
 ```
 src\worldtimers_addon.cpp      the whole addon (one translation unit)
 include\kerosene_addon.h       vendored Kerosene addon API header
-                               (fork World API 1.6 on stock ABI 1.3)
-third_party\vicehook\          vendored ViceHook SDK (ViceHook 0.28.1:
+                               (fork ABI 1.12; World API 1.6 field
+                               `world_timers_reset`, stock ABI 1.3 prefix)
+third_party\vicehook\          vendored ViceHook SDK (ViceHook 0.29.2:
                                headers, ViceHook.def, VERSION)
 build.bat, package.ps1         build and package scripts
 ```

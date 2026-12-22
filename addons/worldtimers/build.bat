@@ -1,6 +1,6 @@
 @echo off
-rem Builds WorldTimers.asi, the World Timers addon for Kerosene (0.14.2-alpha or newer; the reset actions need the
-rem custom fork with World API 1.6). Uses the vendored addon header and ViceHook SDK by default. Override
+rem Builds WorldTimers.asi, the World Timers addon for Kerosene (0.14.5-alpha or newer; the reset actions need the
+rem custom fork with the World API 1.6 world_timers_reset field, fork ABI 1.12). Uses the vendored addon header and ViceHook SDK by default. Override
 rem KEROSENE_INCLUDE (folder with kerosene_addon.h) and VICEHOOK_SDK (folder with inc\natives.h) via env.
 setlocal
 cd /d "%~dp0"
