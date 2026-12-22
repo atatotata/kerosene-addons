@@ -370,6 +370,19 @@ int ammoMeleeTries = 0;            // bat give attempts queued this empty episod
     int repairEpisodes = 0;
     double repairNextAt = 0.0;
     bool repairExhausted = false;
+    // 0.5.13 launcher targeting: launcherHash = the launcher this fighter's role relies on (anti-air gunner or
+    // vehicle buster), set only when the arm job confirmed the give landed (0 = no launcher confirmed). gunHash
+    // mirrors it while the launcher is the tracked gun; the launcher is tracked by its explicit hash.
+    uint32_t launcherHash = 0;
+    bool launcherArmTried = false;      // launcher arm job result came back (launcherHash 0 from then = no launcher)
+    bool launcherInHand = false;        // last launcher check found the launcher tracked and in hand
+    bool launcherEquipPending = false;  // worker re-equip of the launcher queued, result not back yet
+    // 0.5.13 ammo sprint: state of the empty-gun run back to the anchor so the ped_go_to order is only re-issued
+    // when the anchor moved, the fighter is not making progress, or after a refresh interval (ammoRunAt < 0 = none).
+    double ammoRunAt = -1e9;
+    KeroVec3 ammoRunTo{};
+    float ammoRunStartDist = 0.f;
+    double launcherEquipAt = -1e9;  // last launcher re-equip order (retry spacing)
 };
 
 std::vector<Fighter> g_fighters;
@@ -564,6 +577,8 @@ struct BusterArmResult {
     // 0.5.13 re-review low: one tracked gun per ped - the hash each buster's tracker entry now holds (the
     // launcher hash when the launcher landed, the fallback loadout hash or 0 after the Heavy fallback).
     std::vector<std::pair<KeroHandle, uint32_t>> gunHashSets;
+    // 0.5.13 launcher roles: peds whose buster launcher give landed (not the Heavy fallback).
+    std::vector<KeroHandle> launcherPeds;
 };
 std::vector<KeroHandle> g_busterArmQueued;  // UI fiber only
 std::vector<BusterArmResult> g_busterArmResults;
@@ -577,6 +592,10 @@ void releaseAllRecruits(const char* why);
 void releaseRecruitsBeyond(float factor);
 bool aaAssignedTo(int airIndex);  // 0.5.3: any AA crew currently assigned to this aircraft
 int g_aaGunners = 0, g_aaDowned = 0;  // anti-air counters (defined here: updateAircraft counts shot-down aircraft)
+// 0.5.13 launcher targeting counters (per war): launchers confirmed in hand, orders by target kind, launcher
+// re-equip orders, launcher resupplies, dry-launcher skips (When Empty owns them) and crew assignments.
+int g_launcherConfirmed = 0, g_launcherAirOrders = 0, g_launcherVehicleOrders = 0, g_launcherFootOrders = 0;
+int g_launcherEquipOrders = 0, g_launcherResupplies = 0, g_launcherDrySkips = 0, g_launcherAssigns = 0;
 int g_stalemateDeaths = 0;
 float g_stalemateHp = -1.f;
 double g_lastDeathTime = 0.0;
@@ -1012,8 +1031,23 @@ struct ArmItem {
     double notBefore = 0.0;
     uint32_t gunHash = 0;  // 0.5.13 (A): the fighter's last known primary hash (0 = unknown), for hash reads
     unsigned epoch = 0;    // 0.5.13 review low: war the item was created for (0 = fill from the job / queue pump)
+    // 0.5.13 launcher roles: launcherHash != 0 on ARM_RESUPPLY = resupply this launcher (re-give it, untrack, then
+    // track it again with a fresh launcher budget) instead of the normal loadout; launcherAmmo = that budget.
+    uint32_t launcherHash = 0;
+    int launcherAmmo = 0;
 };
-enum { ARM_ARM = 0, ARM_AMMO_ONLY = 1, ARM_RESUPPLY = 2, ARM_MELEE = 3, ARM_RECHECK = 4 };
+// 0.5.13 launcher roles: ARM_LAUNCHER_EQUIP = put the already tracked launcher back in hand (worker:
+// ped_give_weapon(hash, ammo 0, equip) only, never a ped_ammo_set, so no round is refilled);
+// ARM_LAUNCHER_ARM = result kind the anti-air arm job posts (launcher hash confirmed or not).
+enum {
+    ARM_ARM = 0,
+    ARM_AMMO_ONLY = 1,
+    ARM_RESUPPLY = 2,
+    ARM_MELEE = 3,
+    ARM_RECHECK = 4,
+    ARM_LAUNCHER_EQUIP = 5,
+    ARM_LAUNCHER_ARM = 6
+};
 // 0.5.12: what an arm step found the ped holding (AmmoJobResult.weapon / armSpawnedFighter result).
 enum {
     WPN_NOT_CHECKED = -1,  // leave the fighter's no-gun flags alone (melee/plain outcomes without a check)
@@ -1333,10 +1367,11 @@ enum {
     AMMO_WARN_NOWEAPON = 5,       // 0.5.12: arm check found no weapon in hand
     AMMO_WARN_FIGHTS = 6,         // 0.5.12: no-gun fighters ordered to fight this retarget pass
     AMMO_WARN_UNSUPPORTED = 7,    // 0.5.13 final review M-C: weapon 0 read UNSUPPORTED without the ARMED flag
-    AMMO_WARN_COUNT = 8
+    AMMO_WARN_LAUNCHER = 8,       // 0.5.13: launcher assignment / confirm / target-kind / re-equip lines
+    AMMO_WARN_COUNT = 9
 };
 std::mutex g_ammoWarnMutex;
-double g_ammoWarnAt[AMMO_WARN_COUNT] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
+double g_ammoWarnAt[AMMO_WARN_COUNT] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
 bool ammoWarnDue(int reason) {
     if (reason < 0 || reason >= AMMO_WARN_COUNT) return false;
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1373,6 +1408,13 @@ int32_t applyFiniteAmmo(KeroHandle ped, int total, uint32_t weapon = 0) {
         if (ammoWarnDue(AMMO_WARN_SET))
             logf(KEROSENE_LOG_WARNING, "ammo: ped_ammo_set(%s, %d rounds) skipped: nothing in hand (rc %d)", flagName,
                  total, int(rc));
+    } else if (rc == KEROSENE_BAD_HANDLE) {
+        // 0.5.13: the old text called every non-OK, non-BAD_ARG answer "fighter stays infinite", but rc 3 is
+        // KEROSENE_BAD_HANDLE: the ped is gone, dead or not owned by this addon, not an infinite-ammo verdict.
+        if (ammoWarnDue(AMMO_WARN_SET))
+            logf(KEROSENE_LOG_WARNING,
+                 "ammo: ped_ammo_set(%s, %d rounds) skipped rc 3 (KEROSENE_BAD_HANDLE: ped is gone or not owned)",
+                 flagName, total);
     } else if (rc != KEROSENE_OK) {
         if (ammoWarnDue(AMMO_WARN_SET))
             logf(KEROSENE_LOG_WARNING, "ammo: ped_ammo_set(%s, %d rounds) failed rc %d; fighter stays infinite", flagName,
@@ -1408,15 +1450,19 @@ struct AmmoJobResult {
     // 0.5.13 re-review M1: true when a give loadout ran and r.gunHash is the authoritative new hash (even 0);
     // false keeps the fighter's existing gunHash (a read-only armed verdict must not wipe it).
     bool gunHashGiven = false;
+    // 0.5.13 launcher roles (ARM_LAUNCHER_EQUIP / launcher results): the launcher hash and whether the give landed.
+    uint32_t launcherHash = 0;
+    bool launcherOk = false;
 };
 std::vector<AmmoJobResult> g_ammoJobResults;
 std::mutex g_ammoResultMutex;
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
-                    int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false) {
+                    int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
+                    uint32_t launcherHash = 0, bool launcherOk = false) {
     if (!g_api || !g_live) return;
     std::lock_guard<std::mutex> lock(g_ammoResultMutex);
     g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc, weapon, gunHash, epochStamp ? epochStamp : g_warEpoch.load(),
-                                             upgradeOutcome, gunHashGiven});
+                                             upgradeOutcome, gunHashGiven, launcherHash, launcherOk});
 }
 // Worker job: untrack a released adopted recruit (default ammo back), then hand the ped back to the game. Both steps
 // must run in that order on the worker: ped_ammo_set is worker-only and needs the ped still owned.
@@ -1867,7 +1913,10 @@ const double kAmmoResupplyHoldS = 10.0;
 const int kAmmoMeleeTries = 2;          // bat give: first try + one retry when the worker's give failed
 
 bool ammoFighterEligible(const Fighter& f) {
-    if (!f.alive || f.despawned || f.animal || f.aaRole || f.inVehicle) return false;
+    // 0.5.13: AA gunners are no longer excluded: a dry launcher goes through When Empty like any other gun. Only
+    // the mode the war runs in decides what happens then (Melee bat, Retreat, or Resupply at the anchor, which
+    // gives the launcher back when the fighter still has the role).
+    if (!f.alive || f.despawned || f.animal || f.inVehicle) return false;
     if (!f.ammoFinite) return false;                             // never got a finite budget (recruits only when adopted)
     if (f.faction < 0 || f.faction >= g_planCount) return false; // only real plan factions have an anchor
     return true;
@@ -1875,6 +1924,29 @@ bool ammoFighterEligible(const Fighter& f) {
 // 0.5.5: an empty fighter walking back to its anchor (retreat or resupply) is left out of retargeting and
 // the stalemate push/pursuit orders, which would otherwise turn it back into the fight.
 bool ammoWalkingBack(const Fighter& f) { return f.ammoEmptyAction >= 1; }
+// 0.5.13: the empty-gun run back to the anchor. The host passes ped_go_to's speed straight through (the API takes
+// a speed, not a walk/run flag), so 4.0 m/s is the same pace catchUpPass already uses; whether the game actually
+// sprints at that speed needs an in-game check. The order is not re-issued on every ammo check (that would
+// restart the task): only when there is no run order yet, the anchor moved (kAmmoRunAnchorMoved), the fighter made
+// no progress for kAmmoRunStuckS (stuck fallback: keep re-issuing), or after kAmmoRunRefreshS as a refresh.
+constexpr float kAmmoRunSpeed = 4.0f;
+constexpr float kAmmoRunAnchorMoved = 3.0f;
+constexpr double kAmmoRunStuckS = 3.0;
+constexpr double kAmmoRunRefreshS = 6.0;
+void orderAmmoRunBack(Fighter& f, const KeroVec3& home) {
+    if (!g_api) return;
+    const float d = dist3(f.pos, home);
+    const double since = g_elapsed - f.ammoRunAt;
+    const bool first = f.ammoRunAt < -1e8;
+    const bool anchorMoved = !first && dist3(f.ammoRunTo, home) >= kAmmoRunAnchorMoved;
+    const bool stuck = !first && since >= kAmmoRunStuckS && d > f.ammoRunStartDist - 1.0f;
+    const bool refresh = !first && since >= kAmmoRunRefreshS;
+    if (!(first || anchorMoved || stuck || refresh)) return;
+    const int32_t rc = g_api->ped_go_to(g_api->context, f.h, home, kAmmoRunSpeed);
+    f.ammoRunAt = (rc == KEROSENE_OK) ? g_elapsed : g_elapsed - kAmmoRunRefreshS + 1.0;  // failed order: retry in ~1 s
+    f.ammoRunTo = home;
+    f.ammoRunStartDist = d;
+}
 
 // Arm-queue helpers (pumpArmQueue drains them on the worker; ped_ammo_set and ped_give_weapon are worker-only).
 void pushArmItem(const ArmItem& item) {
@@ -1896,12 +1968,34 @@ void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false, uint3
     pushArmItem(it);
 }
 // Resupply at a retreat anchor: re-give the loadout (ped_give_weapon), then set the finite budget again.
-void queueResupply(KeroHandle ped, int type) {
+// 0.5.13 launcher roles: launcherHash != 0 asks the worker for the launcher resupply instead (re-give that
+// launcher, untrack and track it again with a fresh launcher budget) so a gunner who still has the role gets the
+// launcher back; launcherAmmo is that budget.
+void queueResupply(KeroHandle ped, int type, uint32_t launcherHash = 0, int launcherAmmo = 0) {
     ArmItem it;
     it.h = ped;
     it.type = type;
     it.kind = ARM_RESUPPLY;
+    it.launcherHash = launcherHash;
+    it.launcherAmmo = launcherAmmo;
     pushArmItem(it);
+}
+// 0.5.13 launcher roles: put the already tracked launcher back in hand (worker; re-equip only, no ammo set).
+// pending stays set until the worker result comes back; if that takes over 4 s (lost item) one retry is queued.
+void queueLauncherEquip(Fighter& f) {
+    if (!f.launcherHash || !hasGiveWeapon()) return;
+    if (f.launcherEquipPending && g_elapsed - f.launcherEquipAt < 4.0) return;
+    ArmItem it;
+    it.h = f.h;
+    it.kind = ARM_LAUNCHER_EQUIP;
+    it.gunHash = f.launcherHash;
+    pushArmItem(it);
+    f.launcherEquipPending = true;
+    f.launcherEquipAt = g_elapsed;
+    ++g_launcherEquipOrders;
+    if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+        logf(KEROSENE_LOG_INFO, "launcher: faction %d fighter's launcher %08X is not in hand; queued a re-equip",
+             f.faction, unsigned(f.launcherHash));
 }
 // Melee: give the proven melee weapon after Kerosene strips the empty gun; sidearm also re-gives, equips and tracks
 // the T0 sidearm on the same worker item (once per fighter: the caller passes false after the first time).
@@ -1982,14 +2076,22 @@ void applyAmmoResults() {
         // loadout (gunHashGiven, even when the hash is 0) or a reported hash replaces it; a read-only armed
         // verdict no longer wipes it, so the next holster is not treated as a fresh repair. The bat/melee path
         // (ARM_MELEE) replaces it with the sidearm hash when one was re-given (0 otherwise).
-        if (r.gunHashGiven || r.gunHash) f.gunHash = r.gunHash;
-        else if (r.kind == ARM_MELEE || r.weapon == WPN_UNARMED || r.weapon == WPN_MELEE) f.gunHash = 0;
+        // 0.5.13 launcher roles: while a fighter holds a confirmed launcher role the tracked gun stays the launcher
+        // hash; a stale loadout result (queued before the launcher give) must not overwrite it.
+        if ((r.gunHashGiven || r.gunHash) && (!f.launcherHash || r.launcherHash || !warAmmoOn())) f.gunHash = r.gunHash;
+        else if (!f.launcherHash && (r.kind == ARM_MELEE || r.weapon == WPN_UNARMED || r.weapon == WPN_MELEE))
+            f.gunHash = 0;
         if (r.kind == ARM_MELEE) {
             f.ammoMeleePending = false;
             if (r.rc == KEROSENE_OK) {
                 f.ammoMeleeGiven = true;
                 f.ammoMeleeRetry = false;
                 f.ammoMeleeSidearm = true;  // the secondary re-arm ran; never give the sidearm again
+                // 0.5.13: Melee stripped the launcher, so the launcher role ends here (no launcher to put back in
+                // hand); an AA gunner is dropped from the crew on the next AA pass and the slot is refilled.
+                f.launcherHash = 0;
+                f.launcherInHand = false;
+                f.launcherEquipPending = false;
                 // 0.5.12: holding the bat, not a gun (melee pin). Cleared again by clearNoGunFlags as soon as
                 // rounds are in hand again or an arm step finds a real gun.
                 f.meleeFallback = true;
@@ -2003,6 +2105,51 @@ void applyAmmoResults() {
             f.ammoResupplyPending = false;
             f.ammoResupplyCounting = (r.rc == KEROSENE_OK);
             f.ammoEmptyAt = g_elapsed;
+            // 0.5.13 launcher roles: a launcher resupply reports the launcher hash and whether it landed. The role
+            // is kept on failure so the 10 s retry gives the launcher again.
+            if (r.launcherHash && r.launcherOk) {
+                f.launcherHash = r.launcherHash;
+                f.launcherInHand = (r.weapon == WPN_ARMED);
+                f.launcherEquipPending = false;
+                ++g_launcherResupplies;
+                ++g_launcherConfirmed;
+                f.ammoRunAt = -1e9;  // fresh run state next time the gun runs dry
+                if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+                    logf(KEROSENE_LOG_INFO, "launcher: resupply returned launcher %08X to a faction %d fighter%s",
+                         unsigned(r.launcherHash), f.faction, f.launcherInHand ? " (in hand)" : "");
+            } else if (r.launcherHash) {
+                f.launcherEquipPending = false;
+                if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+                    logf(KEROSENE_LOG_WARNING,
+                         "launcher: resupply of launcher %08X for a faction %d fighter failed rc %d; role kept, retried",
+                         unsigned(r.launcherHash), f.faction, int(r.rc));
+            }
+        } else if (r.kind == ARM_LAUNCHER_ARM) {
+            // 0.5.13 launcher roles: the anti-air arm job's verdict. launcherOk = the launcher give landed (or the
+            // ped already had that launcher tracked: re-picked gunners are never refilled); the launcher hash is
+            // reported back and becomes the fighter's tracked gunHash (tracked by explicit hash).
+            f.launcherArmTried = true;
+            f.launcherInHand = false;
+            f.launcherEquipPending = false;
+            if (r.launcherOk && r.launcherHash) {
+                f.launcherHash = r.launcherHash;
+                f.gunHash = r.launcherHash;
+                ++g_launcherConfirmed;
+                if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+                    logf(KEROSENE_LOG_INFO, "launcher: faction %d fighter armed with launcher %08X", f.faction,
+                         unsigned(r.launcherHash));
+            } else {
+                f.launcherHash = 0;  // Heavy fallback: not a launcher fighter, normal orders
+            }
+        } else if (r.kind == ARM_LAUNCHER_EQUIP) {
+            // 0.5.13 launcher roles: the re-equip verdict (never a ped_ammo_set, the tracked rounds are unchanged).
+            f.launcherEquipPending = false;
+            if (r.launcherOk) {
+                f.launcherInHand = true;
+                if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+                    logf(KEROSENE_LOG_INFO, "launcher: faction %d fighter's launcher %08X confirmed in hand",
+                         f.faction, unsigned(r.launcherHash));
+            }
         }
         // 0.5.12: the arm step's verdict (current state, not history). WPN_ARMED: a real gun - clear the no-gun
         // flags and the CHASE pin. WPN_MELEE: holding the bat - pin Assault (CHASE) like the empty-fighter melee
@@ -2066,6 +2213,7 @@ void ammoEmptyPass() {
                 f.ammoMeleePending = false;
                 f.ammoMeleeRetry = false;
                 f.ammoMeleeTries = 0;
+                f.ammoRunAt = -1e9;  // 0.5.13: fresh run state next time the gun runs dry
             }
             // 0.5.13 final review M-B: a confirmed gun in hand again resets the repair budget (only this periodic
             // read does that, never a give answering OK).
@@ -2111,6 +2259,7 @@ void ammoEmptyPass() {
             f.ammoEmptyAction = action;
             f.ammoEmptyAt = g_elapsed;
             ++g_ammoEmptyCount;
+            if (f.launcherHash) ++g_launcherDrySkips;  // 0.5.13: dry launcher fighter -> When Empty owns him
             logf(KEROSENE_LOG_INFO, "ammo: fighter %d empty (faction %d) -> %s", int(idx), f.faction,
                  action == 0 ? "melee" : action == 1 ? "retreat" : "resupply");
         }
@@ -2134,17 +2283,22 @@ void ammoEmptyPass() {
         if (action == 2) {
             if (toAnchor <= kAmmoResupplyRange) {
                 // H1: one resupply item in flight at a time; the worker's result clears pending and restarts the
-                // 10 s hold, so a resupply that failed or left the ped untracked is retried.
+                // 10 s hold, so a resupply that failed or left the ped untracked is retried. 0.5.13: a fighter
+                // whose launcher role is still confirmed gets the launcher back (launcher resupply), not a
+                // normal loadout.
                 if (!f.ammoResupplyPending && g_elapsed - f.ammoEmptyAt >= kAmmoResupplyHoldS) {
-                    queueResupply(f.h, f.type);
+                    if (f.launcherHash && warAmmoOn() && hasGiveWeapon())
+                        queueResupply(f.h, f.type, f.launcherHash, std::max(3, ammoBudget() / 12));
+                    else
+                        queueResupply(f.h, f.type);
                     f.ammoResupplyPending = true;
                     f.ammoEmptyAt = g_elapsed;
                 }
             } else {
-                g_api->ped_go_to(g_api->context, f.h, home, 1.0f);
+                orderAmmoRunBack(f, home);
             }
         } else {
-            g_api->ped_go_to(g_api->context, f.h, home, 1.0f);
+            orderAmmoRunBack(f, home);
         }
     }
     g_ammoCursor = (n > 1) ? (g_ammoCursor + 1) % n : 0;  // rotate one slot per tick even when few are eligible
@@ -2343,6 +2497,43 @@ void armJob(void* user) {
                         }
                     }
                     postAmmoResult(it.h, ARM_MELEE, rc, -1, meleeGun, 0, itemEpoch);
+                } else if (it.kind == ARM_LAUNCHER_EQUIP) {
+                    // 0.5.13 launcher roles: put the already tracked launcher back in hand while engaging. Ammo 0
+                    // is the same single-round re-equip as reequipTrackedGun (Kerosene hands out a round for 0);
+                    // no ped_ammo_set here, so the tracked launcher rounds are never refilled by a re-equip.
+                    int32_t rc = KEROSENE_ERROR;
+                    bool inHand = false;
+                    if (it.gunHash && hasGiveWeapon()) {
+                        rc = reequipTrackedGun(it.h, it.gunHash);
+                        if (rc == KEROSENE_OK) {
+                            if (!hasAmmoGet()) inHand = true;
+                            else {
+                                int32_t total = 0;
+                                inHand = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total) == KEROSENE_OK;
+                            }
+                        }
+                    }
+                    postAmmoResult(it.h, ARM_LAUNCHER_EQUIP, rc, inHand ? WPN_ARMED : WPN_UNKNOWN, 0, 0, itemEpoch,
+                                   false, it.gunHash, inHand);
+                } else if (it.kind == ARM_RESUPPLY && it.launcherHash && warAmmoOn() && hasGiveWeapon()) {
+                    // 0.5.13 launcher roles: resupply the launcher the fighter's role relies on. Re-give the
+                    // launcher (equipped), then untrack and track it again by explicit hash with a fresh launcher
+                    // budget: the existing Resupply path, not a refill on re-assignment. Untracking first is what
+                    // lets Melee mode restock a launcher that was spent and stripped under the same hash.
+                    const int launcherAmmo = std::max(1, it.launcherAmmo);
+                    int32_t rc = KEROSENE_ERROR;
+                    if (weaponGiveAttempt(it.h, it.launcherHash, launcherAmmo, 1, "resupply", 0)) {
+                        restoreGameAmmo(it.h);
+                        rc = applyFiniteAmmo(it.h, launcherAmmo, it.launcherHash);
+                        int32_t inhand = 0;
+                        const bool inHand = rc == KEROSENE_OK && hasAmmoGet() &&
+                                            g_api->ped_ammo_get(g_api->context, it.h, 0u, &inhand) == KEROSENE_OK;
+                        postAmmoResult(it.h, ARM_RESUPPLY, rc, inHand ? WPN_ARMED : WPN_UNKNOWN, it.launcherHash, 0,
+                                       itemEpoch, rc == KEROSENE_OK, it.launcherHash, rc == KEROSENE_OK);
+                    } else {
+                        postAmmoResult(it.h, ARM_RESUPPLY, rc, WPN_UNKNOWN, 0, 0, itemEpoch, false, it.launcherHash,
+                                       false);
+                    }
                 } else if (it.kind == ARM_RESUPPLY) {
                     // 0.5.5 resupply: re-give the gun first (the ped may hold nothing after a strip), then set the
                     // finite budget again on the gun in hand. Escalation+ped_give_weapon: full loadout; otherwise
@@ -3438,8 +3629,10 @@ void catchUpPass() {
     const float engage = float(g_engageRange);
     for (Fighter& f : g_fighters) {
         // 0.5.6: truce police are adopted ambient peds and are never despawned or reclaimed.
+        // 0.5.13: launcher fighters keep their own targets, and a dry fighter running back to the anchor (When Empty
+        // resupply/retreat, kAmmoRunSpeed) is not sent back to the zone centre mid-run.
         if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.pursuing || f.truceCop ||
-            f.wantedCop)
+            f.wantedCop || f.launcherHash || ammoWalkingBack(f))
             continue;
         if (dist3(f.pos, g_zoneCentre) <= limit) continue;
         if (nearestEnemyDistance(f) <= engage) continue;  // engaged: it is where the fight is
@@ -7011,7 +7204,12 @@ double g_aaTimer = 0.0;
 
 struct AaArmCtx {
     std::vector<KeroHandle> peds;
+    unsigned epoch = 0;  // 0.5.13: war the job was posted for (stale jobs hand out nothing)
 };
+
+// 0.5.13 launcher targeting: launcher budget (a twelfth of the fighter budget, at least 3 rounds) shared by the
+// anti-air and buster launcher paths, including the launcher resupply.
+int launcherBudget() { return std::max(3, ammoBudget() / 12); }
 
 // 0.5.3: the old 0x86F4CC1D and 0xFFE8A461 hashes are flagged IS_WEAPON_VALID in the game's weapon table
 // (weapons_default.inc) but the item give never lands in HAS_PED_GOT_WEAPON in this build, so Kerosene's
@@ -7023,29 +7221,55 @@ const uint32_t kAaLaunchers[] = {0x1FEF3CBDu, 0xBC1A27DBu};
 void aaArmJob(void* user) {
     AaArmCtx* ctx = static_cast<AaArmCtx*>(user);
     if (!ctx) return;
+    const unsigned epoch = ctx->epoch ? ctx->epoch : g_warEpoch.load();
     for (const KeroHandle& h : ctx->peds) {
         if (!g_live || !g_api || !handleValid(h)) continue;
+        if (epoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive) continue;  // stale job: hand out nothing
         bool ok = false;
+        bool alreadyTracked = false;
+        uint32_t gotHash = 0;
         const bool finite = warAmmoOn();
-        const int launcherAmmo = finite ? std::max(3, ammoBudget() / 12) : 20;
-        if (hasGiveWeapon()) {
+        const int launcherAmmo = finite ? launcherBudget() : 20;
+        // 0.5.13 launcher targeting: a gunner re-picked for a crew keeps the launcher he already has tracked: its
+        // rounds are NOT set again (ped_ammo_set on the same hash would reset the estimate, a free refill). The
+        // hash is reported back so Fighter.gunHash / launcherHash follow it.
+        if (finite && hasAmmoGet()) {
+            for (int i = 0; i < int(sizeof(kAaLaunchers) / sizeof(kAaLaunchers[0])); ++i) {
+                int32_t tracked = 0;
+                if (g_api->ped_ammo_get(g_api->context, h, kAaLaunchers[i], &tracked) == KEROSENE_OK) {
+                    ok = true;
+                    alreadyTracked = true;
+                    gotHash = kAaLaunchers[i];
+                    break;
+                }
+            }
+        }
+        if (!ok && hasGiveWeapon()) {
             for (int i = 0; i < int(sizeof(kAaLaunchers) / sizeof(kAaLaunchers[0])); ++i) {
                 const uint32_t hash = kAaLaunchers[i];
                 if (weaponHashBlacklisted(hash)) continue;
                 if (weaponGiveAttempt(h, hash, launcherAmmo, 1, "AA", i)) {
                     ok = true;
+                    gotHash = hash;
                     break;
                 }
             }
         }
-        if (finite) applyFiniteAmmo(h, launcherAmmo);  // in-hand launcher, capped (weapon 0)
+        // 0.5.13: track the launcher by its EXPLICIT hash. The old weapon-0 set was skipped whenever the give had
+        // not put the launcher in hand yet ("nothing in hand"), and nothing was reported back to the Fighter.
+        if (finite && ok && gotHash && !alreadyTracked) applyFiniteAmmo(h, launcherAmmo, gotHash);
         if (!ok) {
             g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout
             // 0.5.12: the Heavy set can leave the gunner empty-handed; verify (short re-verify, T0 give loadout,
-            // then the melee bat). A gunner that ends up with the bat is pinned Assault by applyAmmoResults; AA
-            // gunners keep their target orders from updateAntiAir.
-            ensureWorkerWeapon(h, 0, KEROSENE_UNSUPPORTED, "anti-air fallback set", true, true);
+            // then the melee bat). A gunner that ends up with the bat is pinned Assault by applyAmmoResults. 0.5.13:
+            // no launcher landed, so the result clears the launcher role (the AA pass drops him from the crew and
+            // the slot is refilled; he keeps normal orders).
+            uint32_t fh = 0;
+            ensureWorkerWeapon(h, 0, KEROSENE_UNSUPPORTED, "anti-air fallback set", true, true, &fh);
         }
+        // Report the verdict back to the Fighter (gunHash / launcherHash, launcherArmed).
+        postAmmoResult(h, ARM_LAUNCHER_ARM, ok ? KEROSENE_OK : KEROSENE_ERROR, -1, 0, 0, epoch, false,
+                       ok ? gotHash : 0, ok);
     }
     delete ctx;
 }
@@ -7096,6 +7320,36 @@ void dropAaGunner(const KeroHandle& h) {
     }
 }
 
+// 0.5.13: live pilot of an aircraft (vehicle_info driver while alive, else the spawned crew[0]); an invalid
+// handle means the aircraft is going down (updateAircraft counts it as lost, this faction lets go of it).
+KeroHandle aircraftPilot(const AircraftRun& a) {
+    KeroHandle pilot{};
+    if (!g_api) return pilot;
+    KeroVehicleInfoV1 vi{};
+    vi.size = sizeof vi;
+    if (g_api->vehicle_info(g_api->context, a.veh, &vi) == KEROSENE_OK && vi.exists && handleValid(vi.driver)) {
+        KeroPedInfoV1 pi{};
+        pi.size = sizeof pi;
+        if (g_api->ped_info(g_api->context, vi.driver, &pi) == KEROSENE_OK && pi.alive) pilot = vi.driver;
+    }
+    if (!handleValid(pilot) && a.crewCount > 0 && handleValid(a.crew[0])) {
+        KeroPedInfoV1 pi{};
+        pi.size = sizeof pi;
+        if (g_api->ped_info(g_api->context, a.crew[0], &pi) == KEROSENE_OK && pi.alive) pilot = a.crew[0];
+    }
+    return pilot;
+}
+
+// 0.5.13 launcher roles: is the launcher the weapon in hand? With finite ammo Kerosene tracks exactly one gun per
+// ped, so ped_ammo_get(ped, 0) answers OK only while the held weapon is that tracked launcher (UNSUPPORTED = some
+// other weapon in hand or untracked, BAD_ARG = nothing in hand). Without finite tracking there is no read: the
+// equipped give of the arm job is trusted.
+bool launcherInHandNow(const Fighter& f) {
+    if (!warAmmoOn() || !hasAmmoGet() || !f.launcherHash) return true;
+    int32_t total = 0;
+    return g_api->ped_ammo_get(g_api->context, f.h, 0u, &total) == KEROSENE_OK;
+}
+
 void updateAntiAir() {
     // 0.5.13 M1: anti-air is inert when the war's Max tier snapshot is below 3 (no air wave can launch).
     if (!g_warActive || !g_aaGangs || !g_escalation || g_warEscMaxTier < 3 || !hasWorld(g_api)) {
@@ -7109,26 +7363,37 @@ void updateAntiAir() {
             dropAaCrew(crew);
             continue;
         }
-        // Before every re-task, drop any gunner that was released, died or erased since the last pass, and any
-        // recruit that used to hold a slot (recruits are never gunners; 0.5.2).
+        // Before every re-task, drop any gunner that was released, died or erased since the last pass, any
+        // recruit that used to hold a slot (recruits are never gunners; 0.5.2), and (0.5.13) a gunner whose
+        // launcher role ended: the arm job found no launcher (Heavy fallback) or Melee stripped it. Valid living
+        // gunners keep their slot: only empty slots are filled below, never a re-pick because distances changed.
         for (int k = 0; k < crew.gunnerCount && k < 3;) {
             Fighter* f = fighterForHandle(crew.gunners[k]);
-            if (!f || !f->alive || f->despawned || f->recruit || f->truceCop || f->wantedCop || f->holdout) {
-                if (f) f->aaRole = false;
+            if (!f || !f->alive || f->despawned || f->recruit || f->truceCop || f->wantedCop || f->holdout ||
+                (f->launcherArmTried && f->launcherHash == 0)) {
+                if (f) {
+                    f->aaRole = false;
+                    f->launcherInHand = false;
+                    f->launcherEquipPending = false;
+                }
                 crew.gunners[k] = crew.gunners[crew.gunnerCount - 1];
                 crew.gunners[--crew.gunnerCount] = KeroHandle{};
                 continue;
             }
             ++k;
         }
-        // Keep the current aircraft while it is alive and within the keep radius; otherwise pick a new one.
+        // Keep the current aircraft while it is alive, still hostile and within the keep radius; otherwise pick a
+        // new one. 0.5.13: hostile is the truce/holdout-aware rule (areEnemiesEx), so a truce that starts
+        // mid-engagement stops partner gangs from shooting each other's aircraft at once.
         const AircraftRun* air = nullptr;
         if (crew.airIndex >= 0)
             for (const AircraftRun& a : g_aircraft)
-                if (a.exists && a.index == crew.airIndex && dist3(a.pos, g_zoneCentre) <= kAaKeep) air = &a;
+                if (a.exists && a.index == crew.airIndex && dist3(a.pos, g_zoneCentre) <= kAaKeep &&
+                    areEnemiesEx(faction, false, a.faction, a.crewHoldout[0]))
+                    air = &a;
         if (!air)
             for (const AircraftRun& a : g_aircraft) {
-                if (!a.exists || !areEnemies(faction, a.faction)) continue;
+                if (!a.exists || !areEnemiesEx(faction, false, a.faction, a.crewHoldout[0])) continue;
                 if (dist3(a.pos, g_zoneCentre) > kAaTrigger) continue;
                 air = &a;
                 break;
@@ -7145,112 +7410,178 @@ void updateAntiAir() {
             dropAaCrew(crew);
             continue;
         }
-        // Re-read a live pilot from the aircraft: the stored crew handle can go stale. If there is none, the
-        // aircraft is going down: updateAircraft counts it as lost, this faction just lets go of it.
-        KeroHandle pilot{};
-        {
-            KeroVehicleInfoV1 vi{};
-            vi.size = sizeof vi;
-            if (g_api->vehicle_info(g_api->context, air->veh, &vi) == KEROSENE_OK && vi.exists &&
-                handleValid(vi.driver)) {
-                KeroPedInfoV1 pi{};
-                pi.size = sizeof pi;
-                if (g_api->ped_info(g_api->context, vi.driver, &pi) == KEROSENE_OK && pi.alive) pilot = vi.driver;
-            }
-            if (!handleValid(pilot) && air->crewCount > 0 && handleValid(air->crew[0])) {
-                KeroPedInfoV1 pi{};
-                pi.size = sizeof pi;
-                if (g_api->ped_info(g_api->context, air->crew[0], &pi) == KEROSENE_OK && pi.alive) pilot = air->crew[0];
-            }
-            if (!handleValid(pilot)) {
-                dropAaCrew(crew);
-                continue;
-            }
+        // Live pilot of the aircraft (the stored crew handle can go stale). If there is none, the aircraft is
+        // going down: updateAircraft counts it as lost, this faction just lets go of it.
+        const KeroHandle pilot = aircraftPilot(*air);
+        if (!handleValid(pilot)) {
+            dropAaCrew(crew);
+            continue;
         }
+        // 0.5.13: keep the crew stable. Valid living gunners keep their slots; only EMPTY slots are filled, with
+        // the nearest eligible fighter that is not already a gunner. Only a newly added gunner gets an arm job,
+        // so a re-assigned gunner is not re-armed. A dry gunner stays in his slot (When Empty owns him).
         const int wanted = factionTier() >= 3 ? 3 : 2;
-        if (crew.airIndex != air->index || crew.gunnerCount < wanted) {
-            // 0.5.3: compute the new pick first and only touch the crew, post an arm job and log when the set
-            // of gunners actually changes. Previously a faction with fewer eligible fighters than `wanted` re-picked,
-            // re-armed and re-logged every 3 s for as long as the aircraft was in range.
-            size_t picked[3] = {size_t(-1), size_t(-1), size_t(-1)};
-            float best[3] = {1e9f, 1e9f, 1e9f};
+        const bool aircraftChanged = crew.airIndex != air->index;
+        if (aircraftChanged) crew.airIndex = air->index;
+        AaArmCtx* arm = nullptr;
+        while (crew.gunnerCount < wanted) {
+            size_t pick = size_t(-1);
+            float best = 1e9f;
             for (size_t i = 0; i < g_fighters.size(); ++i) {
                 const Fighter& f = g_fighters[i];
                 // Never pick a recruit: it may be released at any time, so it must not hold a crew slot.
-                if (!f.alive || f.despawned || f.recruit || f.truceCop || f.wantedCop || f.holdout || f.faction != faction ||
-                    f.inVehicle || f.animal)
+                if (!f.alive || f.despawned || f.recruit || f.truceCop || f.wantedCop || f.holdout ||
+                    f.faction != faction || f.inVehicle || f.animal || f.aaRole)
                     continue;
                 const float d = dist3(f.pos, air->pos);
-                for (int slot = 0; slot < wanted; ++slot)
-                    if (d < best[slot]) {
-                        for (int m = wanted - 1; m > slot; --m) {
-                            best[m] = best[m - 1];
-                            picked[m] = picked[m - 1];
-                        }
-                        best[slot] = d;
-                        picked[slot] = i;
-                        break;
-                    }
-            }
-            KeroHandle next[3] = {};
-            int nextCount = 0;
-            for (int k = 0; k < wanted; ++k)
-                if (picked[k] != size_t(-1)) next[nextCount++] = g_fighters[picked[k]].h;
-            bool sameSet = crew.airIndex == air->index && nextCount == crew.gunnerCount;
-            if (sameSet)
-                for (int k = 0; k < nextCount; ++k)
-                    if (!sameHandle(next[k], crew.gunners[k])) sameSet = false;
-            if (!sameSet) {
-                const KeroHandle old[3] = {crew.gunners[0], crew.gunners[1], crew.gunners[2]};
-                const int oldCount = crew.gunnerCount;
-                crew = AaCrew{};
-                crew.airIndex = air->index;
-                AaArmCtx* arm = new AaArmCtx;
-                bool kept[3] = {false, false, false};
-                for (int k = 0; k < nextCount; ++k) {
-                    for (int o = 0; o < oldCount && o < 3; ++o)
-                        if (sameHandle(old[o], next[k])) kept[o] = true;
-                }
-                for (int k = 0; k < nextCount; ++k) {
-                    Fighter* f = fighterForHandle(next[k]);
-                    if (!f) continue;
-                    f->aaRole = true;
-                    crew.gunners[crew.gunnerCount++] = f->h;
-                    bool wasGunner = false;
-                    for (int o = 0; o < oldCount && o < 3; ++o)
-                        if (kept[o] && sameHandle(old[o], f->h)) wasGunner = true;
-                    if (!wasGunner) arm->peds.push_back(f->h);  // only new gunners are armed
-                }
-                // Clear aaRole on every previous gunner that was not re-picked (aircraft switch or a shrink).
-                for (int o = 0; o < oldCount && o < 3; ++o) {
-                    if (kept[o]) continue;
-                    Fighter* f = fighterForHandle(old[o]);
-                    if (f) f->aaRole = false;
-                }
-                if (!arm->peds.empty()) {
-                    if (g_api->post_job(g_api->context, "Ped War: aa arm", aaArmJob, arm) != KEROSENE_OK)
-                        delete arm;
-                } else {
-                    delete arm;
-                }
-                if (crew.gunnerCount > 0)
-                    logf(KEROSENE_LOG_INFO, "aa: faction %d assigns %d gunners vs air %d", faction, crew.gunnerCount,
-                         air->index);
-                else {
-                    crew = AaCrew{};
-                    continue;
+                if (d < best) {
+                    best = d;
+                    pick = i;
                 }
             }
+            if (pick == size_t(-1)) break;
+            Fighter& f = g_fighters[pick];
+            f.aaRole = true;
+            f.launcherArmTried = false;
+            f.launcherHash = 0;
+            f.launcherInHand = false;
+            f.launcherEquipPending = false;
+            crew.gunners[crew.gunnerCount++] = f.h;
+            if (!arm) arm = new AaArmCtx;
+            arm->epoch = g_warEpoch.load();
+            arm->peds.push_back(f.h);  // only newly added gunners are armed
         }
-        // Refresh the fight order every 3 s: the pilot first, the vehicle if the pilot handle is gone.
-        const KeroHandle target = handleValid(pilot) ? pilot : air->veh;
-        for (int k = 0; k < crew.gunnerCount; ++k) {
-            if (!handleValid(crew.gunners[k])) continue;
-            if (handleValid(target)) g_api->ped_fight(g_api->context, crew.gunners[k], target);
+        if (arm) {
+            if (g_api->post_job(g_api->context, "Ped War: aa arm", aaArmJob, arm) != KEROSENE_OK) delete arm;
+            ++g_launcherAssigns;
+            if (crew.gunnerCount > 0 && ammoWarnDue(AMMO_WARN_LAUNCHER))
+                logf(KEROSENE_LOG_INFO, "aa: faction %d assigns %d gunners vs air %d", faction, crew.gunnerCount,
+                     air->index);
+        } else if (aircraftChanged && crew.gunnerCount > 0 && ammoWarnDue(AMMO_WARN_LAUNCHER)) {
+            logf(KEROSENE_LOG_INFO, "aa: faction %d keeps %d gunners, now vs air %d", faction, crew.gunnerCount,
+                 air->index);
+        }
+        if (crew.gunnerCount <= 0) {
+            crew.airIndex = -1;
+            continue;
         }
         liveGunners += crew.gunnerCount;
+        // Refresh the fight order every 3 s. 0.5.13: the target is the live pilot's ped handle (ped_fight accepts
+        // only a taskable ped; the old air->veh fallback always answered BAD_HANDLE). A dry gunner is left to When
+        // Empty (Melee bat, or the run back to the anchor / launcher resupply: ammoWalkingBack). The launcher has
+        // to be the weapon in hand: if the tracker says another weapon is held, the gunner is not ordered to
+        // fight this pass and a worker re-equip puts the tracked launcher back in hand (no ammo set, no refill).
+        for (int k = 0; k < crew.gunnerCount; ++k) {
+            Fighter* f = fighterForHandle(crew.gunners[k]);
+            if (!f || !f->alive || f->despawned) continue;
+            if (ammoWalkingBack(*f) || f->ammoEmptyAction == 0) continue;  // dry: When Empty owns him
+            if (f->launcherHash == 0) continue;  // arm result not back yet, or no launcher landed
+            if (f->launcherEquipPending && g_elapsed - f->launcherEquipAt < 4.0) continue;
+            if (!launcherInHandNow(*f)) {
+                queueLauncherEquip(*f);
+                continue;
+            }
+            if (!f->launcherInHand) {
+                f->launcherInHand = true;
+                if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+                    logf(KEROSENE_LOG_INFO, "launcher: faction %d AA gunner has launcher %08X in hand -> aircraft",
+                         f->faction, unsigned(f->launcherHash));
+            }
+            if (g_api->ped_fight(g_api->context, f->h, pilot) == KEROSENE_OK) ++g_launcherAirOrders;
+        }
     }
     g_aaGunners = liveGunners;
+}
+
+// ---- 0.5.13 anti-vehicle launcher targeting -------------------------------------------------------------
+// A fighter whose vehicle-buster launcher give landed (Fighter.launcherHash != 0, set when the buster arm job
+// reports it) prefers occupied hostile vehicles over people on foot. The World API has no vehicle-target combat
+// task (ped_fight accepts only a taskable ped), so the order is ped_fight onto the ped INSIDE the vehicle: the
+// target is a ped handle for the API, and the game AI decides what the fighter shoots with. Whether a rocket hits
+// the vehicle is up to the game (no accuracy, damage or ammo change here).
+constexpr float kAvRange = 70.f;      // ground vehicles / low aircraft are preferred inside this range
+constexpr float kAvAirAltMax = 45.f;  // aircraft at or below this altitude count as low (landing, low circle)
+struct VehicleTarget {
+    KeroHandle h{};   // the ped to hand to ped_fight (occupant)
+    int faction = -1;
+    bool holdout = false;
+    KeroVec3 pos{};
+};
+
+// Refresh the occupied-vehicle list once per retarget pass (every 3 s): Fighters riding in a vehicle (wanted
+// cops, truce cops, moving-war crews, any car crew that converted), the addon cars currently carrying a crew,
+// and low/landing aircraft pilots. Native cost: one vehicle_info per live addon car and aircraft that passes the
+// cheap filters, plus aircraftPilot's driver read.
+void collectVehicleTargets(std::vector<VehicleTarget>& out) {
+    out.clear();
+    if (!g_api || !hasWorld(g_api)) return;
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned || o.animal || !o.inVehicle) continue;
+        out.push_back(VehicleTarget{o.h, o.faction, o.holdout, o.pos});
+    }
+    for (const CarRun& c : g_cars) {
+        if (!c.exists || c.state == CAR_EMPTY || c.faction < 0 || c.crewCount <= 0) continue;
+        KeroVehicleInfoV1 vi{};
+        vi.size = sizeof vi;
+        if (g_api->vehicle_info(g_api->context, c.veh, &vi) != KEROSENE_OK || !vi.exists || vi.occupants <= 0 ||
+            !handleValid(vi.driver))
+            continue;
+        out.push_back(VehicleTarget{vi.driver, c.faction, c.crewHoldout[0], c.pos});
+    }
+    for (const AircraftRun& a : g_aircraft) {
+        if (!a.exists || a.altitude < 0.f || a.altitude > kAvAirAltMax) continue;
+        const KeroHandle pilot = aircraftPilot(a);
+        if (!handleValid(pilot)) continue;
+        out.push_back(VehicleTarget{pilot, a.faction, a.crewHoldout[0], a.pos});
+    }
+}
+
+// Nearest hostile vehicle target within kAvRange, or an invalid handle when there is none (the caller then runs
+// the normal foot targeting: a launcher fighter never idles waiting for a vehicle). Hostility is the truce/
+// holdout-aware areEnemiesEx rule: paused partner gangs do not shoot each other's vehicles, truce police vehicles
+// and wanted cop vehicles stay valid targets. The player and bodyguards are never in this list.
+KeroHandle chooseVehicleTarget(const Fighter& f, const std::vector<VehicleTarget>& targets, float* distOut = nullptr) {
+    KeroHandle best{};
+    float bestD = kAvRange;
+    for (const VehicleTarget& t : targets) {
+        const float d = dist3(f.pos, t.pos);
+        if (d > bestD) continue;
+        if (!areEnemiesEx(f.faction, f.holdout, t.faction, t.holdout)) continue;
+        bestD = d;
+        best = t.h;
+    }
+    if (distOut) *distOut = bestD;
+    return best;
+}
+
+// 0.5.13 anti-vehicle preference, called from retargetAll before chooseTarget. Returns true when it ordered the
+// fighter onto a vehicle target (the normal foot target is then skipped this pass). Only fighters whose launcher
+// is confirmed (launcherHash != 0) take part: the buster roll alone is not enough.
+bool launcherVehicleOrderPass(Fighter& f, const std::vector<VehicleTarget>& targets) {
+    if (f.aaRole || f.launcherHash == 0) return false;
+    float dist = 0.f;
+    const KeroHandle vt = chooseVehicleTarget(f, targets, &dist);
+    if (!handleValid(vt)) {
+        ++g_launcherFootOrders;  // no vehicle in range: normal foot targeting below
+        return false;
+    }
+    if (!launcherInHandNow(f)) {
+        // Launcher holstered or another gun in hand: ask the worker to put the tracked launcher back in hand
+        // (re-equip only, no ammo set and no refill) and let the normal foot order run this pass.
+        queueLauncherEquip(f);
+        return false;
+    }
+    if (g_api->ped_fight(g_api->context, f.h, vt) == KEROSENE_OK) {
+        if (!f.launcherInHand) {
+            f.launcherInHand = true;
+            if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+                logf(KEROSENE_LOG_INFO, "launcher: faction %d fighter has launcher %08X in hand -> vehicle (%.0f m)",
+                     f.faction, unsigned(f.launcherHash), dist);
+        }
+        ++g_launcherVehicleOrders;
+        return true;
+    }
+    return false;
 }
 
 void startWar() {
@@ -7524,6 +7855,8 @@ void startWar() {
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
+    g_launcherConfirmed = g_launcherAirOrders = g_launcherVehicleOrders = g_launcherFootOrders = 0;
+    g_launcherEquipOrders = g_launcherResupplies = g_launcherDrySkips = g_launcherAssigns = 0;
     invalidateTransportPlaces();  // discard any in-flight scan; rescan for the new zone on the first tick
     g_trPlacesScanAt = -1e9;
     // Pursuit history is per war: fresh cooldowns/episodes, no carry-over from the last fight.
@@ -7802,6 +8135,10 @@ void stopWar(const char* reason) {
     const int armNoWeapon = g_armNoWeaponSeen.load(), meleeGiven = g_meleeFallbackGiven.load();
     const int meleeFailed = g_meleeFallbackFailed.load();
     const int aaGunners = g_aaGunners, aaDowned = g_aaDowned;
+    const int lConfirmed = g_launcherConfirmed, lAirOrders = g_launcherAirOrders;
+    const int lVehOrders = g_launcherVehicleOrders, lFootOrders = g_launcherFootOrders;
+    const int lEquips = g_launcherEquipOrders, lResupplies = g_launcherResupplies;
+    const int lDrySkips = g_launcherDrySkips, lAssigns = g_launcherAssigns;
     const bool truceEligible = g_warPoliceTruce;  // per-war snapshot for the summary line
     const int truceAmbientPeak = g_truceAmbientPeak;  // 0.5.9: peak unadopted ambient law count this war
     const bool movingOn = g_warMoving;            // 0.5.7: per-war snapshot for the moving summary line
@@ -7974,6 +8311,10 @@ void stopWar(const char* reason) {
              "wanted backup: starts %d, active %.0f s, cops adopted %d, killed %d, released %d, buster orders %d",
              backupStarts, backupSeconds, backupAdopted, backupKilled, backupReleased, backupOrders);
     logf(KEROSENE_LOG_INFO, "aa gunners %d, aircraft downed %d", aaGunners, aaDowned);
+    logf(KEROSENE_LOG_INFO,
+         "launchers: assignments %d, confirmed %d, aircraft orders %d, vehicle orders %d, foot orders %d, "
+         "re-equip orders %d, launcher resupplies %d, dry skipped %d",
+         lAssigns, lConfirmed, lAirOrders, lVehOrders, lFootOrders, lEquips, lResupplies, lDrySkips);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
@@ -8115,12 +8456,16 @@ void retargetAll() {
             if (f.alive && !f.animal && !f.meleeFallback) g_api->ped_combat_style(g_api->context, f.h, preset);
     }
     int noGunOrders = 0, noGunMelee = 0, noGunUnarmed = 0;
+    // 0.5.13: occupied hostile vehicles for the launcher fighters, collected once per retarget pass.
+    std::vector<VehicleTarget> vehTargets;
+    collectVehicleTargets(vehTargets);
     for (Fighter& f : g_fighters) {
         if (!f.alive) continue;
         if (!f.configured) configureFighter(f);
         if (f.animal) continue;
         if (f.aaRole) continue;  // anti-air crews keep the target set by updateAntiAir
         if (ammoWalkingBack(f)) continue;  // 0.5.5: empty and walking to the anchor (retreat/resupply)
+        if (launcherVehicleOrderPass(f, vehTargets)) continue;  // 0.5.13: confirmed launcher -> vehicle target first
         const KeroHandle target = chooseTarget(f, g_havePlayer);
         if (!handleValid(target)) continue;
         if (f.unarmed) {
@@ -9865,16 +10210,30 @@ void busterArmJob(void* user) {
         bool got = false;
         const bool finite = warAmmoOn();
         const int launcherAmmo = finite ? std::max(3, ammoBudget() / 12) : 20;
-        if (hasGiveWeapon() && !weaponHashBlacklisted(kBusterLauncherHash)) {
-            if (!weaponHashBlacklisted(kBusterFragHash))
-                weaponGiveAttempt(h, kBusterFragHash, kBusterFragAmmo, 0, "Buster", 1);
-            got = weaponGiveAttempt(h, kBusterLauncherHash, launcherAmmo, 1, "Buster", 0);
+        // 0.5.13 launcher roles: never refill a launcher this ped already has tracked (re-armed buster): keep the
+        // tracked rounds and report the hash back only.
+        uint32_t trackedLauncher = 0;
+        if (finite && hasAmmoGet()) {
+            int32_t t = 0;
+            if (g_api->ped_ammo_get(g_api->context, h, kBusterLauncherHash, &t) == KEROSENE_OK) trackedLauncher = kBusterLauncherHash;
+        }
+        if (trackedLauncher) {
+            got = true;
+        } else {
+            if (hasGiveWeapon() && !weaponHashBlacklisted(kBusterLauncherHash)) {
+                if (!weaponHashBlacklisted(kBusterFragHash))
+                    weaponGiveAttempt(h, kBusterFragHash, kBusterFragAmmo, 0, "Buster", 1);
+                got = weaponGiveAttempt(h, kBusterLauncherHash, launcherAmmo, 1, "Buster", 0);
+            }
         }
         if (got) {
             // 0.5.13 review low: one tracked gun per ped - the launcher replaces the primary in Kerosene's tracker,
             // so the fighter's gunHash follows it (a holstered stale gun must not read the launcher's rounds).
-            if (finite) applyFiniteAmmo(h, launcherAmmo);  // in-hand launcher (weapon 0), capped
+            // 0.5.13 launcher roles: the launcher is tracked by its explicit hash (works whether or not it is in
+            // hand); a launcher already tracked above is never set again (no free refill).
+            if (finite && !trackedLauncher) applyFiniteAmmo(h, launcherAmmo, kBusterLauncherHash);
             res.gunHashSets.push_back({h, kBusterLauncherHash});
+            res.launcherPeds.push_back(h);
             ++res.armed;
         } else {
             g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout fallback
@@ -9919,6 +10278,19 @@ void backupOrderPass() {
                 for (Fighter& f : g_fighters) {
                     if (!f.despawned && sameHandle(f.h, gs.first)) {
                         f.gunHash = gs.second;  // the tracker entry for this buster now holds this hash (0 = none)
+                        break;
+                    }
+                }
+            }
+            // 0.5.13 launcher roles: busters whose launcher give landed are confirmed launcher fighters
+            // (anti-vehicle priority in retargetAll); the Heavy-fallback ones stay normal fighters.
+            for (const KeroHandle& h : r.launcherPeds) {
+                for (Fighter& f : g_fighters) {
+                    if (!f.despawned && sameHandle(f.h, h)) {
+                        f.launcherHash = kBusterLauncherHash;
+                        f.launcherArmTried = true;
+                        f.launcherInHand = false;
+                        f.launcherEquipPending = false;
                         break;
                     }
                 }
@@ -9972,7 +10344,11 @@ void backupOrderPass() {
     for (size_t k = 0; k < total && orders < kBackupOrderBudget; ++k) {
         const size_t idx = (g_backupOrderCursor + k) % total;
         Fighter& f = g_fighters[idx];
-        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop) continue;
+        // 0.5.13: a confirmed launcher fighter is ordered by retargetAll's vehicle pass (wanted cops in vehicles are
+        // in its vehicle list), a dry one running back to the anchor is not interrupted.
+        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop ||
+            f.launcherHash || ammoWalkingBack(f))
+            continue;
         if (!wantedAssistFaction(f.faction)) continue;
         if (dist3(f.pos, playerAt) > radius) continue;
         const KeroHandle target = chooseWantedCopInRadius(f, playerAt, radius);
@@ -10875,8 +11251,9 @@ void buildMenus() {
                                  "next war.",
                                  kBackupRadiusOptions, 3, g_backupRadiusIdx, onBackupRadius, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Vehicle busters",
-                                 "Share of partner gang fighters that carry a launcher for police cars. Takes effect "
-                                 "next war.",
+                                 "Share of partner gang fighters that carry a launcher for police cars. A buster whose "
+                                 "launcher give lands fires at hostile occupied vehicles first (enemy cars, police, "
+                                 "low aircraft) and falls back to normal targets. Takes effect next war.",
                                  kBusterOptions, 3, g_bustersIdx, onBusters, nullptr));
     }
 
@@ -10903,7 +11280,10 @@ void buildMenus() {
                                  "Rounds each fighter starts a war with (tier weapons use the same budget; explosive launchers a quarter). Takes effect next war.",
                                  kAmmoBudgetOptions, 4, g_ammoBudgetIdx, onAmmoBudget, nullptr));
         saveItem(g_api->add_list(ctx, g_combatMenu, "When Empty",
-                                 "Melee: the empty gun is stripped and the fighter gets a bat. Retreat: fall back to the faction anchor. Resupply: walk to the anchor, re-arm and refill after 10 s within 15 m. Takes effect next war.",
+                                 "Melee: the empty gun is stripped and the fighter gets a bat. Retreat: run back to "
+                                 "the faction anchor. Resupply: run to the anchor, re-arm and refill once 10 s have "
+                                 "passed within 15 m of it (the 10 s count from running dry). Launcher gunners run "
+                                 "too and get their launcher back. Takes effect next war.",
                                  kAmmoEmptyOptions, 3, g_ammoEmpty, onAmmoEmpty, nullptr));
     }
 
@@ -10923,7 +11303,7 @@ void buildMenus() {
                                    "Re-arm living fighters with the new tier's weapons when the tier rises. With Finite "
                                    "Ammo on, a fighter whose tracked gun is still tracked keeps that old gun, holstered "
                                    "or not, and is counted as kept, not upgraded; new spawns and no-weapon repairs get "
-                                   "the new tier (empty walkers are skipped).",
+                                   "the new tier (empty fighters running back are skipped).",
                                    g_escUpgrade, onEscUpgrade, nullptr));
         if (hasAircraft()) {
             saveItem(g_api->add_toggle(ctx, g_escMenu, "Aircraft",
@@ -10942,7 +11322,8 @@ void buildMenus() {
         }
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Anti-air (gangs)",
                                    "Gang factions put rocket gunners on incoming aircraft while escalation is on and "
-                                   "the war's Max tier is 3 or more.",
+                                   "the war's Max tier is 3 or more. Gunners keep their launcher and fire only while "
+                                   "it is in hand; a dry gunner uses When Empty.",
                                    g_aaGangs, onAaGangs, nullptr));
     }
 

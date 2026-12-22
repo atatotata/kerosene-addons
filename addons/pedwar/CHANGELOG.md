@@ -153,6 +153,48 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   diagnostic and the war-start `police truce on` line show truce area and warzone radius; ambient counts cover
   the truce area. RecruitPass still leaves ambient law peds for the truce. Tradeoff: with Police needed at 1 a
   wide area means truces start more often and last longer.
+- **Launcher targeting, launcher ammo and empty-gun sprint (0.5.13-dev, build-validated only, not verified in-game):**
+  - **Anti-air crews:** `updateAntiAir` keeps valid living gunners in their slots and only fills empty slots
+    (nearest eligible non-gunner); a re-picked gunner is never re-armed (`aaArmJob` keeps a launcher that is already
+    tracked and only adds an arm job for newly added gunners, bounded by the existing wanted count). Hostile aircraft
+    are chosen with the truce/holdout-aware `areEnemiesEx`, so a truce that starts mid-engagement stops partner gangs
+    from shooting each other's aircraft and the crew drops the aircraft; truce police targets stay valid. The fight
+    order is refreshed every 3 s onto the live pilot's ped handle only (the old `air->veh` fallback always answered
+    `KEROSENE_BAD_HANDLE`, because `ped_fight` takes a taskable ped), and only while the tracked launcher is the
+    weapon in hand: `ped_ammo_get(ped, 0) == OK` proves that with finite tracking; when it does not, the gunner is
+    not ordered to fight and a worker re-equip (`ARM_LAUNCHER_EQUIP`, `ped_give_weapon(hash, 0, 1)` only, no
+    `ped_ammo_set`) puts the tracked launcher back in hand. Dry gunners are left to When Empty (Melee ends the
+    launcher role and the crew refills the slot; Retreat/Resupply keep it and the run back is a sprint).
+  - **Anti-vehicle:** a fighter whose buster launcher give landed (`Fighter.launcherHash`, reported back from the
+    buster arm job; the buster roll alone is not enough, and no extra fighters are armed) first tries the nearest
+    hostile occupied vehicle within 70 m: Fighters riding in a vehicle (wanted cops, truce cops, moving crews), addon
+    cars carrying a crew, and aircraft at or below 45 m. The target handed to `ped_fight` is the ped inside
+    (driver/occupant) because the World API has no vehicle-target combat task. With no vehicle target the normal
+    foot targeting runs (never idle) and, in backup order passes, `backupOrderPass` now skips confirmed launcher
+    fighters (they are ordered by the vehicle pass) and dry ones. Rockets hitting the vehicle is up to the game.
+  - **Launcher ammo:** the AA launcher is tracked by its explicit hash (`ped_ammo_set(ped, launcherHash, ...)`
+    instead of weapon 0, which was skipped whenever the give had not put the launcher in hand) and the hash is
+    reported back to `Fighter.gunHash` / `launcherHash`; busters do the same. Neither re-sets a launcher that is
+    already tracked (no refill from re-assignment or re-arming). A dry launcher fighter is no longer excluded from
+    When Empty (`ammoFighterEligible` no longer skips `aaRole`); Resupply at the anchor queues a launcher resupply
+    for a fighter whose launcher role is still confirmed (`ARM_RESUPPLY` with `launcherHash`: re-give that launcher,
+    untrack, then track it by hash with a fresh budget - the existing Resupply path, needed in Melee mode because a
+    spent and stripped same-hash set is not refilled). A stale loadout result no longer overwrites the launcher
+    `gunHash`.
+  - **Sprint:** the When Empty run back to the anchor (Resupply and Retreat, including dry AA gunners) uses
+    `ped_go_to` at `kAmmoRunSpeed = 4.0f` m/s (same value as catch-up; the host passes the speed straight to
+    `TASK_GO_TO_COORD_ANY_MEANS`, so whether the game actually sprints is an in-game check) instead of 1.0. The
+    order is only re-issued when there is none (or the last one failed), the anchor moved 3 m, the fighter made no
+    progress for 3 s (stuck fallback), or after 6 s (refresh). `updateAntiAir`, `backupOrderPass` and
+    `catchUpPass` skip dry fighters (and launcher fighters for the last two) so nothing re-tasks them mid-run. The
+    10 s resupply hold runs from when the gun was first found empty (not from arrival); the clock restarts when a
+    resupply result comes back. No hold timing changed.
+  - **Logs:** the `ped_ammo_set` rc 3 line now says `skipped rc 3 (KEROSENE_BAD_HANDLE: ped is gone or not owned)`
+    instead of `failed rc 3; fighter stays infinite`; other failures keep the old text. New rate-limited `launcher:`
+    lines (assignment, armed/confirmed hash, not in hand, re-equip confirmed, resupply returned/failed, target
+    kind air/vehicle) and a war summary line `launchers: assignments N, confirmed N, aircraft orders N, vehicle
+    orders N, foot orders N, re-equip orders N, launcher resupplies N, dry skipped N`. The `aa: faction N assigns`
+    line is now rate-limited with the other launcher lines.
 
 ## [Unreleased] - 0.5.12-dev (wanted-all line)
 
