@@ -14,17 +14,17 @@ repository.
     and `src/mapesp_link.h` (the built-in Map ESP feature) against the public
     addon API.
   - `include/kerosene_addon.h` is the Kerosene World API fork header: the stock
-    Kerosene 0.14.2-alpha addon API table (ABI 1.3; by NaVAWU,
+    Kerosene 0.14.5-alpha addon API table (ABI 1.3; by NaVAWU,
     https://github.com/NaVAWU, from Kerosene pull request #30; 1.2 spawning by
     Kyuhl, pull request #102) with the fork's extended World API tail appended
-    after the stock 1.3 fields (fork ABI minor 6). This addon still reports
+    after the stock 1.3 fields (fork ABI minor 12). This addon still reports
     ABI 1.1 and feature-detects every World API call.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
-- Upstream: https://github.com/0x000NULL/vicehook, release 0.28.1
-  (https://github.com/0x000NULL/vicehook/releases/tag/v0.28.1), as shipped in
-  Kerosene v0.14.2-alpha's `sdk/vicehook` (see
+- Upstream: https://github.com/0x000NULL/vicehook, release 0.29.2
+  (https://github.com/0x000NULL/vicehook/releases/tag/v0.29.2), as shipped in
+  Kerosene v0.14.5-alpha's `sdk/vicehook` (see
   `third_party/vicehook/VERSION`).
 - Licence: MIT for ViceHook's own code, copyright (c) 2026 Ethan Aldrich.
   The full licence is in `third_party/vicehook/LICENSE`.

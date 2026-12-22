@@ -1,6 +1,6 @@
-// MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.14.2-alpha and later (ABI 1.1; also
+// MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.14.5-alpha and later (ABI 1.1; also
 // still loads on 0.11.0-alpha+). Built against the fork addon header (stock 1.3 table + fork World API tail, fork ABI
-// minor 6) and the ViceHook 0.28.1 SDK; the addon itself still reports ABI 1.1 - see kerosene_addon_info below.
+// minor 12) and the ViceHook 0.29.2 SDK; the addon itself still reports ABI 1.1 - see kerosene_addon_info below.
 // Ported from Kerosene's src/mapesp.cpp and src/mapesp_link.h (MIT, (c) 2026 ACDevkit and the Kerosene
 // contributors) and reworked against the public addon API. See THIRD-PARTY.md.
 //
@@ -20,7 +20,7 @@
 //
 // Auto-Collect (off by default): nearby collectible markers are given to the player's inventory through the Kerosene
 // World API fork's item_give, called on a post_job worker only. That API entry point exists only in the fork; on stock
-// Kerosene 0.14.2-alpha the addon still loads (it keeps reporting ABI 1.1) and the option is inert. Item hashes come from
+// Kerosene 0.14.5-alpha the addon still loads (it keeps reporting ABI 1.1) and the option is inert. Item hashes come from
 // collect_items.inc (generated from the fork's data/items.txt by tools/gen_collect_items.py).
 #define NOMINMAX
 #include "kerosene_addon.h"
@@ -862,7 +862,7 @@ void blipsWrite() {
 constexpr double kAcSweepEvery = 0.25;  // seconds between proximity sweeps
 constexpr double kAcRetry = 5.0;        // global retry backoff after a failed item_give
 
-std::atomic<bool> g_acSupported{false};  // host has item_give (fork World API, ABI minor 6)
+std::atomic<bool> g_acSupported{false};  // host has item_give (fork World API, added at fork minor 6)
 std::atomic<bool> g_acBusy{false};       // one item_give job in flight
 std::atomic<bool> g_acHasResult{false};
 std::atomic<int32_t> g_acJobResult{KEROSENE_ERROR};
@@ -1590,8 +1590,8 @@ void fromUtf8(const char* s, std::wstring* out) {
 
 extern "C" {
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* out) {
-    // Deliberately still ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the (fork minor 6) header: this addon uses no ABI 1.2+
-    // additions, and reporting 1.1 keeps it loadable on stock Kerosene 0.14.2-alpha (ABI 1.3) as well as older and fork
+    // Deliberately still ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the (fork minor 12) header: this addon uses no ABI 1.2+
+    // additions, and reporting 1.1 keeps it loadable on stock Kerosene 0.14.5-alpha (ABI 1.3) as well as older and fork
     // builds (whose loader accepts any minor <= its own). The structures it touches (KeroseneAddonInfoV1, KeroseneApiV1
     // head) are unchanged since 1.1.
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
