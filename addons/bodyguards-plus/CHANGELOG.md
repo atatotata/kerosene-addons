@@ -3,6 +3,40 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.11] - 2026-12-22
+
+### Added
+
+- **Mirror My Stealth** (Behaviour page, default **off**, ini key `stealthMirror`). While the player is detected
+  sneaking, following guards mirror what the SDK can actually force:
+  - **Detection** (called each think tick, only while the option is on): the player is stealthing when on foot,
+    alive and not ragdolled, moving below the walk threshold (2.2 m/s, the same threshold `followPacePhys` uses),
+    and `GET_PED_CROUCH_MOVEMENT(player, player)` (`0x294D59B6750719B8`, inferred id) answers `1` (answers `0`/`1`
+    are taken as the crouch flag). If that native faults (`gd::ncall` puts it on the session off-list and logs once)
+    or answers anything else, the fallback heuristic decides: moving slowly with a low
+    `GET_PED_DESIRED_MOVE_BLEND_RATIO(player)` (`0x357AEC127AE82B59`) reads as sneaking, logged once. Enter needs
+    0.5 s sustained; exit is immediate when speed or crouch goes away. Transitions log `stealth: on/off (...)`.
+  - **Follow pace**: `followPacePhys` returns pace 1 (walk) while stealthing; the `behind > spaced(7)` catch-up
+    +1 boost is skipped while stealthing (unchanged otherwise).
+  - **Move rate**: each eligible guard gets `SET_PED_MOVE_RATE_OVERRIDE(ped, 0.8)` (`0x5AF5C62EF7A407F0`) once on
+    entering stealth and `1.0` on exit, tracked per guard (`Guard::stealthRateApplied`) so a guard whose rate was
+    never set is never touched.
+  - **Action mode**: `IS_PED_USING_ACTION_MODE` (`0x2F7A08BAFF18CB97`) is read and `SET_PED_USING_ACTION_MODE`
+    (`0x1F04AC9828A5330A`, off) is called only when it reads as on. There is no sneak/crouch setter in the
+    VC SDK; the guard's crouched posture itself cannot be forced, the mirror is pace + move rate + holding fire.
+  - **No proactive combat**: while stealthing, `collectCands()` returns early (no new pursuit starts),
+    `markEspAssault()` returns early (no proactive foe marking), and the foe-fight picker only selects a ped
+    actually fighting the player or the squad (`IS_PED_IN_COMBAT`); a guard already fighting keeps its target so
+    the fight finishes naturally. Defend still works against real attackers; an active pursuit continues.
+  - Guards in vehicles, stationed, holding, dead/down (standing down) or banished are skipped: no stealth rate,
+    no re-tasking of seated guards (0.1.9 vehicle rules intact).
+  - New native ids used (all through the existing guarded `ncall`/`ncallv` SEH layer with the kill switch):
+    `0x294D59B6750719B8` GET_PED_CROUCH_MOVEMENT, `0x2F7A08BAFF18CB97` IS_PED_USING_ACTION_MODE,
+    `0x1F04AC9828A5330A` SET_PED_USING_ACTION_MODE, `0x5AF5C62EF7A407F0` SET_PED_MOVE_RATE_OVERRIDE,
+    `0x357AEC127AE82B59` GET_PED_DESIRED_MOVE_BLEND_RATIO. A fault disables only that native for the session.
+  - Untested in game: whether `GET_PED_CROUCH_MOVEMENT` actually reports crouching on this build (a constant
+    `0` would mean the crouch path never triggers) and whether the 0.8 move-rate override visibly slows guards.
+
 ## [0.1.10] - 2026-12-21
 
 ### Changed

@@ -260,6 +260,13 @@ enum : uint64_t {
     N_SET_VISIBLE = 0x37B27ED0E86B4B03ull,
     N_CAN_CLIMB = 0xF706C3B3DB512D59ull,
     N_CAN_VAULT = 0x057706287F9B98BBull,
+    // 0.1.11 stealth mirroring (ViceHook SDK natives.h, game build 1794606036). Inferred/unverified ids: every
+    // call is fault-guarded, a fault puts only that native on the session off-list.
+    N_CROUCH_MOVE = 0x294D59B6750719B8ull,      // GET_PED_CROUCH_MOVEMENT(p0, p1) int
+    N_ACTION_MODE_GET = 0x2F7A08BAFF18CB97ull,  // IS_PED_USING_ACTION_MODE(ped) BOOL
+    N_ACTION_MODE_SET = 0x1F04AC9828A5330Aull,  // SET_PED_USING_ACTION_MODE(ped, BOOL, int)
+    N_MOVE_RATE = 0x5AF5C62EF7A407F0ull,        // SET_PED_MOVE_RATE_OVERRIDE(ped, float)
+    N_DESIRED_BLEND = 0x357AEC127AE82B59ull,    // GET_PED_DESIRED_MOVE_BLEND_RATIO(ped) float
 };
 
 namespace gd {
@@ -513,6 +520,11 @@ int g_count = 2;
 int g_spacing = 1;
 bool g_defend = true, g_assist = true, g_ride = true, g_keep = true, g_hold = false;
 bool g_espAssault = false;     // new option: off
+bool g_stealthMirror = false;  // new option: off (0.1.11)
+// Stealth mirroring runtime state (0.1.11), set each think() by updatePlayerStealth().
+bool g_playerStealth = false;
+double g_stealthSince = 0, g_stealthLogAt = -1e9;
+bool g_stealthHeurLogged = false;
 bool g_gangPursue = false;     // new option: off
 bool g_hostilePursue = false;  // new option: off
 int g_gangTargets = 0, g_gangPoint = kMax;  // 0 hated gang, 1 threatening, 2 by gang label
@@ -947,6 +959,7 @@ struct Guard {
     vector<double> turns;
     bool firingAtYou = false;
     int afterYou = 0;
+    bool stealthRateApplied = false;  // 0.1.11: SET_PED_MOVE_RATE_OVERRIDE(kStealthMoveRate) is set on this ped
     bool pursueActive = false;
     int pursueKind = 0, pursuePhase = 0;
     double pursueAt = 0, pursueProgressAt = 0, pursueLogAt = 0, pursueFightAt = 0;
@@ -1809,6 +1822,7 @@ struct Cand {
 };
 void collectCands(vector<Cand>& out, double now, bool hot) {
     if (!(g_gangPursue || g_hostilePursue) || g_hold || g_stationed) return;
+    if (g_playerStealth) return;  // 0.1.11: no new proactive pursuit while mirroring your stealth
     if (!scanDue(now, g_nextScanCands, kScanPhaseCands, hot)) return;  // not due: out is left untouched
     out.clear();
     const Entity me = playerPed();
@@ -2457,6 +2471,7 @@ void scanFoes(double now, bool hot) {
 
 void markEspAssault(double now, bool hot) {
     if (!g_espAssault) return;
+    if (g_playerStealth) return;  // 0.1.11: no proactive foe marking while mirroring your stealth
     if (!scanDue(now, g_nextScanEsp, kScanPhaseEsp, hot)) return;  // not due: foes are left untouched
     const Entity me = playerPed();
     if (!me.valid()) return;
@@ -2475,9 +2490,83 @@ void markEspAssault(double now, bool hot) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// stealth mirroring (0.1.11)
+// ---------------------------------------------------------------------------------------------------------------
+// While the player is sneaking, Bodyguards+ mirrors what the SDK can actually force: following guards walk at
+// pace 1, their move rate is slowed with SET_PED_MOVE_RATE_OVERRIDE, action mode is kept off, and no proactive
+// fight or pursuit starts (Defend still engages a ped actually attacking the player/squad, and a fight already
+// running is left to finish). The ViceHook SDK has no sneak/crouch setter, so the guard's crouched posture
+// itself cannot be forced; the mirror is pace + move rate + holding fire.
+constexpr float kStealthEnter = 0.5f;     // sustained sneak time before stealth starts (exit is immediate)
+constexpr float kStealthMoveRate = 0.8f;  // SET_PED_MOVE_RATE_OVERRIDE while mirroring (1.0 = normal)
+constexpr float kStealthBlendLow = 0.9f;  // desired move blend ratio below this while moving = sneak heuristic
+
+// Detection, called from think() every 0.25 s tick. Player is stealthing when (a) on foot and alive/not
+// ragdolled, (b) moving below the walk threshold (2.2 m/s, the same threshold followPacePhys uses) and
+// (c) the crouch signal says so: GET_PED_CROUCH_MOVEMENT(player, player) answering 0 or 1 (1 = crouched).
+// If that native faults (gd::ncall puts it on the session off-list and logs once) or answers anything else,
+// the fallback heuristic decides: moving slowly with a low GET_PED_DESIRED_MOVE_BLEND_RATIO. If the native
+// silently returns 0 on this build, stealth never triggers through the crouch path (it is a sane answer).
+// Enter needs 0.5 s sustained; exit happens on the first tick the candidate goes away.
+void updatePlayerStealth(const Entity& me, bool riding, double now) {
+    const auto setStealth = [&](bool on, const char* why) {
+        if (g_playerStealth == on) return;
+        g_playerStealth = on;
+        if (now - g_stealthLogAt >= 1.0) {
+            g_stealthLogAt = now;
+            klog(0, "stealth: %s (%s)", on ? "on" : "off", why);
+        }
+    };
+    if (!g_stealthMirror) {
+        g_stealthSince = 0;
+        setStealth(false, "option off");
+        return;
+    }
+    const float sp = speed(me);
+    const bool onFoot = !riding && alive(me) && !isRagdoll(me);
+    const bool slow = sp < 2.2f;
+    bool crouchKnown = false, crouch = false;
+    if (!gd::off(N_CROUCH_MOVE)) {
+        const int cm = ncall<int>(N_CROUCH_MOVE, "GET_PED_CROUCH_MOVEMENT", me, me);
+        if (cm == 0 || cm == 1) {
+            crouchKnown = true;
+            crouch = cm != 0;
+        }
+    }
+    bool candidate = false;
+    const char* why = "";
+    if (onFoot && slow) {
+        if (crouchKnown) {
+            candidate = crouch;
+            why = "crouched";
+        } else {
+            const float blend = ncall<float>(N_DESIRED_BLEND, "GET_PED_DESIRED_MOVE_BLEND_RATIO", me);
+            if (sp > 0.15f && blend > 0.01f && blend < kStealthBlendLow) {
+                candidate = true;
+                why = "slow + low move blend";
+                if (!g_stealthHeurLogged) {
+                    g_stealthHeurLogged = true;
+                    klog(0, "stealth: crouch signal unavailable, using slow + move-blend heuristic");
+                }
+            }
+        }
+    }
+    if (!candidate) {
+        g_stealthSince = 0;
+        setStealth(false, "stood up or moved");
+        return;
+    }
+    if (g_stealthSince == 0) g_stealthSince = now;
+    if (!g_playerStealth && now - g_stealthSince >= kStealthEnter) setStealth(true, why);
+}
+
 float followPacePhys(const Entity& me, float behind) {
     const float sp = speed(me);
     int pace = sp < 2.2f ? 1 : sp < 5.f ? 2 : 3;
+    // 0.1.11: the catch-up boost (behind > spaced(7)) is skipped while mirroring your stealth; pace stays 1
+    // (walk) for the whole squad. Non-stealth spacing behaviour is unchanged.
+    if (g_playerStealth) return 1.f;
     if (behind > spaced(7.f)) pace = std::min(3, pace + 1);
     return float(pace);
 }
@@ -2604,6 +2693,7 @@ void think(double now) {
     const Entity veh = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", me, 0);
     const bool riding = veh.valid();
     const Vector3 here = coords(me);
+    updatePlayerStealth(me, riding, now);  // 0.1.11: sets g_playerStealth for this tick
     // Adaptive scan cadence (0.1.10): think() stays at 4 Hz, the three nearby scans run every 0.25 s tick
     // while anything is hot (scansActive) and once per second at staggered phases (foes 0.00 s, ESP assault
     // marking 0.33 s, candidates 0.66 s after the epoch) while idle. A transition back to idle re-staggers
@@ -2652,6 +2742,27 @@ void think(double now) {
             if (g.banished) continue;
         }
         if (g.target.valid() && !isFoe(g.target) && !same(g.target, g.pursue)) g.target = Entity{};
+        // Stealth mirroring (0.1.11): an eligible following guard gets a slowed move rate and is kept out of
+        // action mode while you sneak. Seated (gv valid), stationed, holding, dead/down (standDown),
+        // banished and fighting/pursuing guards are skipped: a running fight is not throttled and a seated
+        // guard is never re-tasked for stealth. The rate is reset to 1.0 wherever we set it.
+        const bool stealthActive = g_playerStealth && !g.banished && !g.standDown && g.deadAt == 0 &&
+                                   !gv.valid() && g.station == 0 && !g_stationed && !g_hold &&
+                                   !g.pursueActive && !g.target.valid();
+        if (stealthActive) {
+            if (!g.stealthRateApplied) {
+                ncallv(N_MOVE_RATE, "SET_PED_MOVE_RATE_OVERRIDE", g.ped, kStealthMoveRate);
+                g.stealthRateApplied = true;
+            }
+            // Action mode is the combat-ready stance: keep it off while sneaking. Only cleared when it reads
+            // as on, so the setter is not called every tick.
+            if (!gd::off(N_ACTION_MODE_GET) && !gd::off(N_ACTION_MODE_SET) &&
+                ncall<bool>(N_ACTION_MODE_GET, "IS_PED_USING_ACTION_MODE", g.ped))
+                ncallv(N_ACTION_MODE_SET, "SET_PED_USING_ACTION_MODE", g.ped, 0, 0);
+        } else if (g.stealthRateApplied) {
+            ncallv(N_MOVE_RATE, "SET_PED_MOVE_RATE_OVERRIDE", g.ped, 1.f);
+            g.stealthRateApplied = false;
+        }
         // ride with you
         if (g_ride && !g_hold && !g_stationed && riding) {
             if (same(gv, veh)) {
@@ -2753,24 +2864,30 @@ void think(double now) {
         // No fighting from a seat (0.1.9): a guard seated in a vehicle is leaving it above (wantOut covers
         // this foe) and fights on foot once gv is clear.
         if (!g_foes.empty() && !g.pursueActive && !gv.valid()) {
-            // pick the nearest live foe, direct (aimed at you) first
-            Entity best{};
-            float bestD = 1e9f;
-            for (const Foe& f : g_foes) {
-                if (!alive(f.ped) || isDown(f.ped)) continue;
-                const float d = dist(coords(f.ped), at);
-                if (f.direct) {
-                    best = f.ped;
-                    break;
+            // pick the nearest live foe, direct (aimed at you) first. 0.1.11: while mirroring your stealth
+            // only a ped actually fighting you or the squad is a new pick (Defend keeps working), and a
+            // guard already in a fight keeps its target so that fight finishes naturally.
+            const bool keepFight = g_playerStealth && g.target.valid() && isFoe(g.target);
+            if (!keepFight) {
+                Entity best{};
+                float bestD = 1e9f;
+                for (const Foe& f : g_foes) {
+                    if (!alive(f.ped) || isDown(f.ped)) continue;
+                    if (g_playerStealth && !(inCombatWith(f.ped, me) || inCombatWithSquad(f.ped))) continue;
+                    const float d = dist(coords(f.ped), at);
+                    if (f.direct) {
+                        best = f.ped;
+                        break;
+                    }
+                    if (d < bestD) {
+                        bestD = d;
+                        best = f.ped;
+                    }
                 }
-                if (d < bestD) {
-                    bestD = d;
-                    best = f.ped;
+                if (best.valid() && (!same(g.target, best) || now - g.taskedAt > kPursueNoCombatAfter)) {
+                    const bool pursuing = g.pursueActive && same(g.pursue, best);
+                    fight(g, best, now, true, pursuing);
                 }
-            }
-            if (best.valid() && (!same(g.target, best) || now - g.taskedAt > kPursueNoCombatAfter)) {
-                const bool pursuing = g.pursueActive && same(g.pursue, best);
-                fight(g, best, now, true, pursuing);
             }
         }
 
@@ -2985,6 +3102,7 @@ void loadSettings() {
     g_ride = ini.geti("ride", g_ride ? 1 : 0) != 0;
     g_keep = ini.geti("keep", g_keep ? 1 : 0) != 0;
     g_espAssault = ini.geti("esp_assault", 0) != 0;
+    g_stealthMirror = ini.geti("stealthMirror", 0) != 0;
     g_gangPursue = ini.geti("gang_pursue", 0) != 0;
     g_hostilePursue = ini.geti("hostile_pursue", 0) != 0;
     g_gangTargets = std::max(0, std::min(ini.geti("gang_targets", g_gangTargets), 2));
@@ -3013,6 +3131,7 @@ void saveSettings() {
     ini.seti("ride", g_ride ? 1 : 0);
     ini.seti("keep", g_keep ? 1 : 0);
     ini.seti("esp_assault", g_espAssault ? 1 : 0);
+    ini.seti("stealthMirror", g_stealthMirror ? 1 : 0);
     ini.seti("gang_pursue", g_gangPursue ? 1 : 0);
     ini.seti("hostile_pursue", g_hostilePursue ? 1 : 0);
     ini.seti("gang_targets", g_gangTargets);
@@ -3476,6 +3595,10 @@ void buildMenus() {
                       [](void*, int32_t v) { g_ride = v != 0; saveSettings(); }, nullptr);
     g_api->add_toggle(g_ctx, g_behaviour, "Keep Up", "Move a guard back to you after a teleport.", g_keep ? 1 : 0,
                       [](void*, int32_t v) { g_keep = v != 0; saveSettings(); }, nullptr);
+    g_api->add_toggle(g_ctx, g_behaviour, "Mirror My Stealth",
+                      "While you sneak: following guards walk instead of running, move slower, stay out of action mode and start no fights or pursuits on their own (they still defend against real attackers). Crouching itself cannot be forced. Default off.",
+                      g_stealthMirror ? 1 : 0,
+                      [](void*, int32_t v) { g_stealthMirror = v != 0; saveSettings(); }, nullptr);
     g_api->add_list(g_ctx, g_behaviour, "Formation Spacing", "How wide the formation is.", kSpacingNames, 4, g_spacing,
                     [](void*, int32_t v) { g_spacing = std::max(0, std::min(int(v), 3)); saveSettings(); }, nullptr);
 
@@ -3558,7 +3681,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.10");
+    snprintf(out->version, sizeof out->version, "0.1.11");
     return KEROSENE_OK;
 }
 
@@ -3584,7 +3707,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.10",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.11",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

@@ -4,7 +4,7 @@ Bodyguards+ is a standalone bodyguard squad addon for **stock Kerosene v0.13.1-a
 its own guards, and it is a Kerosene addon (addon ABI 1.2, no World API). It does not patch or hook core Kerosene, so
 it keeps working across new alphas as long as the addon API does.
 
-> **Untested pre-release.** This is v0.1.10 and has not been tested in game yet. It may crash, misbehave, or fail to
+> **Untested pre-release.** This is v0.1.11 and has not been tested in game yet. It may crash, misbehave, or fail to
 > spawn guards. Back up your Kerosene and save setup first, keep `mods\ViceHook.log` open, and expect to use the
 > Diagnostics kill switch. Treat it as a preview, not a finished feature.
 
@@ -20,7 +20,7 @@ it keeps working across new alphas as long as the addon API does.
 ## Install
 
 1. Make sure stock Kerosene 0.13.1 or later is installed and working.
-2. Unzip `kerosene-bodyguards-plus-v0.1.10.zip` **into the game folder**, so that the files land as:
+2. Unzip `kerosene-bodyguards-plus-v0.1.11.zip` **into the game folder**, so that the files land as:
    - `mods\BodyguardsPlus.asi`
    - (the addon writes its own data under `mods\Kerosene\addons\io.github.atatotata.bodyguardsplus\`)
 3. Start the game. The addon's data folder (`settings.ini`, `state.ini`) is created on first run.
@@ -44,8 +44,15 @@ aimed, follow, hold, bring, dismiss) and links to the detail pages after them.
   squad size 1-7, spawn a squad, spawn one, or recruit the ped you are aiming at.
 - **Orders** - attack the aimed ped, follow me, hold position, bring guards to me, dismiss all.
 - **Behaviour** - defend you, back up your shots, ride with you (takes free seats, exits with you when you get out or
-  switch cars), keep up after teleports, and a formation spacing scale (Tight / Normal / Loose / Wide). A seated
+  switch cars), keep up after teleports, mirror my stealth (default off), and a formation spacing scale (Tight /
+  Normal / Loose / Wide). A seated
   guard that needs to fight or pursue gets out first and fights on foot (0.1.9).
+- **Mirror My Stealth (0.1.11, default off)** - while you sneak (on foot, below the 2.2 m/s walk threshold and the
+  crouch signal, 0.5 s debounced) following guards walk at pace 1, get a 0.8 move-rate override (reset to 1.0 on
+  exit), are kept out of action mode and start no proactive fights or pursuits; real attackers are still fought
+  (Defend), a fight already running finishes, and seated/stationed/holding/down guards are skipped. There is no
+  sneak setter in the SDK, so the crouch posture itself is not forced; the crouch signal is inferred and falls back
+  to a slow + low move-blend heuristic if the native faults. See the changelog and Limits.
 - **Idle scan cadence (0.1.10)** - the nearby scans (foes, pursuit candidates, ESP assault marking) share one
   snapshot per tick and, while the squad is idle, run about once per second at staggered phases; any foe,
   pursuit, guard/player combat or player shooting puts them back on the normal 0.25 s tick cadence. Stale-foe
@@ -129,6 +136,10 @@ hook or modify core Kerosene, so disabling it leaves core untouched.
   combat style (close range, ability 2) and fists. A guard reclaimed from `state.ini` is never in Kerosene's
   spawned list, so it always gets the collection only. Verify with `HAS_PED_GOT_WEAPON`; the Diagnostics dump
   shows health but not the loadout.
+- **Mirror My Stealth is experimental and default off.** The crouch signal native (`GET_PED_CROUCH_MOVEMENT`,
+  inferred id) and the move-rate override are unverified in game: a crouch native returning 0 always means the
+  crouch path never triggers, and the 0.8 move-rate override may or may not visibly slow a guard. The guard's
+  crouched posture cannot be forced (no sneak setter in the SDK); the mirror is pace + move rate + holding fire.
 - **Climb & Vault is experimental and default off.** The shape-test and climb natives are guarded and checked, but
   the exact task behaviour on ledges is unverified. Keep the kill switch within reach.
 - **When You Go Inside (station) is experimental and default off.**
@@ -141,7 +152,7 @@ hook or modify core Kerosene, so disabling it leaves core untouched.
 
 ## Troubleshooting
 
-- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.10 ready (Kerosene <ver>, ABI 1.2, game
+- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.11 ready (Kerosene <ver>, ABI 1.2, game
   <build>)`. If that line is missing, the addon did not load: check the ABI, that Kerosene is 0.13.1 or later,
   and that the `.asi` is directly in `mods\`.
 - If the game crashes or a native faults, the addon's per-call SEH guard counts the fault and the Diagnostics
@@ -158,8 +169,8 @@ You need Visual Studio with the C++ desktop workload (x64 tools) and the Windows
   `third_party\vicehook\`, both copied from stock Kerosene 0.13.1. No external paths are needed.
 - Override with environment variables if you keep your own copies: `KEROSENE_INCLUDE` (a folder containing
   `kerosene_addon.h`) and `VICEHOOK_SDK` (a folder containing `inc\natives.h` and `ViceHook.def` or `ViceHook.lib`).
-- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.10.zip`, prints its SHA-256 and writes
-  `dist\kerosene-bodyguards-plus-v0.1.10.zip.sha256`.
+- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.11.zip`, prints its SHA-256 and writes
+  `dist\kerosene-bodyguards-plus-v0.1.11.zip.sha256`.
 
 The build can run on a clean machine because the SDK headers are vendored. It still needs a real Visual Studio C++
 toolchain; the GitHub-hosted `windows-latest` runner has one, but no CI workflow is shipped with this pre-release.
