@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.13] - 2026-12-22
+
+### Fixed
+
+- **Weapon re-arm can no longer stay armed-on-paper.** Field log (Melee, `hire_weapon=100`): guards logged
+  `spawn N/7: armed (collection, 5 items via kerosene)` at hire, then seconds later repeated
+  `Female Security 3/4 has no weapon for pursuit: arming` with no success line, and `arm job could not be queued`
+  ~13 times in 4 s. Root cause: `armNow` only re-equipped an already-held melee weapon and never re-gave items,
+  so a guard that lost its weapon (or whose give never registered) could never be repaired by the 5 s regroup
+  watchdog, the pursuit gate, the Weapons menu change, or Diagnostics Arm Now/Rearm.
+  - The re-arm worker job (`armJob`) now repairs any guard that fails `hasWeaponForFight`: it re-gives every
+    missing melee item (Machete-first equip, unchanged strip behavior), gives gun sets the collection via
+    `armNow` first and then the missing guns via Kerosene's `ped_give_weapon` item fallback, and does the same
+    default-set item fallback for Own Weapons when the collection gave nothing. It then equips/sets style via
+    `armNow` and verifies, logging `re-armed <name> (<N> items given, now holding <hash>)` on success or
+    `still unarmed after re-arm: <name>` on failure (at most once per guard per 10 s).
+  - `armAllAsync` is single-flight (a job in flight is skipped) and backs off 2 s after a failed queue, with
+    `arm job could not be queued` logged at most once per 10 s globally, so tick-path callers stay quiet.
+  - Spawn verification: when a Melee hire gets 0 items from the item gives, spawn now logs
+    `spawn N/M: NO WEAPON after item gives (set melee)` at warning level instead of the misleading
+    `armed (collection)` line.
+  - Diagnostics Rearm description updated (melee items are given again).
+
 ## [0.1.12] - 2026-12-22
 
 ### Changed

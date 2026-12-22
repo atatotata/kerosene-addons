@@ -900,13 +900,15 @@ void armNow(Entity p) {
     }
 }
 
-// The item half of arming, worker fiber only (spawnJob): the melee items for the Melee setting (the first
-// one equipped), or the kSetWeapons a collection give left missing for a gun set, through Kerosene's
-// ped_give_weapon. Returns how many gives landed. Each give waits, so this runs inside spawnJob's per-guard
-// step; g_api is re-checked before every call (a WAIT inside a give can land after shutdown cleared it).
-int armItemsViaKerosene(const Entity& p) {
+// The item half of arming, worker fiber only (spawnJob, and the re-arm job in armJob): the melee items for
+// the Melee setting (all missing ones, the first equipped), or the kSetWeapons a collection give left missing
+// for a gun set, through Kerosene's ped_give_weapon. setOverride >= 0 forces the set (the re-arm job uses
+// kDefaultWeaponSet for Own Weapons when the default collection gave nothing); -1 = weaponSet(). Returns how
+// many gives landed. Each give waits, so this runs inside a worker job; g_api is re-checked before every call
+// (a WAIT inside a give can land after shutdown cleared it).
+int armItemsViaKerosene(const Entity& p, int setOverride = -1) {
     if (g_itemsRefused || !g_api || !KEROSENE_API_HAS(g_api, ped_give_weapon) || !alive(p)) return 0;
-    const int set = weaponSet();
+    const int set = setOverride >= 0 ? setOverride : weaponSet();
     int given = 0;
     if (set == kWeaponMelee) {
         bool equipped = false;
@@ -976,6 +978,7 @@ struct Guard {
     double wpAt = 0, stationAt = 0, stationLogAt = 0;
     double climbAt = 0, climbEpisodeAt = 0, climbLogAt = 0, climbApplyAt = 0;
     double armAt = 0, unarmedLogAt = 0;
+    double rearmFailLogAt = -1e9;  // 0.1.13: last "still unarmed after re-arm" log for this guard (10 s throttle, worker job)
     bool meleeLogged = false;
     double meleeHoldAt = 0;
     uint32_t meleeHoldLoggedFor = 0;
@@ -1020,6 +1023,13 @@ vector<Memo> g_memo;
 double g_now = 0;
 bool g_loaded = false;
 double g_nextThink = 0, g_nextRegroup = 0, g_nextRegister = 0;
+// 0.1.13: single-flight + backoff for the re-arm job (armAllAsync/armJob), the same pattern as the
+// per-guard stripInFlight/g_stripParam pair: armAllAsync sets g_armInFlight before post_job and armJob
+// clears it on every exit (RAII); a failed post clears it and backs off 2 s. The queue-failure line is
+// throttled to once per 10 s globally. Only tick-side code touches g_armNextAt/g_armFailLogAt.
+bool g_armInFlight = false;
+double g_armNextAt = 0;
+double g_armFailLogAt = -1e9;
 Entity g_player{};
 Entity g_aimed{};
 double g_aimedAt = 0;
@@ -3306,6 +3316,7 @@ void spawnJob(void* user) {
             else klog(0, "spawn %d/%d: firearms none found", i + 1, n);
         }
         if (given > 0) klog(0, "spawn %d/%d: armed (collection, %d items via kerosene)", i + 1, n, given);
+        else if (weaponSet() == kWeaponMelee) klog(1, "spawn %d/%d: NO WEAPON after item gives (set melee)", i + 1, n);
         else klog(0, "spawn %d/%d: armed (collection)", i + 1, n);
         if (veh.valid() && g_ride) seat(g, veh);
         g_guards.push_back(g);
@@ -3347,16 +3358,74 @@ void dismissAll() {
 }
 
 void armJob(void*) {
+    // Single-flight owner: armAllAsync set g_armInFlight before queueing this job; every exit clears it
+    // here (RAII), mirroring stripJob's in-flight clear. Only one arm job runs at a time, so a plain flag
+    // is enough (there is no per-job param that a stale job could race with).
+    struct ArmDone {
+        ~ArmDone() { g_armInFlight = false; }
+    };
+    ArmDone done{};
     vector<Entity> handles;
     for (const Guard& g : g_guards)
         if (alive(g.ped) && !g.standDown) handles.push_back(g.ped);
-    for (const Entity& e : handles)
-        if (isPed(e) && alive(e) && !guardStandDown(e)) armNow(e);
+    for (const Entity& e : handles) {
+        if (!g_api) break;
+        if (!isPed(e) || !alive(e) || guardStandDown(e)) continue;
+        const int set = weaponSet();
+        if (hasWeaponForFight(e)) {
+            // Armed: only the collection give / equip / style pass, as before.
+            armNow(e);
+            continue;
+        }
+        // Unarmed: repair it. Item gives wait, so this is the worker fiber. Melee re-gives every missing
+        // melee item (armItemsViaKerosene equips the first/Machete); gun sets give the collection via
+        // armNow first, then the missing guns via the item fallback; Own Weapons uses armNow's default-set
+        // collection fallback and, if that gave nothing, the item fallback for the default set.
+        int given = 0;
+        if (set == kWeaponMelee) {
+            given = armItemsViaKerosene(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            armNow(e);
+        } else if (set == kWeaponNone) {
+            armNow(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            if (gunsHeld(e, kDefaultWeaponSet) == 0) {
+                given = armItemsViaKerosene(e, kDefaultWeaponSet);
+                if (!g_api || !alive(e) || guardStandDown(e)) continue;
+                armNow(e);
+            }
+        } else {
+            armNow(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            given = armItemsViaKerosene(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            armNow(e);
+        }
+        if (!g_api || !alive(e)) continue;
+        Guard* g = guardOf(e);
+        if (!g) continue;
+        if (hasWeaponForFight(e)) {
+            klog(0, "re-armed %s (%d items given, now holding %08X)", g->name.c_str(), given,
+                 unsigned(heldWeapon(e)));
+        } else if (g_now - g->rearmFailLogAt >= 10.0) {
+            g->rearmFailLogAt = g_now;
+            klog(1, "still unarmed after re-arm: %s", g->name.c_str());
+        }
+    }
 }
 
 void armAllAsync(const char* why) {
     if (!g_api) return;
-    if (g_api->post_job(g_ctx, why ? why : "arm", armJob, nullptr) != KEROSENE_OK) klog(1, "arm job could not be queued");
+    if (g_armInFlight || g_now < g_armNextAt) return;  // one job at a time; quiet while backing off
+    g_armInFlight = true;
+    if (g_api->post_job(g_ctx, why ? why : "arm", armJob, nullptr) != KEROSENE_OK) {
+        g_armInFlight = false;
+        g_armNextAt = g_now + 2.0;
+        if (g_now - g_armFailLogAt >= 10.0) {
+            g_armFailLogAt = g_now;
+            klog(1, "arm job could not be queued");
+        }
+    }
 }
 
 void dumpState() {
@@ -3687,7 +3756,7 @@ void buildMenus() {
     g_api->add_info(g_ctx, g_diag, "Status", "Native faults and the kill switch.", diagInfo, nullptr);
     g_api->add_action(g_ctx, g_diag, "Dump State", "Log the squad, foes and settings.", [](void*) { dumpState(); }, nullptr);
     g_api->add_action(g_ctx, g_diag, "Arm Now", "Give every guard the selected weapons.", [](void*) { armAllAsync("arm"); }, nullptr);
-    g_api->add_action(g_ctx, g_diag, "Rearm", "Give every guard the selected weapon collection again (melee items are never given).", [](void*) { armAllAsync("rearm"); }, nullptr);
+    g_api->add_action(g_ctx, g_diag, "Rearm", "Re-give every guard the selected weapons, including missing items.", [](void*) { armAllAsync("rearm"); }, nullptr);
     g_api->add_toggle(g_ctx, g_diag, "Native Kill Switch", "Stop every native call from this addon.", gd::g_kill ? 1 : 0,
                       [](void*, int32_t v) { killSwitch(v != 0); }, nullptr);
     g_api->add_action(g_ctx, g_diag, "Clear Native Faults", "Forget natives marked off and try them again.", [](void*) { resetFaults(); }, nullptr);
@@ -3722,7 +3791,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.12");
+    snprintf(out->version, sizeof out->version, "0.1.13");
     return KEROSENE_OK;
 }
 
@@ -3748,7 +3817,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.12",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.13",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
