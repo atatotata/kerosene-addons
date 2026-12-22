@@ -3,9 +3,359 @@
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own `addon_info.version`, not a SemVer promise. Ped War is built against
-the custom Kerosene World API fork (fork addon ABI 1.6, minor 6, rebased on
+the custom Kerosene World API fork (fork addon ABI 1.12, minor 12, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
-unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
+unavailable, (before World API 1.9) the world-ped cap falls back to the compiled 48, (before 1.11) Wanted back
+uses `wanted_get` stars only, and (before 1.12) vehicle, aircraft and boat crews keep the category models; on
+stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
+
+## [Unreleased] - 0.5.13-dev
+
+### Changed
+
+- Compatibility re-vendor for Kerosene v0.14.5-alpha (upstream `b7c8893`; fork `feature/world-api-0.14.5` @ `4f592a6`): the vendored `kerosene_addon.h` is byte-identical to the 0.14.2-alpha rebase above (same SHA256, ABI 1.12, minor 12), so there is no code change - Ped War is compatible with Kerosene v0.14.5-alpha / fork World API 1.12 (stock 0.14.5-alpha ABI stays 1.3, loader unchanged, `abi_minor = 1` and `KEROSENE_API_HAS` gating untouched); only `include/VENDORED.md` provenance was re-pinned.
+
+- Merged 0.5.13-dev: combines the two 0.5.12-dev feature lines (both kept in full below) on one branch, built
+  against the merged Kerosene World API 1.12 core (`feature/world-api-merged-0142` @ `c13820a`, World API 1.12,
+  minor 12: 1.9 world-ped cap + 1.10 model-catalog body copy + 1.11 `wanted_state_get` + 1.12
+  `spawn_*_crew_model`). From the wanted-all line: wanted/heat state gating (`wanted_state_get`, gated to wars
+  with Wanted backup armed), gendered crew-model fallback (retry once with the category call, per-faction
+  crew-model-failed flag), snapshot gender (`g_plans[slot].gender`), no-weapon melee fallback and arm
+  verification. From the performance line: staggered fighter polling (`pollFighters`, 4-slice round robin for
+  idle/far fighters, priority for in-combat/pursuing/adopted/animals/recently-damaged/near-player opponents),
+  the shared per-tick `peds_near` snapshot (`trucePass`, `adoptWantedPolice`, `recruitPass`, `findPlayer`; one
+  native scan per pass group, prewarmed at the widest due disc) and the transport-places rescan throttle (10 s,
+  only while a place-using transport kind is enabled). The two sides touch the same functions (`tickWar`,
+  `adoptWantedPolice`, `recruitPass`, `startWar`/`stopWar`); the merge keeps both: the wanted snapshot
+  (`refreshWantedState`) is taken once per tick before `g_elapsed += dt`, the nearby cycle is reset and
+  prewarmed at the top of `tickWar` (before the wanted snapshot), and the wanted-backup prewarm is only a
+  pre-scan - adoption still runs through `wantedPass` with its trigger/look-hold gating and `adoptWantedPolice`
+  still filters the shared snapshot (now with the wanted-state trigger) by radius. Vendored header re-pinned to
+  the merged core commit; no ABI change since 1.12. Version bumped 0.5.12-dev -> 0.5.13-dev (addon_info and the
+  init log line). Validation is static/build only (build `/W4` clean, 3 exports, offset probe vs 1.10 header
+  identical for all prior fields, new fields appended), not verified in-game.
+
+### Fixed
+
+- 0.5.13-dev toggle-combination pass ("most, if not all combinations of toggles can work with each other"):
+  - **Escalation off + Finite Ammo (H1)**: arming no longer stops at the Heavy collection (`ped_arm_set`), which
+    in this game build can leave nothing in hand and made the verify/fallback walk the fighter down to a T0 give
+    loadout or the bat. With `ped_give_weapon` present the worker now gives the Heavy-equivalent loadout directly
+    with `giveWeaponsFor(..., tier 3)` (T0 sidearm + T3 primary, never the T4 explosive), applies the finite cap
+    to the primary and starts tracking; the spawn path, arm queue, resupply and T0 recheck all use it. Only
+    when every give fails does it fall back to `ped_arm_set(2)` and the existing verify/bat path. Without
+    `ped_give_weapon` the old path stays. Tooltip/docs updated.
+  - **Aircraft needs Max tier 3+ (M1)**: `g_warEscMaxTier` is snapshotted at war start (gates are no longer
+    updateEscalation's only cap); `updateAirWaves` returns before its timer when the snapshot is below 3 (no
+    more `air wave skipped: escalation tier below 3` every interval), `updateAntiAir` clears its roles and
+    returns, and the war-start log says `aircraft skipped: needs Escalation max tier 3+ (...)` once. The
+    Aircraft / Anti-air / Max tier tooltips and README say so.
+  - **Ped-slot reservation for the Police truce (M2)**: while a war is armed for the truce, every owned-ped room
+    check (foot waves, recruits, car/air/transport waves, moving-war skirmishes, wanted cops, relocate pass)
+    subtracts `truceReserveSlots(cap)` = `min(need - trucePoliceAlive(), cap / 2)` slots, so `ped_adopt` for
+    truce police does not hit the world-ped cap right after a spawn filled it. Adopted truce police shrink the
+    reservation; it is zero once the active truce holds at least `need` live truce police, and clamped to half
+    the cap so small wars cannot deadlock. `slotUsageText` shows `reserved for truce`; the war-start log says
+    `police truce on (need N, holdouts P%, reserving up to K ped slots for truce police)`.
+  - **Wanted backup in any formation with a partner (M3)**: eligibility now needs at least one partner faction
+    (non-law gang/local plan, the Police truce rule) instead of gang-vs-gang (no law plan, two gangs). In Gangs
+    vs Police the gang partners assist against wanted cops while the law war faction stays outside the backup.
+    Role rules unchanged (Watching all partners, Join faction A faction A only, Target none). In Target (no
+    partner can be assisted) no wanted cops are adopted and no window opens: one
+    `backup: no partner can assist in this role (Target); wanted cops not adopted` line per war. While a backup
+    window is active, `recruitPass` leaves ambient law peds for the wanted cops (`recruit scan: N law peds left
+    for wanted backup` once per war); otherwise law recruitment is unchanged.
+  - **Keep wanted down tooltip (M4)**: says it is paused while Wanted backup is armed for the war and resumes
+    next war / when backup is not armed (behaviour unchanged).
+  - **Police truce wording for Gangs vs Police (M5, docs only)**: the menu tooltip and README state that a law
+    war faction counts as police - partner gangs hold fire against each other, not against police (they keep
+    fighting the law war faction and the adopted truce police). Relation matrix unchanged.
+  - **Escalation upgrade + Finite Ammo (L2)**: the tier-rise upgrade skips fighters walking back to their
+    anchor (`ammoWalkingBack`) and marks its arm items `keepRounds`; the worker leaves a finite fighter whose
+    in-hand gun is still tracked by `ped_ammo_get` alone (no re-give, remaining rounds kept - no free refill).
+    Untracked/unknown finite fighters and non-finite fighters keep the previous re-arm behaviour.
+  - **Double log prefix (L3)**: the trains-disabled warning no longer embeds its own `pedwar: ` prefix.
+  - **Crew gender comment/tooltip (L4)**: Factions gender help no longer says category crews are never
+    gender-controlled; it reflects 0.5.12+ (crew-model spawns for Female-only/Male-only factions, category
+    fallback otherwise).
+- 0.5.13-dev live-feedback pass (build-validated only, not verified in-game):
+  - **Empty-hand repairs keep the tier (A)**: the no-weapon fallback always gave the T0 give loadout, so an
+    Escalation war whose armed fighters read as empty-handed (holstered / not yet in hand) was walked down to
+    T0 guns. Every repair route (arm, recheck, resupply, arm-set recheck) now gives the war's current escalation
+    tier, or the Heavy-equivalent T3 loadout when Escalation is off with Finite Ammo and `ped_give_weapon`; the
+    bat stays the last resort and the log names the loadout given. The gun hash given to each finite-ammo
+    fighter is remembered (see the review repair below for how a tracked hash with nothing in hand is handled).
+    (Kerosene's `ped_ammo_set/get` accept weapon 0 only for the gun in hand; an explicit hash is tracked even
+    while holstered.)
+  - **Ped-slot reserve for wanted cops (B)**: while Wanted backup is armed and a partner can assist in the
+    current role, `reserveSplit` keeps `min(2 - wantedCopsAlive(), cap / 2 - truce part)` slots free on top of
+    the truce reserve (together never more than half the cap); applied at every spawn room check and in
+    `slotUsageText` (`reserved for wanted cops`) and the war-start `ped reserves:` line. The wanted-cop pass
+    ignores its own part. Recruit scans now check the shared room formula per adoption and log `budget-full N`
+    in the recruit scan line.
+  - **Boat fallback (C)**: a boat pick that finds no water or no shore near the zone is remembered for that
+    zone (cleared when the zone moves materially or a new war starts), boats are skipped by `pickTransport`
+    there, and the wave tries one other enabled, eligible transport for the same faction (car only with Car
+    waves on, drops/plane under their tier gates, within ped room and the 12-vehicle cap), or logs one line.
+  - **Upgrade re-arm pacing (D, precaution)**: tier-rise re-arms are queued once per fighter (later rises
+    coalesce), sent in batches of 3 with a 0.5 s gap, dropped for dead/gone fighters, and always behind new
+    spawns, resupply and empty-hand repairs in the arm queue. A precaution against many weapon handouts at
+    once after a large tier jump - not a fix for any confirmed crash. New spawns, resupply and repairs keep
+    their existing priority path.
+  - **Review repair (build-validated only, not verified in-game)**:
+    - Tracked hash with nothing in hand is "unconfirmed", not armed: `ped_ammo_get(ped, hash)` only reads
+      Kerosene's ammo tracker. After a short recheck the worker re-equips that same gun with
+      `ped_give_weapon(hash, ammo 0, equip 1)` (Kerosene gives one round for 0 and leaves the tracked count
+      alone), bounded; if it still is not in hand the normal current-tier repair runs carrying the remaining
+      rounds over (`giveWeaponsFor` carry-rounds cap) instead of a fresh budget. A tracked count of 0 still
+      reaches When Empty.
+    - In-flight foot-wave, relocate and deploy peds are counted in one shared room formula (`spawnRoom`,
+      wave reserve with an epoch guard released exactly once on commit/stop/fail/cancel/stale epoch); recruit
+      and wanted-cop room checks use it too. The earlier 49/48 attribution to recruits was wrong: the live log
+      shows recruits were 0 all war and a wanted cop was adopted while a 2-ped foot wave was still spawning.
+    - With Finite Ammo on, a tier rise keeps tracked fighters on their old gun (holstered or not); they are
+      reported as `kept old gun K` in the war summary and not counted as upgraded (upgrades are counted from
+      worker results only). Tooltip and README say so.
+    - Arm/upgrade pending state and stale in-flight results are cleared/ignored at war stop and shutdown;
+      `gunHash` is cleared or updated on melee/bat success, on a give reporting no hash, and follows the
+      buster launcher (one tracked gun per ped). A truce needing more than half the ped cap is turned off for
+      the war with one log line and holds no slots.
+    - **Second review pass (build-validated only, not verified in-game)**: arm steps that carry a tracked gun
+      hash read the hash first and never re-set an existing tracker entry to the full budget (a holstered-then-
+      drawn gun is not refilled); a read-only armed verdict no longer wipes `gunHash` (only a give loadout
+      replaces it). A re-equip counts as armed only once weapon 0 reads in hand (the give answers OK on a
+      failed equip) and hands back one real round outside the tracker.
+      Escalation-off arm steps with a tracked hash run the same unconfirmed re-equip/carry-over path before the
+      Heavy-equivalent give. Each arm item is checked against its own war epoch and results/deferred rechecks
+      are stamped with it; upgrade kept/re-armed counts are reported only by final verdicts (including deferred
+      rechecks); the buster Heavy fallback reports its new gun hash; the per-adoption recruit room check no
+      longer subtracts the cleanup count twice.
+    - **Final review pass (build-validated only, not verified in-game)**: a dry tracked gun (tracked count 0,
+      nothing in hand) again reaches When Empty in every mode - the unconfirmed repair path is now resolved
+      before the not-OK branch in the empty pass. Automatic no-weapon repairs are budgeted per fighter on the
+      UI side (`maybeQueueRepair`): exponential back-off between episodes (10 s, 20 s, 40 s, capped) and a hard
+      cap of three episodes, after which no more guns are given (one bat attempt at most, logged once); the
+      budget resets only when the periodic read confirms weapon 0 in hand with rounds. The earlier
+      `reequipTries`/`WPN_RE_EQUIP` deferral state is removed (one re-equip attempt per repair episode, no
+      worker-side retry loop). A weapon-0 UNSUPPORTED read still counts as armed; a rate-limited diagnostic
+      line now records it when the ped lacks the armed flag. Upgrade recheck finding the old gun in hand counts
+      as kept; deferred rechecks with no war epoch are dropped instead of being stamped with the next war;
+      re-equip log text corrected (one real round is handed back).
+
+## [Unreleased] - 0.5.12-dev (wanted-all line)
+
+### Added
+
+- Wanted backup for every wanted/heat star state (0.5.12-dev, user report: backup should also work with the
+  solid red, hollow red and hollow white stars). One `wanted_state_get()` call per tick while this war has Wanted
+  backup armed (World API 1.11; UI fiber, cached in a per-tick snapshot used by the backup pass, the
+  keep-wanted-down check and telemetry; a war without Wanted backup armed never calls `wanted_state_get()` and
+  reads only `wanted_get()`, so Kerosene's heat watch is not started)
+  replaces `wanted_get()` as the trigger: the backup holds while `wanted > 0` (hollow white stars included),
+  `score > 0` (law wanted score: crime reported, police on the way) or `heat > 0` (solid and hollow red heat
+  stars), and adoption runs while that trigger is true instead of only while `wanted > 0`. While the records
+  are still being looked for (`heat == -1`, looking flag) an already open window is held for at most 8 s and
+  the normal 5 s end delay runs once the look resolves without heat; a lookup alone never opens a window. Hosts
+  without `wanted_state_get` fall back to `wanted_get() > 0` exactly as before. The war-start line adds the
+  state source, `backup: wanted state (...)` / `backup: over ... (wanted/heat state cleared ...)` include the
+  wanted/score/heat values, and the 5 s telemetry backup part becomes
+  `backup A wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when the war has no Wanted
+  backup armed, when `wanted_state_get` is missing or failed, and `heat` also when unsupported; `look` while
+  looking). Keep wanted down stays suppressed while the backup is armed; the 5 s end delay, the
+  6-cop cap, the role rules, partner orders and vehicle busters are unchanged.
+- Gendered vehicle, aircraft and boat crews (0.5.12-dev, user report: vehicle reinforcements did not match the
+  faction gender setting). The car wave, moving-war car pairs, aircraft wave, boat transport, parachute drop
+  and plane landing spawns now go through World API 1.12 `spawn_vehicle_crew_model` / `spawn_air_crew_model` /
+  `spawn_boat_crew_model` when the owning faction's Faction gender setting is Female only or Male only: the
+  crew model (driver and passengers together) is picked from that faction's already gender-filtered plan pool
+  and rotated per spawn, using the gender snapshotted for the war (`g_plans[slot].gender`, set at war start; a
+  mid-war Faction gender change takes effect next war) and the same sex test `filterModels` uses, and the
+  standalone police side uses the war's law plan snapshot pool. Mixed settings keep the category call; a Female
+  only / Male only faction whose pool has no usable crew model logs a rate-limited `crew: ...` warning and keeps
+  the category call; older Kerosene (no `spawn_*_crew_model`) keeps the category call everywhere. If an explicit
+  crew-model spawn fails with `BAD_ARG` or `ERROR` and produced no vehicle (for example the crew model did not
+  load in time), that spawn is retried once with the category call; when the category call then succeeds the
+  faction is marked crew-model-failed for the rest of the war (reset in startWar/addonInit) and later spawns go
+  straight to the category call, with a rate-limited `crew: faction F crew model could not be used (rc N); using
+  the category model` warning. `KEROSENE_LIMIT`, a negative crew count with a vehicle present and other codes are
+  never retried. This fallback path is build-validated only.
+- Vendored header re-pinned to `atatotata/Kerosene` `feat/wanted-state` @ `2a71bbc` (World API ABI 1.12,
+  minor 12: `wanted_state_get` plus the three `spawn_*_crew_model` calls, superset of the previous 1.9 header).
+  Version bumped 0.5.11-dev -> 0.5.12-dev. Validation is static/build only (build `/W4` clean, 3 exports), not
+  verified in-game.
+
+### Fixed
+
+- No-weapon fallback review fixes (0.5.11-dev fix carried in 0.5.12-dev):
+  - Finite ammo was bypassed while an empty episode was running: the `ped_ammo_get` `BAD_ARG` re-check in the
+    empty pass queued an arm check for any finite fighter not on the bat, including one Kerosene had stripped
+    mid-episode or one with a melee bat give pending, which could hand out fresh T0 guns and undo When Empty
+    Melee/Retreat/Resupply. The check now only runs for a fighter that has not reached the empty state yet
+    (`ammoEmptyAction == -1`, no melee bat pending or given, not on the bat), once per episode and then every
+    10 s while it is still marked unarmed (the re-check skips the deferral and is not counted again).
+  - The bat-only / unarmed flags were sticky: `meleeFallback` was set by the melee bat give and never cleared,
+    so a fighter stayed pinned to the Assault (CHASE) style, was skipped by the combat-style refresh and was
+    counted as no-gun in telemetry forever. Flags are now cleared when `ped_ammo_get` reads rounds again, when
+    a resupply result arrives, or when any arm step reports a real gun (`WPN_ARMED`); the style is refreshed
+    again and telemetry shows the current state. The melee bat give (`ARM_MELEE`) only sets the bat-only flag
+    (and the Assault pin) when the fighter actually holds the bat.
+  - `KEROSENE_PEDFLAG_ARMED` (`IS_PED_ARMED(ped, 2)`, unverified whether it means "gun") was read right after
+    `ped_arm_set`, whose collection give can land late, and its "no" marked the fighter unarmed, which made
+    `retargetAll` walk it into 6 m instead of shooting. A "yes" is still trusted, but "no" is only evidence
+    together with `ped_ammo_set`/`ped_ammo_get` answering `BAD_ARG` on the weapon in hand; dead/gone peds and
+    failed reads are unknown and change nothing; without `ped_ammo_get` nothing is marked and normal fight
+    orders stay. A positive "nothing in hand" verdict now queues a deferred re-verify on the worker about one
+    second later (`ARM_RECHECK`, held in the arm queue until due; the T0 give loadout is not retried when it
+    just ran) before the bat is handed out; the bat give failing leaves the fighter positively unarmed
+    (walk-to-target, falling back to `ped_fight` when the target position is unknown).
+  - The no-weapon summary counter counts arm episodes once, not every 10 s re-check; anti-air gunners and
+    vehicle busters that fall back to the Heavy set get the same re-verify / T0 / bat fallback (truce and wanted
+    cops still never enter the arm queue), and the README wording on that is corrected.
+- 0.5.12-dev combined-review fixes:
+  - `wanted_state_get()` was called every tick frame even when Wanted backup was not armed, starting Kerosene's
+    heat watch in unrelated wars. The per-tick refresh now calls it only while the war has Wanted backup armed
+    (one call per tick, still feeding the 1 Hz backup pass, the keep-wanted-down check and telemetry); otherwise
+    only `wanted_get()` is read and telemetry prints `score n/a` / `heat n/a`. `wanted_clear` suppression is
+    unchanged.
+  - An explicit crew-model spawn failure (for example the crew model not loading) could make every later spawn
+    of that faction fail for the whole war. The crew wrappers now retry once with the category call when a
+    `spawn_*_crew_model` call returns `BAD_ARG` or `ERROR` without producing a vehicle, and cache a per-faction
+    crew-model-failed flag for the rest of the war (reset in startWar and addonInit) when the category retry
+    succeeds; `KEROSENE_LIMIT` and other codes are returned unchanged.
+  - The crew model pick now reads the per-war gender snapshot (`g_plans[slot].gender`, including locals, which
+    did not record their snapshot before) instead of the live Faction gender setting, and keeps the
+    `filterModels` sex test; the standalone police side uses the law plan's snapshot pool.
+
+## [Unreleased] - 0.5.12-dev (performance line)
+
+### Changed
+
+- Polling performance pass (0.5.12-dev), behavior-preserving; no change to spawning, relations, truce/recruit logic,
+  waves or menus; no new World API calls (everything stays behind the existing `KEROSENE_API_HAS` gates), version
+  is now `0.5.12-dev`. Not verified in-game (static/build validation only).
+  - **Staggered fighter polling**: `pollFighters()` (0.5 s) no longer calls `ped_info` on every living fighter
+    every poll. Priority fighters are still refreshed every poll: in combat (`KEROSENE_PEDFLAG_IN_COMBAT` from
+    the last snapshot), pursuing, adopted/wanted cops, animals, anyone damaged or near a death within the last
+    `kPursuitIdle` (8 s) and the player's current opponents inside engage range. Idle/far fighters go
+    round-robin in 4 slices (`kPollIdleStride`): each is refreshed once every 4 polls (2 s) and about a quarter
+    of them are refreshed per poll. `Fighter` keeps the cached snapshot (`pos`, `inVehicle`, `hp`, `inCombat`,
+    `lastPolled`). Dead/gone detection for idle fighters and an idle fighter first entering combat can be up to
+    3 polls (~1.5 s) late; once a refresh sees damage, death or IN_COMBAT the fighter is priority again. All
+    caps (`g_maxTotal`, host `world_ped_limit()`) and combat decisions are unchanged.
+  - **Shared nearby snapshot**: `trucePass` (1 Hz, zone, `kTruceScanCap` 128), `adoptWantedPolice` (1 Hz, player,
+    `kBackupScanCap` 128), `recruitPass` (2 s, zone, cap 64) and `findPlayer` (3 m, cap 16) reuse one `peds_near`
+    snapshot per tick (one native scan plus one `ped_info` per returned handle at the widest radius due that tick;
+    each pass filters by its own radius/filter/cap locally) instead of one native scan plus per-handle `ped_info`
+    each. A snapshot taken around another centre is only reused when its disc covers the request and its cap did
+    not cut it short; otherwise the pass scans for itself as before.
+  - **Transport places rescan**: the rescan was already a `post_job` worker with a busy flag; it is now skipped
+    while no place-using transport kind (plane, drop, train, boat) is enabled and its throttle is raised from
+    2 s to 10 s (a new war still invalidates the cache and scans on the first tick). Results and semantics are
+    unchanged.
+
+## [Unreleased] - 0.5.11-dev
+
+### Added
+
+- Configurable host world-ped cap (0.5.11-dev): Ped War now reads Kerosene's active per-addon owned-ped cap
+  through the World API 1.9 getter `world_ped_limit` (feature-detected with `KEROSENE_API_HAS(api, world_ped_limit)`;
+  header ABI minor 9, final field at offset 1352 after `body_shape_copy_clear`). The getter is called every time
+  `worldPedLimit()` is needed (war start, the Safety > World ped cap info row, and every wave room/limit warning),
+  so the host setting applies immediately and no value is cached. The answer is accepted only within
+  `KEROSENE_WORLD_PEDS_MIN`..`KEROSENE_WORLD_PEDS_MAX` (8..512); a pre-init state, an out-of-range answer or an
+  invalid context (0) falls back to the compiled `KEROSENE_MAX_WORLD_PEDS` (48), as do older World API hosts
+  without the getter, so stock and older Kerosene still load and run safely. Host setting: Kerosene
+  Settings > Advanced > Addon Settings > Limits > Max World Peds (default 48, range 8..512, applied immediately).
+- Own **Max total peds** narrowed no more: range widened from 8..48 to `KEROSENE_WORLD_PEDS_MIN`..
+  `KEROSENE_WORLD_PEDS_MAX` (8..512) in `onMaxTotal`, the load path and the Safety menu row (step 4); default
+  stays 40 and saved values up to 512 now load instead of clamping to 48. `kPursuitRoster` is sized to
+  `KEROSENE_WORLD_PEDS_MAX` (was 64) so the pursuit scratch arrays cover the whole range. The effective cap
+  formula is unchanged: `g_effectiveCap > 0 ? g_effectiveCap : min(g_maxTotal, worldPedLimit())`, so with the
+  host default 48 nothing changes until Max World Peds is raised. Menu descriptions and logs now refer to the
+  live host limit (default 48); max alive, cars and other limits are unchanged.
+- Header re-vendored to ABI 1.9 from `atatotata/Kerosene` `feature/world-api-0.14.2` @
+  `aeb8e62e052597bde479a2e65f21faf7446920ac` (commit `aeb8e62`; `include/kerosene_addon.h` and
+  `include/VENDORED.md` refreshed with `tools/vendor-header.ps1`). README/INSTALL updated (ABI 1.9, 8..512,
+  host Max World Peds setting, fallback 48). Version bumped 0.5.10-dev -> 0.5.11-dev. Validation is static/build
+  only; not verified in-game. The 0.5.10-dev police-truce entries below are unchanged.
+
+### Fixed
+
+- Unarmed gang fighters now pursue and fight (0.5.11-dev, field report "when the gang faction NPCs are unarmed,
+  they do not pursue or fight"). Root cause: with Escalation off (or once every weapon-give hash was
+  blacklisted) arming fell back to the engine loadout (`ped_arm_set`), which in this game build can leave a
+  spawned ped with nothing in hand (`ped_ammo_set` on weapon 0 answers `KEROSENE_BAD_ARG`, "nothing in hand");
+  the game does not drive `TASK_COMBAT_PED` for a ped that holds no weapon, so the fighters stood still and
+  never closed in or fired. Every worker arm step now verifies its result: `armSpawnedFighter` (spawned
+  fighters), `armJob` (queued arm, ammo-cap and resupply items; the arm queue is pumped whenever
+  `ped_give_weapon` exists), the anti-air fallback set and the buster fallback set. A living ped with no weapon
+  in hand (finite `ped_ammo_set` answered `BAD_ARG`, or `ped_info` `KEROSENE_PEDFLAG_ARMED` clear when no
+  finite budget was applied) first gets the T0 give loadout through `ped_give_weapon` (which also starts finite
+  tracking when it lands) and, if that lands nothing either, the proven melee weapon (Baseball Bat
+  `0x29E48687`, equipped) so it fights on the normal retarget / pursuit orders, pinned to the Assault style
+  like the empty-fighter melee path. When even the bat give fails the fighter is marked unarmed and
+  `retargetAll` walks it to its target (`ped_go_to`) and orders the fight once within 6 m, so it is never left
+  standing. The finite-ammo empty pass queues the no-weapon check again when a finite fighter is found with
+  nothing in hand (`KEROSENE_BAD_ARG`): once, and every 10 s while it stays unarmed. Worker outcomes reach the
+  UI every tick (`applyAmmoResults` runs in `tickWar`, not only when Finite Ammo is on). Rate-limited logs:
+  `armed: no weapon in hand after <step>; trying the T0 give loadout`, `armed: fighter had no weapon in hand;
+  gave the melee fallback (baseball bat)`, `armed: fighter has no weapon in hand and the melee fallback give
+  failed rc R; it gets walk-to-target orders instead`, and `armed: N no-gun fighter(s) ordered to fight (M
+  melee fallback, U unarmed walking to target)`. The 5 s telemetry line adds `no-gun N melee M unarmed U` and
+  the war summary adds `armed: no weapon in hand after arming T time(s); melee fallback given G, failed F` when
+  an arm check found anything. The intentional anchor walks of When Empty Retreat / Resupply at anchor and the
+  Melee mode are unchanged; truce and wanted police are never armed or given the fallback. Version stays
+  0.5.11-dev; validation is static/build only, not verified in-game.
+
+## [Unreleased] - 0.5.10-dev
+
+### Added
+
+- Police truce in every formation (0.5.10-dev): the Police truce no longer skips wars with a law plan or with
+  fewer than two gang/local plans. Eligibility is now: toggle on, at least one partner faction (any war plan that
+  is not `FT_LAW`), `ped_adopt`/`ped_release` present and the holdout sides created; the skip line for the new
+  rule is `police truce: skipped this war (no gang or local factions)` (the old law-faction and two-gang skip
+  lines are gone). Partners are the gang/local war factions; a law war faction acts as police: its fighters are
+  never partners, never roll holdouts and stay on their faction side; during a truce they do not fight the truce
+  police (the police sides are neutral to each other). Relations and targeting (`relationLevelFor`,
+  `applyRelations`, `areEnemiesEx`, and every holdout-aware caller: `nearestEnemyFaction`, `nearestEnemyPed`,
+  `chooseTarget`, `pushFaction`, `pursuitPass`, `updateAntiAir`, `startTruce`, holdout rolls and `fighterSideFor`)
+  now use one partner-aware rule: during a truce partner mains are NEUTRAL to each other and to any partner
+  holdout, holdouts of different partners HATE each other where the partners are normally enemies (see the
+  review-fix bullet below for the allied-camp exception), and every partner main or holdout HATEs the truce
+  police side (`kPoliceFaction`) and every law war-faction side (`g_sides[planIdx]`); the police sides and
+  animals are HATE to everything. With no truce the matrix is exactly the formation's normal one (Gangs vs Police
+  keeps its same-camp NEUTRAL rule). A war with only one partner (e.g. two-faction Gangs vs Police, or Random
+  with one gang and a law faction) still arms and runs the truce (ambient unowned police are adopted as before;
+  war-owned law-faction peds are still excluded by `isWarOwnedHandle`), it just has no second partner main to
+  pause. Zero partners skips with the log line above. The truce start/over format strings no longer repeat the
+  `pedwar: ` prefix (`logf` already adds it). Police needed 1/2/4/6/8, holdout rolls, hysteresis, cooldown,
+  leave-zone release and release on end/stop are unchanged; player relations are unchanged. Still static
+  validation only (not verified in-game); header and VENDORED unchanged.
+- Police truce review fixes (0.5.10-dev): (1) while the truce is armed for the war (`g_warPoliceTruce`),
+  `recruitPass` no longer adopts ambient law peds into a law faction - they are tallied as `rLawTruce` (the
+  `recruit scan: ...` line adds `law left for truce N`, plus one `recruit scan: N law peds left for the police
+  truce` note per war) and left to `trucePass`, which counts and adopts them only as truce police; with the truce
+  off or the war ineligible for it law recruitment is unchanged, gang-vs-gang wars have no law faction and Wanted
+  backup keeps its own eligibility and adoption path; (2) holdouts of two different partner factions are enemies
+  only where those partners would normally be enemies: `areEnemiesEx` returns `holdA && holdB && !sameCamp(a, b)`
+  and `relationLevelFor` returns NEUTRAL when `sameCamp(aSlot, bSlot)`, so in the allied camp of a Gangs vs Police
+  war same-camp allied gangs' holdouts stay NEUTRAL to each other instead of fighting, while in Gangs and Random
+  distinct partners' holdouts still HATE each other and holdout-vs-main stays NEUTRAL; (3) during an active truce
+  the truce police pseudo-faction (`kPoliceFaction`) and every law war-faction side (`g_sides[planIdx]`) are
+  neutral to each other (`areEnemiesEx` returns `isPartnerFaction(other)` for a police-side pair, so law sides are
+  non-enemies; `relationLevelFor` returns NEUTRAL for non-partner slots vs `kPoliceFaction`), so law war-faction
+  fighters and adopted truce police no longer attack each other; both stay HATE with every partner main/holdout and
+  with animals, law war-faction sides stay HATE with each other, and the normal matrix (police HATE everywhere)
+  returns when the truce ends. Static validation only (not verified in-game).
+- "1 police" option for **Factions > Police needed** (0.5.10-dev): the list is now 1/2/4/6/8 ambient police
+  (`kPoliceNeededChoices` = {1, 2, 4, 6, 8}); the default stays 4 (index 2). With need 1 a single recognised
+  ambient law ped in the zone is enough to adopt and start the truce (`ambientCount >= g_warTruceNeed` and
+  `adopted >= g_warTruceNeed` both hold at 1; holdout rolls, the `police truce on (need 1, holdouts H%)` log line
+  and the 3 s end rule are unchanged). Saved settings note: `values.ini` stores the list index, so a
+  **Police needed** index saved by 0.5.9-dev or earlier now selects the next-lower count (0 -> 1, 1 -> 2, 2 -> 4,
+  3 -> 6; old index 0 = 2 now means 1). Accepted for this development build; no migration is attempted.
+  Static validation only (not verified in-game); header and VENDORED unchanged.
 
 ## [Unreleased] - 0.5.9-dev
 

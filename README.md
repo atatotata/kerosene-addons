@@ -6,7 +6,7 @@ Standalone addons for the [Kerosene](https://kerosene.gg) trainer for **GTA VI**
 
 | Addon | Folder | Version | What it does |
 | --- | --- | --- | --- |
-| **Ped War** | [`addons/pedwar`](addons/pedwar) | 0.5.9-dev | NPC faction war: spawns gangs, police, locals or animals as rival factions around the player and lets them fight, from skirmishes to escalating wars with vehicles. Needs the Kerosene World API fork. |
+| **Ped War** | [`addons/pedwar`](addons/pedwar) | 0.5.10-dev | NPC faction war: spawns gangs, police, locals or animals as rival factions around the player and lets them fight, from skirmishes to escalating wars with vehicles. Needs the Kerosene World API fork. |
 | **Bodyguards+** | [`addons/bodyguards-plus`](addons/bodyguards-plus) | 0.1.7 | Hires, tasks and persists a squad of bodyguards. Built against stock Kerosene (addon ABI 1.2, Kerosene 0.13.1 or later). |
 | **Map ESP** | [`addons/mapesp`](addons/mapesp) | 0.1.0 | Draws nearby loot, collectible, weapon, activity and other map markers on screen, mirrors them as minimap / pause-map blips and can auto-collect collectibles (Auto-Collect needs the World API fork). |
 | **Loot ESP** | [`addons/lootesp`](addons/lootesp) | 0.1.0 | Loot ESP overlay as a standalone addon. Locks to GTA VI build 1.0.2.1 (title build 1794606036). |
@@ -35,7 +35,7 @@ Requirements common to all seven addons: a Windows GTA VI install with Kerosene 
 
   | Addon | Folder | Branch in `main` | Version |
   | --- | --- | --- | --- |
-  | Ped War | `addons/pedwar` | `main` | 0.5.9-dev |
+  | Ped War | `addons/pedwar` | `main` | 0.5.10-dev |
   | Bodyguards+ | `addons/bodyguards-plus` | `master` | 0.1.7 (`fix/writhe-fault`, 0.1.8, is a branch only) |
   | Map ESP | `addons/mapesp` | `update/kerosene-0.14.2` | 0.1.0 |
   | Loot ESP | `addons/lootesp` | `update/kerosene-0.14.2` | 0.1.0 |
@@ -62,7 +62,7 @@ Releases are cut by pushing a tag named `<prefix>-v<version>` on a commit reacha
 
 | Tag prefix | Addon folder | Example |
 | --- | --- | --- |
-| `pedwar-v*` | `addons/pedwar` | `pedwar-v0.5.9-dev` |
+| `pedwar-v*` | `addons/pedwar` | `pedwar-v0.5.10-dev` |
 | `bodyguardsplus-v*` | `addons/bodyguards-plus` | `bodyguardsplus-v0.1.8` |
 | `mapesp-v*` | `addons/mapesp` | `mapesp-v0.1.0` |
 | `lootesp-v*` | `addons/lootesp` | `lootesp-v0.1.0` |

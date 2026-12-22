@@ -1,13 +1,31 @@
-PED WAR 0.5.9-dev  -  install guide
-===================================
+PED WAR 0.5.13-dev  -  install guide
+====================================
 
 Ped War is a free addon for Kerosene. It stages a faction war around the
 player: small gangs (or gangs vs police), vehicle, boat, parachute and plane
 reinforcements, escalation, pursuit and cover spawning, an optional police truce
-for gang-vs-gang wars, rolling moving-war skirmishes in Follow mode, an optional
+for every war formation, rolling moving-war skirmishes in Follow mode, an optional
 wanted backup that turns partner gangs (and vehicle busters) on the police that
 come for you while wanted (0.5.9-dev: SWAT, military and security models count as
-police too, and in-vehicle law peds count for the truce), all under
+police too, and in-vehicle law peds count for the truce; 0.5.10-dev: Police needed
+also offers 1 police, with the default still 4, and the Police truce works in every
+formation with a non-law faction, a law faction acting as police and not fighting the
+truce police while ambient law peds are left for the truce instead of recruited;
+0.5.11-dev: the owned world-ped cap is read from Kerosene's Max World Peds
+setting, default 48, range 8..512, through the World API 1.9 getter and Max
+total peds now ranges 8..512, default 40; 0.5.12-dev: wanted backup covers every
+wanted/heat star state - wanted stars, law wanted score and red heat stars -
+and vehicle, aircraft and boat crews follow the faction gender setting;
+0.5.13-dev: merges that feature line with the lower idle polling cost pass -
+staggered fighter polling, one shared nearby snapshot per tick and a 10 s
+transport-places rescan throttle - and a toggle-combination pass: Escalation
+off with Finite Ammo arms a Heavy-equivalent give loadout, aircraft and
+anti-air run only when the war's Max tier is 3 or more, the Police truce
+reserves ped slots for its police, Wanted backup works in any formation with
+a partner (never adopting in the Target role), tier upgrades do not
+refill finite ammo and are paced, empty-hand repairs give the current
+tier's weapons, wanted cops get a small slot reserve, and a failed boat
+pick falls back to one other enabled transport), all under
 Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
@@ -20,12 +38,15 @@ REQUIREMENTS
 
 - The LarpCity GTA VI emulator (or a compatible build) with ViceHook installed.
   Kerosene runs on ViceHook.
-- Kerosene with the World API: the custom World API fork (fork addon ABI 1.6),
+- Kerosene with the World API: the custom World API fork (fork addon ABI 1.9),
   rebased on upstream Kerosene 0.14.2-alpha. Stock Kerosene 0.14.2-alpha has no
   World API fields. On older World API builds (API 1.2/1.3 without the World
   API calls) the Finite Ammo / Ammo per Fighter / When Empty rows show as
   unavailable ("Needs Kerosene with ped_ammo_set (ABI 1.3)") and ammo stays
-  infinite.
+  infinite. 0.5.11-dev reads the host's Max World Peds setting (Kerosene
+  Settings > Advanced > Addon Settings > Limits, default 48, range 8..512)
+  through world_ped_limit (World API 1.9); on older World API builds without
+  that getter the world-ped cap falls back to the compiled 48.
 - Ped War itself needs no ViceHook SDK or extra DLLs: addon .asi files talk to
   Kerosene's addon API table.
 
@@ -37,7 +58,7 @@ the World API requirement stub row and the addon stays inert.
 WHICH ZIP
 ---------
 
-The zip names below are from the last release (0.5.5). The 0.5.9-dev version this
+The zip names below are from the last release (0.5.5). The 0.5.13-dev version this
 guide is shipped with is a development build, not a release, and has no zip names
 of its own yet.
 
@@ -47,7 +68,7 @@ PedWar-0.5.5.zip
 
 PedWar-0.5.5-with-Kerosene-WorldAPI.zip
     Ped War plus a ready-to-drop Kerosene build: Kerosene.asi and its Kerosene\
-    data folder, built from the custom Kerosene World API fork (fork ABI 1.6,
+    data folder, built from the custom Kerosene World API fork (fork ABI 1.9,
     rebased on upstream 0.14.2-alpha, MIT).
     Pick this for a fresh install or when your Kerosene does not have the
     World API yet.
@@ -123,6 +144,10 @@ TROUBLESHOOTING
   action log. Ped War writes every event through Kerosene's log with the
   "pedwar:" prefix; filter ViceHook.log for "pedwar:" and attach those lines to
   a bug report.
+- A wave is skipped or the log says "capped by Kerosene limit N" / KEROSENE_LIMIT:
+  the host's world-ped cap (Max World Peds, default 48) or the vehicle cap was
+  reached. Raise Max World Peds under Kerosene Settings > Advanced > Addon
+  Settings > Limits (range 8..512) or lower Max total peds / Max cars alive.
 - Trains are disabled (since 0.5.4). The game build can fault on a spawned train, so
   the saved toggle is ignored, the menu row reads "Trains (disabled: unsafe)",
   and no train spawn or speed call is made.
@@ -134,5 +159,5 @@ LICENCES
 Ped War: MIT (see LICENSE).
 Bundled Kerosene: MIT (see LICENSE-Kerosene). Kerosene is
 Copyright (c) the Kerosene contributors, upstream https://github.com/ACDevkit/Kerosene.
-Ped War's bundled Kerosene is built from the custom World API fork (fork ABI 1.6,
+Ped War's bundled Kerosene is built from the custom World API fork (fork ABI 1.9,
 rebased on upstream 0.14.2-alpha); it is not an official Kerosene build.
