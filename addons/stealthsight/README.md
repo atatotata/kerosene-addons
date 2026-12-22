@@ -14,7 +14,8 @@ see its target each frame, within a small per-frame budget:
 - the game's own line-of-sight check first (`HAS_ENTITY_CLEAR_LOS_TO_ENTITY`);
 - if the game says clear, up to three shape-test rays (head, chest, pelvis) give a cover fraction;
 - distance (against the ped's own seeing range, floored at 40 m), night, and the average of the previous
-  and next weather types reduce the score further.
+  and next weather types reduce the score further. None of these penalties has a lower limit: past its
+  seeing range, or with every ray blocked, a ped's score is 0.
 
 The score scales the ped's accuracy down (never below 1, never above the ped's own original). If another mod
 changes the ped's accuracy while we hold it, we adopt their value as the new original; on restore we leave
@@ -41,8 +42,8 @@ changes its look-around step while it can see you.
 "Lights at night" (under General, off by default) needs "Weather and night" on. At night, a target's spot
 counts as lit when it is near lamps, near vehicle headlights, indoors, or just after a shot was fired.
 Light only eases the night part of the score toward no night penalty: it never makes a target easier to see
-than in daylight, weather still applies in full, and no other penalty is floored, capped or softened. With
-the option off, the scores are exactly the same as before. It is an estimate: lamp state and headlights are
+than in daylight, weather still applies in full, and no penalty is floored, capped or softened. With
+the option off, light changes nothing. It is an estimate: lamp state and headlights are
 assumed to be on, and no game function reads the actual light level. Lamps are recognised by their model,
 so the lamp lists, radii and thresholds (in `src/lamps.cpp` and `src/lights.cpp`) are untested guesses.
 
@@ -71,8 +72,8 @@ Everything about tuning is a guess so far. The constants are named in one block 
 deliberately conservative because ray cost is unmeasured:
 
 - ray endpoints (eye at origin+0.7 m; head/chest/pelvis at +0.7/+0.35/0.0 m over a mid-body origin) were
-  only validated against `losEnt` in about 94% of 2001 probe samples; the game's own LOS answer always wins
-  over the rays, and a small cover floor is kept when all rays are blocked but the game says clear;
+  only validated against `losEnt` in about 94% of 2001 probe samples; the game's own LOS answer alone
+  decides whether you are hidden; rays that are all blocked while the game says clear give the full aim penalty;
 - the crouch read in the probe was 1 in every row, so stance is not used at all;
 - weather/night factors, the seeing-range distance falloff, and the lowered fire rate (50, restored to an
   assumed 100 — there is no getter) have never been measured against the game;

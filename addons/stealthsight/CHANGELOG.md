@@ -9,11 +9,14 @@ Not tested in the game yet: this build has only been compiled, not run.
   score under 0.25 by default; 0.05 to 0.9). Only calm peds within "Calm radius" of you are affected (40 m by
   default; 10 to 80). While such a ped ignores you, it also ignores other things around it; that is a known
   side effect of how it works and it is untested. This is experimental.
+- Aim penalties have no lower limits any more. Distance used to stop at 35%, cover at 15% and the whole score
+  at 2%; now a ped at the edge of its seeing range, or with all of its sight rays blocked, gets the full
+  penalty and should almost never hit. This changes fights that already used "Accuracy follows sight".
 - New "Lights at night" toggle under General, off by default and needing "Weather and night" on. At night,
   when a target is near lamps, near headlights, indoors or has just fired, the target counts as lit and the
   night part of the sight score is eased toward no penalty. It never makes sight better than in daylight,
-  weather still applies in full, and no other aim penalty was floored, capped or softened. With it off the
-  scores are exactly what they were in 0.1.1. It is an estimate only: lamp state and headlights are assumed
+  weather still applies in full, and no aim penalty is floored, capped or softened. With it off, light
+  changes nothing. It is an estimate only: lamp state and headlights are assumed
   on, and no game function reads the actual light level. Lamp models, radii and thresholds are untested
   guesses named in `src/lamps.cpp` and `src/lights.cpp`.
 - Both halves are hooked in: the tick order is core, lights, player, pairs, calm, core. When only calm peds
