@@ -703,13 +703,19 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   only reads Kerosene's ammo tracker, so "in hand empty, hash tracked with rounds" counts as unconfirmed, not
   armed: the worker re-equips that same gun with `ped_give_weapon(hash, ammo 0, equip)` (Kerosene hands out a
   single round for 0 and does not change the tracked count). The give answers OK once the ped owns the gun,
-  even when the equip failed, so it only counts as armed once weapon 0 reads in hand. Attempts are bounded
-  (a few tries, one re-equip pass per ~2 s; the attempt count persists across arm steps until the gun is
-  confirmed in hand or replaced); if it still is not in hand the normal current-tier repair runs carrying the
-  remaining rounds over instead of a fresh budget. The finite cap never re-sets an already tracked gun to the
-  full budget (a holstered-then-drawn gun is not refilled), and a read-only armed verdict no longer wipes the
-  remembered hash, so the next holster is not treated as a fresh repair. A tracked count of 0 still goes to
-  When Empty.
+  even when the equip failed, so it only counts as armed once weapon 0 reads in hand (the re-equip hands back
+  one real round outside the tracker). If it still is not in hand the normal current-tier repair runs carrying
+  the remaining rounds over instead of a fresh budget. Every automatic repair (tracked-gun re-equip/carry-over,
+  or an untracked empty-handed fighter) is a budgeted repair episode decided on the UI side: exponential
+  back-off between episodes (10 s, 20 s, 40 s, ..., capped) and a hard cap of three episodes per fighter; after
+  that no more guns are given to that fighter - at most one bat attempt, logged once. The budget resets only
+  when the periodic read confirms weapon 0 in hand with rounds again, never because a give answered OK. New
+  spawns, a real Resupply and tier upgrades are not repairs and are neither blocked nor budgeted. The finite
+  cap never re-sets an already tracked gun to the full budget (a holstered-then-drawn gun is not refilled), and
+  a read-only armed verdict no longer wipes the remembered hash, so the next holster is not treated as a fresh
+  repair. A tracked count of 0 (dry tracked gun with nothing in hand) still goes to When Empty in every mode
+  (Melee, Retreat, Resupply). A `ped_ammo_get(weapon 0)` answer of UNSUPPORTED counts as armed as before; a
+  rate-limited diagnostic line notes when that happens without the ped's armed flag so a game log can settle it.
 
 ## Police truce
 
@@ -1115,9 +1121,12 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   `pedwar: escalation upgrade: queued N fighters for tier T (re-arming N at a time, 0.5 s apart; new spawns,
   resupply and no-weapon repairs go first)` when existing fighters are upgraded (0.5.13-dev: paced, coalesced).
   The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun; unconfirmed
-  tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it (confirmed in hand, no rounds
-  added)` (rate limited) or `tracked gun H could not be re-equipped after N attempt(s); repairing to the
-  <loadout> give loadout with R round(s) kept`.
+  tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it (confirmed in hand; the give hands
+  back one round outside the tracker)` (rate limited) or `tracked gun H could not be re-equipped; repairing to
+  the <loadout> give loadout with R round(s) kept`; exhausting a fighter's repair budget logs once
+  `fighter F still has no weapon in hand after 3 repair episode(s); stopping automatic gun gives (one melee
+  attempt at most)` (warning), and the UNSUPPORTED weapon-0 read above logs once per ~10 s
+  `weapon 0 read is UNSUPPORTED for a fighter without the ARMED flag (...); treating it as armed`.
 - Aircraft (0.3.0): one line per spawn (`pedwar: air N (<model>, faction f) spawned at d m, alt a m`), a
   `pedwar: air N lost (...)` line when one is removed (0.5.3: one line per aircraft; `lost (shot down)` when AA
   gunners were assigned and it was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately),

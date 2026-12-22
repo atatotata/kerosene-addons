@@ -124,13 +124,23 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
       hash read the hash first and never re-set an existing tracker entry to the full budget (a holstered-then-
       drawn gun is not refilled); a read-only armed verdict no longer wipes `gunHash` (only a give loadout
       replaces it). A re-equip counts as armed only once weapon 0 reads in hand (the give answers OK on a
-      failed equip), reports the distinct verdict `WPN_RE_EQUIP` that keeps the no-weapon spacing, and its
-      attempt count persists on the fighter (one re-equip pass per ~2 s) until the gun is confirmed or replaced.
+      failed equip) and hands back one real round outside the tracker.
       Escalation-off arm steps with a tracked hash run the same unconfirmed re-equip/carry-over path before the
       Heavy-equivalent give. Each arm item is checked against its own war epoch and results/deferred rechecks
       are stamped with it; upgrade kept/re-armed counts are reported only by final verdicts (including deferred
       rechecks); the buster Heavy fallback reports its new gun hash; the per-adoption recruit room check no
       longer subtracts the cleanup count twice.
+    - **Final review pass (build-validated only, not verified in-game)**: a dry tracked gun (tracked count 0,
+      nothing in hand) again reaches When Empty in every mode - the unconfirmed repair path is now resolved
+      before the not-OK branch in the empty pass. Automatic no-weapon repairs are budgeted per fighter on the
+      UI side (`maybeQueueRepair`): exponential back-off between episodes (10 s, 20 s, 40 s, capped) and a hard
+      cap of three episodes, after which no more guns are given (one bat attempt at most, logged once); the
+      budget resets only when the periodic read confirms weapon 0 in hand with rounds. The earlier
+      `reequipTries`/`WPN_RE_EQUIP` deferral state is removed (one re-equip attempt per repair episode, no
+      worker-side retry loop). A weapon-0 UNSUPPORTED read still counts as armed; a rate-limited diagnostic
+      line now records it when the ped lacks the armed flag. Upgrade recheck finding the old gun in hand counts
+      as kept; deferred rechecks with no war epoch are dropped instead of being stamped with the next war;
+      re-equip log text corrected (one real round is handed back).
 
 ## [Unreleased] - 0.5.12-dev (wanted-all line)
 

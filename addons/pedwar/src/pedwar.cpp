@@ -356,16 +356,16 @@ int ammoMeleeTries = 0;            // bat give attempts queued this empty episod
     // armed" read never sets either flag (unknown, normal fight orders stay).
     bool meleeFallback = false;
     bool unarmed = false;
-    double noWeaponAt = -1e9;          // last time the empty pass queued a no-weapon check for this fighter
     // 0.5.13 (A): hash of the primary gun the last give loadout handed this fighter (0 = unknown). The finite
     // tracker can be read by hash while the gun is holstered (ped_ammo_get with an explicit hash), so a ped that
     // merely put its gun away is not mistaken for an empty-handed one.
     uint32_t gunHash = 0;
-    // 0.5.13 review M3: a give can answer OK while the equip fails, so a re-equip is only "armed" once weapon 0
-    // reads in hand. The attempt count persists across arm items and resets only when the gun is confirmed in hand
-    // or replaced; the cooldown spaces re-equip checks so no untracked round is added every pass.
-    int reequipTries = 0;
-    double reequipCooldownUntil = 0.0;
+    // 0.5.13 final review M-B: repair budget for automatic no-weapon gun handouts (maybeQueueRepair): episodes
+    // used, earliest time the next episode may be queued (exponential back-off), and the stop flag set when the
+    // episode cap is reached. Reset only when the periodic read finds weapon 0 in hand with rounds again.
+    int repairEpisodes = 0;
+    double repairNextAt = 0.0;
+    bool repairExhausted = false;
 };
 
 std::vector<Fighter> g_fighters;
@@ -1002,7 +1002,6 @@ struct ArmItem {
     bool giveTried = false;
     bool recheckTick = false;
     bool keepRounds = false;  // 0.5.13 L2: tier-rise upgrade item; a finite fighter still holding a tracked gun is left as is
-    int reequipTries = 0;     // 0.5.13 review H1: bounded "tracked gun not in hand" re-equip attempts so far
     double notBefore = 0.0;
     uint32_t gunHash = 0;  // 0.5.13 (A): the fighter's last known primary hash (0 = unknown), for hash reads
     unsigned epoch = 0;    // 0.5.13 review low: war the item was created for (0 = fill from the job / queue pump)
@@ -1015,8 +1014,7 @@ enum {
     WPN_ARMED = 1,         // a real gun (finite cap in hand, ped_ammo_get OK, or the armed flag says yes)
     WPN_MELEE = 2,         // the melee fallback (baseball bat) was given: bat-only fighter, pinned Assault
     WPN_UNKNOWN = 3,       // dead, gone or a failed read: change nothing
-    WPN_RECHECK = 4,       // deferred: a re-verify is queued, nothing to report yet
-    WPN_RE_EQUIP = 5       // 0.5.13 review M3: re-equip attempted but weapon 0 still empty: keep spacing, not armed
+    WPN_RECHECK = 4        // deferred: a re-verify is queued, nothing to report yet
 };
 // 0.5.12 review: short re-verify before the bat is handed out (the engine loadout collection may land late).
 constexpr double kWeaponRecheckDelay = 1.0;
@@ -1327,10 +1325,11 @@ enum {
     AMMO_WARN_FALLBACK_FAIL = 4,  // 0.5.12: that bat give failed too (fighter stays unarmed)
     AMMO_WARN_NOWEAPON = 5,       // 0.5.12: arm check found no weapon in hand
     AMMO_WARN_FIGHTS = 6,         // 0.5.12: no-gun fighters ordered to fight this retarget pass
-    AMMO_WARN_COUNT = 7
+    AMMO_WARN_UNSUPPORTED = 7,    // 0.5.13 final review M-C: weapon 0 read UNSUPPORTED without the ARMED flag
+    AMMO_WARN_COUNT = 8
 };
 std::mutex g_ammoWarnMutex;
-double g_ammoWarnAt[AMMO_WARN_COUNT] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
+double g_ammoWarnAt[AMMO_WARN_COUNT] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
 bool ammoWarnDue(int reason) {
     if (reason < 0 || reason >= AMMO_WARN_COUNT) return false;
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1399,21 +1398,18 @@ struct AmmoJobResult {
     uint32_t gunHash = 0;  // 0.5.13 (A): hash of the primary gun a give loadout landed (0 = none / not checked)
     unsigned epoch = 0;    // 0.5.13 review low: war the result belongs to; a result from another war is dropped
     int upgradeOutcome = 0;  // 0.5.13 review M2: tier-rise upgrade item: 1 kept the old gun, 2 re-armed, 3 dropped
-    // 0.5.13 re-review M1/M3: true when a give loadout ran and r.gunHash is the authoritative new hash (even 0);
-    // false keeps the fighter's existing gunHash (a read-only armed verdict must not wipe it). reequipTries = attempts
-    // a re-equip has made for this gun (persisted on the fighter until the gun is confirmed in hand or replaced).
+    // 0.5.13 re-review M1: true when a give loadout ran and r.gunHash is the authoritative new hash (even 0);
+    // false keeps the fighter's existing gunHash (a read-only armed verdict must not wipe it).
     bool gunHashGiven = false;
-    int reequipTries = 0;
 };
 std::vector<AmmoJobResult> g_ammoJobResults;
 std::mutex g_ammoResultMutex;
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
-                    int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
-                    int reequipTries = 0) {
+                    int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false) {
     if (!g_api || !g_live) return;
     std::lock_guard<std::mutex> lock(g_ammoResultMutex);
     g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc, weapon, gunHash, epochStamp ? epochStamp : g_warEpoch.load(),
-                                             upgradeOutcome, gunHashGiven, reequipTries});
+                                             upgradeOutcome, gunHashGiven});
 }
 // Worker job: untrack a released adopted recruit (default ammo back), then hand the ped back to the game. Both steps
 // must run in that order on the worker: ped_ammo_set is worker-only and needs the ped still owned.
@@ -1608,7 +1604,18 @@ int workerWeaponState(KeroHandle ped, int32_t ammoRc, uint32_t gunHash = 0) {
     if (!hasAmmoGet()) return (ammoRc == KEROSENE_BAD_ARG && tracked < 0) ? WW_NONE : WW_UNKNOWN;
     int32_t total = 0;
     const int32_t rc = g_api->ped_ammo_get(g_api->context, ped, 0u, &total);
-    if (rc == KEROSENE_OK || rc == KEROSENE_UNSUPPORTED) return WW_ARMED;  // something in hand (tracked or not)
+    if (rc == KEROSENE_OK) return WW_ARMED;  // a gun in hand with a tracker entry
+    if (rc == KEROSENE_UNSUPPORTED) {
+        // 0.5.13 final review M-C: the host answers UNSUPPORTED when the weapon in hand has no tracker entry.
+        // That can be an untracked gun or the unarmed hash (fists); the ARMED flag above already read "no", so
+        // the existing API cannot tell them apart. Keep counting it as armed, and leave one rate-limited line
+        // so the next game log can settle which case actually happens (no guessing either way).
+        if (ammoWarnDue(AMMO_WARN_UNSUPPORTED))
+            logLine(KEROSENE_LOG_INFO,
+                    "armed: weapon 0 read is UNSUPPORTED for a fighter without the ARMED flag (in-hand weapon "
+                    "untracked, or the unarmed hash); treating it as armed");
+        return WW_ARMED;
+    }
     if (rc == KEROSENE_BAD_ARG) {  // heldWeapon() found nothing in hand: positive evidence
         if (tracked > 0) return WW_UNCONFIRMED;
         if (tracked == 0) return WW_UNKNOWN;  // tracked dry gun, empty-handed: When Empty handling owns it
@@ -1641,7 +1648,6 @@ int32_t giveMeleeFallback(KeroHandle ped) {
 // code (ker-wantedstate addons.cpp api_ped_give_weapon -> giveWeaponItemAmmo) turns ammo 0 into a 1-item give
 // (ammo > 0 ? ammo : 1), so this hands back the same gun with a single round and equips it; it never touches
 // Kerosene's pedammo tracker, so the tracked count (and the finite cap) stay exactly as they were.
-const int kMaxReequipTries = 2;
 int32_t reequipTrackedGun(KeroHandle ped, uint32_t gunHash) {
     if (!g_api || !gunHash || !hasGiveWeapon()) return KEROSENE_UNSUPPORTED;
     return g_api->ped_give_weapon(g_api->context, ped, gunHash, 0, 1);
@@ -1693,17 +1699,18 @@ int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bo
 void pushArmItem(const ArmItem& item);  // defined with the arm-queue helpers below (UI or worker fiber, mutex-guarded)
 // Worker fiber: defer the verdict once - queue an ARM_RECHECK item for about a second later (the engine
 // loadout collection may land late, so the bat is not handed out on the first look). True when queued.
-// 0.5.13 review H1: gunHash / reequipTries ride along so a tracked-but-holstered gun is re-equipped later.
-bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHash = 0, int reequipTries = 0,
-                        unsigned epoch = 0, bool upgrade = false) {
+// 0.5.13 review H1: gunHash rides along so a tracked-but-holstered gun is re-equipped later.
+// 0.5.13 final review low: a deferral without a war epoch is dropped rather than stamped with the next war's.
+bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHash = 0, unsigned epoch = 0,
+                        bool upgrade = false) {
     if (!hasGiveWeapon()) return false;  // no fallback to hand out: nothing to wait for
+    if (epoch == 0) return false;        // late deferral from no war: drop it
     ArmItem it;
     it.h = ped;
     it.type = type;
     it.kind = ARM_RECHECK;
     it.giveTried = giveTried;
     it.gunHash = gunHash;
-    it.reequipTries = reequipTries;
     it.epoch = epoch;
     it.keepRounds = upgrade;  // 0.5.13 re-review low: an upgrade recheck still reports a final kept/re-armed outcome
     it.notBefore = steadyNowSeconds() + kWeaponRecheckDelay;
@@ -1711,39 +1718,35 @@ bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHa
     return true;
 }
 
-// Worker fiber (H1): the tracker still holds rounds for gunHash but the ped has nothing in hand. Try the bounded
-// re-equip first (no ammo added, tracked count untouched); after kMaxReequipTries failures (or at once when
-// allowDefer is false) repair to the current-tier give loadout carrying the remaining rounds over, with the bat
-// only as the last resort. Returns a WPN_* code.
-int resolveUnconfirmed(KeroHandle ped, int type, const char* why, uint32_t gunHash, int reequipTries, bool allowDefer,
-                       bool countSeen, uint32_t* gunHashOut = nullptr, unsigned epoch = 0, bool upgrade = false) {
-    // 0.5.13 re-review M3: the give answers OK once the ped owns the gun, even when the equip failed, so a
-    // re-equip only counts as armed when weapon 0 then reads in hand (OK or UNSUPPORTED). Until then the
-    // attempts stay bounded (reequipTries rides along on the item and is persisted on the fighter by the UI)
-    // and the verdict WPN_RE_EQUIP leaves the no-weapon spacing untouched.
+// Worker fiber (H1): the tracker still holds rounds for gunHash but the ped has nothing in hand. One re-equip
+// attempt (the give hands back the same gun with a single real round, equip; it never touches the tracker); the
+// give answers OK once the ped owns the gun even when the equip failed, so it only counts as armed when weapon 0
+// then reads in hand. Otherwise repair to the current-tier give loadout carrying the remaining rounds over, with
+// the bat only as the last resort. How often a fighter gets here is budgeted on the UI side (maybeQueueRepair:
+// exponential back-off, hard episode cap), not by per-item retry state. Returns a WPN_* code.
+int resolveUnconfirmed(KeroHandle ped, int type, const char* why, uint32_t gunHash, bool countSeen,
+                       uint32_t* gunHashOut = nullptr) {
     if (gunHash && reequipTrackedGun(ped, gunHash) == KEROSENE_OK) {
         int32_t inhand = 0;
         const int32_t hrc =
             hasAmmoGet() ? g_api->ped_ammo_get(g_api->context, ped, 0u, &inhand) : KEROSENE_UNSUPPORTED;
-        if (hrc == KEROSENE_OK || hrc == KEROSENE_UNSUPPORTED) {
+        if (hrc == KEROSENE_OK) {
             if (gunHashOut) *gunHashOut = gunHash;
             if (ammoWarnDue(AMMO_WARN_NOWEAPON))
                 logf(KEROSENE_LOG_INFO,
-                     "armed: tracked gun %08X was not in hand; re-equipped it (confirmed in hand, no rounds added)",
+                     "armed: tracked gun %08X was not in hand; re-equipped it (confirmed in hand; the give hands "
+                     "back one round outside the tracker)",
                      gunHash);
             return WPN_ARMED;
         }
     }
-    if (allowDefer && gunHash && hasGiveWeapon() && reequipTries + 1 < kMaxReequipTries &&
-        deferWeaponRecheck(ped, type, false, gunHash, reequipTries + 1, epoch, upgrade))
-        return WPN_RE_EQUIP;
     int32_t remaining = 0;
     if (gunHash && hasAmmoGet()) g_api->ped_ammo_get(g_api->context, ped, gunHash, &remaining);
     if (ammoWarnDue(AMMO_WARN_NOWEAPON))
         logf(KEROSENE_LOG_INFO,
-             "armed: tracked gun %08X could not be re-equipped after %d attempt(s); repairing to the %s give loadout "
-             "with %d round(s) kept",
-             gunHash, reequipTries + 1, fallbackGiveName(fallbackGiveTier()), std::max(0, remaining));
+             "armed: tracked gun %08X could not be re-equipped; repairing to the %s give loadout with %d round(s) "
+             "kept",
+             gunHash, fallbackGiveName(fallbackGiveTier()), std::max(0, remaining));
     return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, remaining > 0 ? remaining : -1);
 }
 
@@ -1758,13 +1761,12 @@ int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why
     if (st == WW_UNKNOWN) return WPN_UNKNOWN;
     if (st == WW_UNCONFIRMED) {
         // H1: wait out the short grace period first (the give may have landed, or the ped holstered the gun for
-        // climbing/driving); the recheck attempts the bounded re-equip, then the carry-over repair.
-        if (deferAllowed && gunHash && hasGiveWeapon() &&
-            deferWeaponRecheck(ped, type, false, gunHash, 0, epoch, upgrade))
-            return WPN_RE_EQUIP;
-        return resolveUnconfirmed(ped, type, why, gunHash, 0, false, countSeen, gunHashOut, epoch, upgrade);
+        // climbing/driving); the recheck re-equips the tracked gun once, then runs the carry-over repair.
+        if (deferAllowed && gunHash && hasGiveWeapon() && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade))
+            return WPN_RECHECK;
+        return resolveUnconfirmed(ped, type, why, gunHash, countSeen, gunHashOut);
     }
-    if (deferAllowed && deferWeaponRecheck(ped, type, false, gunHash, 0, epoch, upgrade)) return WPN_RECHECK;
+    if (deferAllowed && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade)) return WPN_RECHECK;
     return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, -1);
 }
 
@@ -1798,7 +1800,7 @@ int armHeavyGive(KeroHandle ped, int type, const char* why, uint32_t* gunHashOut
     const int st = workerWeaponState(ped, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED);
     if (st == WW_ARMED) return WPN_ARMED;
     if (st == WW_UNKNOWN) return WPN_UNKNOWN;
-    if (deferWeaponRecheck(ped, type, true)) return WPN_RECHECK;
+    if (deferWeaponRecheck(ped, type, true, 0, g_warEpoch.load())) return WPN_RECHECK;
     return noWeaponFallback(ped, type, why, false, true, gunHashOut);
 }
 
@@ -1826,7 +1828,7 @@ int armSpawnedFighter(KeroHandle ped, int type, uint32_t* gunHashOut = nullptr) 
             const int st = workerWeaponState(ped, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED);
             if (st == WW_ARMED) return WPN_ARMED;
             if (st == WW_UNKNOWN) return WPN_UNKNOWN;
-            if (deferWeaponRecheck(ped, type, true)) return WPN_RECHECK;
+            if (deferWeaponRecheck(ped, type, true, 0, g_warEpoch.load())) return WPN_RECHECK;
             return noWeaponFallback(ped, type, "tier loadout", false, true, gunHashOut);
         }
         return armEngineLoadout(ped, type, armSetForTier(tier), "tier set", gunHashOut);
@@ -1877,15 +1879,13 @@ void pushArmItem(const ArmItem& item) {
 // the worker item also verifies the ped really holds a weapon (short re-verify, T0 give loadout, then the melee
 // bat fallback). recheckTick = the periodic 10 s re-check of a fighter already marked unarmed: it skips the
 // deferral and is not counted in the no-weapon summary counter again.
-void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false, uint32_t gunHash = 0,
-                   int reequipTries = 0) {
+void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false, uint32_t gunHash = 0) {
     ArmItem it;
     it.h = ped;
     it.type = type;
     it.kind = ARM_AMMO_ONLY;
     it.recheckTick = recheckTick;
     it.gunHash = gunHash;
-    it.reequipTries = reequipTries;
     pushArmItem(it);
 }
 // Resupply at a retreat anchor: re-give the loadout (ped_give_weapon), then set the finite budget again.
@@ -1913,8 +1913,38 @@ void clearNoGunFlags(Fighter& f) {
     const bool had = f.meleeFallback || f.unarmed;
     f.meleeFallback = false;
     f.unarmed = false;
-    f.noWeaponAt = -1e9;  // a later empty episode starts its own re-check clock
     if (had) g_styleDirty = true;
+}
+
+// 0.5.13 final review M-B: every automatic no-weapon repair (tracked-gun unconfirmed re-equip/carry-over, an
+// untracked empty-handed fighter) is queued through here on the UI fiber and budgeted per fighter: exponential
+// back-off between repair episodes (10 s, 20 s, 40 s ... capped) and a hard cap of kRepairMaxEpisodes episodes.
+// Once the cap is spent no more guns are given: at most one bat attempt, logged once. The budget is reset only
+// when the periodic read in ammoEmptyPass confirms weapon 0 in hand with rounds again (never by a give answering
+// OK). New-spawn arming, a real Resupply and tier upgrades are not repairs and bypass this.
+const int kRepairMaxEpisodes = 3;
+const double kRepairBackoffBase = 10.0;
+const double kRepairBackoffMax = 120.0;
+void maybeQueueRepair(Fighter& f) {
+    if (!hasGiveWeapon() || f.repairExhausted) return;
+    if (g_elapsed < f.repairNextAt) return;
+    if (f.repairEpisodes >= kRepairMaxEpisodes) {
+        f.repairExhausted = true;
+        logf(KEROSENE_LOG_WARNING,
+             "armed: fighter %d still has no weapon in hand after %d repair episode(s); stopping automatic gun gives "
+             "(one melee attempt at most)",
+             int(f.faction), f.repairEpisodes);
+        if (!f.ammoMeleePending && !f.ammoMeleeGiven && !f.meleeFallback) {
+            queueMeleeGive(f.h, false);
+            f.ammoMeleePending = true;
+            f.ammoMeleeTries = kAmmoMeleeTries;  // no bat retry: one attempt at most
+        }
+        return;
+    }
+    ++f.repairEpisodes;
+    const int shift = std::min(f.repairEpisodes - 1, 4);
+    f.repairNextAt = g_elapsed + std::min(kRepairBackoffMax, kRepairBackoffBase * double(1 << shift));
+    queueAmmoOnly(f.h, f.type, f.unarmed, f.gunHash);
 }
 
 // UI fiber: drain the worker's melee/resupply/no-weapon outcomes into the fighters (clears pending flags, counts
@@ -1974,24 +2004,16 @@ void applyAmmoResults() {
         // WPN_NOT_CHECKED: leave the flags as they are.
         if (r.weapon == WPN_ARMED) {
             clearNoGunFlags(f);
-            f.reequipTries = 0;  // 0.5.13 re-review M3: the gun is confirmed in hand (or replaced): attempts reset
             if (r.gunHashGiven || r.gunHash) f.gunHash = r.gunHash;
-        } else if (r.weapon == WPN_RE_EQUIP) {
-            // 0.5.13 re-review M3: a re-equip was attempted but weapon 0 still reads empty: keep the no-weapon
-            // spacing (noWeaponAt untouched) and persist the attempt count so the bound survives across items.
-            if (r.reequipTries > f.reequipTries) f.reequipTries = r.reequipTries;
         } else if (r.weapon == WPN_MELEE) {
             f.meleeFallback = true;
             f.unarmed = false;
-            f.noWeaponAt = -1e9;
             f.gunHash = 0;  // bat only: no gun to read by hash any more
-            f.reequipTries = 0;
             g_api->ped_combat_style(g_api->context, f.h, KEROSENE_COMBAT_CHASE);
         } else if (r.weapon == WPN_UNARMED) {
             f.meleeFallback = false;
             f.unarmed = true;
             f.gunHash = 0;
-            f.reequipTries = 0;
         }
     }
 }
@@ -2038,8 +2060,16 @@ void ammoEmptyPass() {
                 f.ammoMeleeRetry = false;
                 f.ammoMeleeTries = 0;
             }
+            // 0.5.13 final review M-B: a confirmed gun in hand again resets the repair budget (only this periodic
+            // read does that, never a give answering OK).
+            f.repairEpisodes = 0;
+            f.repairNextAt = 0.0;
+            f.repairExhausted = false;
             continue;
         }
+        // 0.5.13 final review M-A: a dry tracked gun (tracked rounds 0, nothing in hand) is a normal When Empty
+        // case for every mode; a tracked gun with rounds left is the unconfirmed repair path; untracked too.
+        if (rc == KEROSENE_BAD_ARG && trackedRounds == 0) rc = KEROSENE_OK;
         if (rc != KEROSENE_OK) {
             // Unknown: UNSUPPORTED = untracked/released, BAD_ARG = nothing in hand. Never treated as empty. The one
             // follow-up is the single retry of a failed melee bat give: the fighter may be holding fists by now.
@@ -2055,28 +2085,17 @@ void ammoEmptyPass() {
             // / Resupply behaviour - queueing an arm check there could hand it fresh T0 guns and undo that. One
             // check per empty episode, then one re-check every 10 s while it is still marked unarmed (the re-check
             // skips the deferral and is not counted again in the summary).
-            if (rc == KEROSENE_BAD_ARG && hasGiveWeapon() && f.ammoEmptyAction == -1 && !f.ammoMeleePending &&
-                !f.ammoMeleeGiven && !f.meleeFallback && g_elapsed - f.noWeaponAt >= 10.0 &&
-                g_elapsed >= f.reequipCooldownUntil) {
-                f.noWeaponAt = g_elapsed;
-                f.reequipCooldownUntil = g_elapsed + 2.0;  // 0.5.13 re-review M3: at most one re-equip pass per ~2 s
-                queueAmmoOnly(f.h, f.type, f.unarmed, f.gunHash, f.reequipTries);
-            }
+            // 0.5.13 final review M-B: nothing in hand with the fighter never having reached the empty state (tracked
+            // gun unconfirmed, or untracked): one budgeted repair episode (exponential back-off, hard cap, then one
+            // bat attempt at most). A fighter Kerosene stripped mid-episode or holding the bat / its re-given
+            // sidearm keeps its When Empty Melee / Retreat / Resupply behaviour.
+            if (rc == KEROSENE_BAD_ARG && f.ammoEmptyAction == -1 && !f.ammoMeleePending && !f.ammoMeleeGiven &&
+                !f.meleeFallback)
+                maybeQueueRepair(f);
             continue;
         }
-        // 0.5.13 review H1: nothing in hand, tracker rounds > 0 for the hash this fighter was given: unconfirmed.
-        // Queue the same no-weapon check (it carries gunHash so the worker re-equips that gun, bounded, without
-        // adding ammo, or repairs to the current tier carrying the remaining rounds); never clear or refill here.
-        if (trackedRounds > 0) {
-            if (hasGiveWeapon() && f.ammoEmptyAction == -1 && !f.ammoMeleePending && !f.ammoMeleeGiven &&
-                !f.meleeFallback && g_elapsed - f.noWeaponAt >= 10.0 && g_elapsed >= f.reequipCooldownUntil) {
-                f.noWeaponAt = g_elapsed;
-                f.reequipCooldownUntil = g_elapsed + 2.0;  // 0.5.13 re-review M3: one re-equip pass per ~2 s
-                queueAmmoOnly(f.h, f.type, f.unarmed, f.gunHash, f.reequipTries);
-            }
-            continue;
-        }
-        if (trackedRounds == 0) rc = KEROSENE_OK;  // tracked gun is dry: fall through to the When Empty handling
+        // rc == OK here: a dry gun in hand, or a tracked dry gun with nothing in hand (converted above). Both fall
+        // through to the When Empty handling (Melee, Retreat or Resupply).
         // ---- estimate at 0 rounds ----------------------------------------------------------------------
         const KeroVec3 home = g_anchor[f.faction];
         const float toAnchor = dist3(f.pos, home);
@@ -2236,8 +2255,7 @@ void armJob(void* user) {
                         if (st == WW_ARMED) w = WPN_ARMED;
                         else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                         else if (st == WW_UNCONFIRMED)
-                            w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, it.reequipTries, true, false,
-                                                   &gh, itemEpoch);
+                            w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, false, &gh);
                         else if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
                             gaveRan = true;
                             w = armHeavyGive(it.h, it.type, "arm set", &gh);  // 0.5.13 H1: Heavy-equivalent, not T0
@@ -2253,8 +2271,7 @@ void armJob(void* user) {
                         else if (rc == KEROSENE_BAD_ARG) {
                             const int st = it.gunHash ? workerWeaponState(it.h, rc, it.gunHash) : WW_NONE;
                             if (st == WW_UNCONFIRMED)
-                                w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, it.reequipTries, true, true,
-                                                       &gh, itemEpoch);
+                                w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, true, &gh);
                             else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                             else {
                                 gaveRan = true;
@@ -2265,8 +2282,7 @@ void armJob(void* user) {
                         w = ensureWorkerWeapon(it.h, it.type, ammoRc, "arm set", true, true, &gh, it.gunHash, itemEpoch);
                     }
                     const bool hashGiven = gaveRan && (w == WPN_ARMED || w == WPN_MELEE || w == WPN_UNARMED);
-                    postAmmoResult(it.h, ARM_AMMO_ONLY, rc, w, gh, 0, itemEpoch, hashGiven,
-                                   w == WPN_RE_EQUIP ? it.reequipTries + 1 : it.reequipTries);
+                    postAmmoResult(it.h, ARM_AMMO_ONLY, rc, w, gh, 0, itemEpoch, hashGiven);
                 } else if (it.kind == ARM_RECHECK) {
                     // 0.5.12 review: the short re-verify (~1 s after the arm step found nothing in hand). The
                     // engine loadout collection may have landed meanwhile. A real gun → armed; still nothing →
@@ -2279,20 +2295,18 @@ void armJob(void* user) {
                     if (st == WW_ARMED) w = WPN_ARMED;
                     else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                     else if (st == WW_UNCONFIRMED)
-                        w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, it.reequipTries, true, true, &gh,
-                                               itemEpoch, it.keepRounds);
+                        w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, true, &gh);
                     else w = noWeaponFallback(it.h, it.type, "arm set", !it.giveTried, true, &gh);  // 0.5.13 A: war tier
                     // 0.5.13 re-review low: an upgrade recheck reports its kept / re-armed / dropped outcome only
                     // when final (kept = the same tracked gun confirmed in hand, re-armed = a new gun hash).
                     int outcome = 0;
                     if (it.keepRounds) {
-                        if (w == WPN_RECHECK || w == WPN_RE_EQUIP) outcome = 0;
-                        else if (w == WPN_ARMED) outcome = (gh != 0 && gh == it.gunHash) ? 1 : 2;
+                        if (w == WPN_RECHECK) outcome = 0;
+                        else if (w == WPN_ARMED) outcome = (gh == 0 || gh == it.gunHash) ? 1 : 2;  // gh 0: old gun in hand
                         else outcome = 3;
                     }
                     const bool hashGiven = w == WPN_ARMED && gh != 0 && gh != it.gunHash;
-                    postAmmoResult(it.h, ARM_RECHECK, rc, w, gh, outcome, itemEpoch, hashGiven,
-                                   w == WPN_RE_EQUIP ? it.reequipTries + 1 : it.reequipTries);
+                    postAmmoResult(it.h, ARM_RECHECK, rc, w, gh, outcome, itemEpoch, hashGiven);
                 } else if (it.kind == ARM_MELEE) {
                     // 0.5.5 melee: Kerosene stripped the empty primary. Give the proven bat (not equipped: the game
                     // falls back to the sidearm), then, once per fighter (type 1), re-give and equip the T0 sidearm
@@ -2349,8 +2363,7 @@ void armJob(void* user) {
                         w = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "resupply", false,
                                                 false, &gh, it.gunHash, itemEpoch);
                     }
-                    postAmmoResult(it.h, ARM_RESUPPLY, rc, w, gh, 0, itemEpoch, gaveRan && w != WPN_UNKNOWN,
-                                   0);
+                    postAmmoResult(it.h, ARM_RESUPPLY, rc, w, gh, 0, itemEpoch, gaveRan && w != WPN_UNKNOWN);
                 } else {
                     // 0.5.12: plain arm. Escalation + ped_give_weapon: tier loadout, verified (a gun that landed
                     // counts as armed; otherwise the T0 give loadout was already tried, so the short re-verify and
@@ -2378,13 +2391,10 @@ void armJob(void* user) {
                                 if (tracked > 0) {
                                     // 0.5.13 re-review low/M3: only a final verdict is counted (kept = the same
                                     // tracked gun confirmed in hand); a deferred recheck counts when it finishes.
-                                    const int w = resolveUnconfirmed(it.h, it.type, "upgrade", it.gunHash,
-                                                                     it.reequipTries, true, true, &gh, itemEpoch, true);
-                                    const int outcome = (w == WPN_RECHECK || w == WPN_RE_EQUIP) ? 0
-                                                      : (w == WPN_ARMED ? 1 : 3);
+                                    const int w = resolveUnconfirmed(it.h, it.type, "upgrade", it.gunHash, true, &gh);
+                                    const int outcome = (w == WPN_RECHECK) ? 0 : (w == WPN_ARMED ? 1 : 3);
                                     const uint32_t outHash = (w == WPN_ARMED && gh != it.gunHash) ? gh : 0;
-                                    postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, w, outHash, outcome, itemEpoch, false,
-                                                   w == WPN_RE_EQUIP ? it.reequipTries + 1 : it.reequipTries);
+                                    postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, w, outHash, outcome, itemEpoch, false);
                                 } else {
                                     postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_UNKNOWN, 0, 3, itemEpoch);
                                 }
@@ -2410,10 +2420,9 @@ void armJob(void* user) {
                             else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                             else if (st == WW_UNCONFIRMED) {
                                 // 0.5.13 review H1: defer to the recheck, which re-equips or carries rounds over.
-                                w = deferWeaponRecheck(it.h, it.type, true, it.gunHash, 0, itemEpoch, upgrade) ? WPN_RECHECK
-                                    : resolveUnconfirmed(it.h, it.type, "arm", it.gunHash, 0, false, true, &gh,
-                                                         itemEpoch, upgrade);
-                            } else if (deferWeaponRecheck(it.h, it.type, true, it.gunHash, 0, itemEpoch, upgrade)) {
+                                w = deferWeaponRecheck(it.h, it.type, true, it.gunHash, itemEpoch, upgrade) ? WPN_RECHECK
+                                    : resolveUnconfirmed(it.h, it.type, "arm", it.gunHash, true, &gh);
+                            } else if (deferWeaponRecheck(it.h, it.type, true, it.gunHash, itemEpoch, upgrade)) {
                                 w = WPN_RECHECK;
                             } else w = noWeaponFallback(it.h, it.type, "arm", false, true, &gh);
                         }
@@ -2428,9 +2437,8 @@ void armJob(void* user) {
                                                it.gunHash, itemEpoch, upgrade);
                     }
                     // 0.5.13 re-review low: only a final verdict counts (a deferred recheck reports when it ends).
-                    const int outcome = !upgrade ? 0 : ((w == WPN_RECHECK || w == WPN_RE_EQUIP) ? 0 : (w == WPN_ARMED ? 2 : 3));
-                    postAmmoResult(it.h, ARM_ARM, rc, w, gh, outcome, itemEpoch, gaveRan && w != WPN_UNKNOWN,
-                                   w == WPN_RE_EQUIP ? it.reequipTries + 1 : it.reequipTries);
+                    const int outcome = !upgrade ? 0 : (w == WPN_RECHECK ? 0 : (w == WPN_ARMED ? 2 : 3));
+                    postAmmoResult(it.h, ARM_ARM, rc, w, gh, outcome, itemEpoch, gaveRan && w != WPN_UNKNOWN);
                 }
             }
     // 0.5.13 review low: only the job that owns the busy flag clears it (a stale-war job never clears a new job).
@@ -9859,7 +9867,6 @@ void backupOrderPass() {
                 for (Fighter& f : g_fighters) {
                     if (!f.despawned && sameHandle(f.h, gs.first)) {
                         f.gunHash = gs.second;  // the tracker entry for this buster now holds this hash (0 = none)
-                        f.reequipTries = 0;     // the gun was replaced: re-equip attempts start over
                         break;
                     }
                 }
