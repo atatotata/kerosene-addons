@@ -309,6 +309,10 @@ struct Fighter {
     float hp = 0.f;
     KeroVec3 pos{};
     bool inVehicle = false;    // read from ped_info each poll
+    // 0.5.12 staggered polling: IN_COMBAT from the last ped_info snapshot (priority polling) and the g_elapsed
+    // stamp of the last refresh.
+    bool inCombat = false;
+    double lastPolled = -1e9;
     double lastActivity = 0.0; // last HP drop or nearby death: 8 s idle detection for pursuit (0.2.3)
     bool pursuing = false;     // ordered to close the distance this pursuit tick; stalemate push skips these
     int spawnPosIndex = -1;    // slot in g_usedSpawnPositions, so a dead ped's old point stops blocking a spawn
@@ -411,6 +415,7 @@ KeroHandle g_player = KEROSENE_HANDLE_NONE;
 bool g_havePlayer = false;
 
 double g_pollTimer = 0.0, g_retargetTimer = 0.0, g_animalTimer = 0.0, g_wantedTimer = 0.0;
+unsigned g_pollCycle = 0;  // 0.5.12: pollFighters() call counter, picks the round-robin slice of idle fighters
 double g_waveTimer = 0.0, g_stalemateTimer = 0.0, g_zoneTimer = 0.0;
 // 0.5.0 ambient recruit state (functions live near tickWar).
 int g_recruitsAdopted = 0, g_recruitsReleased = 0, g_recruitsDied = 0;
@@ -468,6 +473,7 @@ double g_truceScanWarnAt = -1e9;     // 0.5.9: 10 s rate limiter for the ambient
 constexpr double kBackupEndDelay = 5.0;       // seconds wanted must stay 0 before the backup ends
 constexpr int kBackupMaxCops = 6;             // most live wanted cops at once (ped-cap room permitting)
 constexpr int kBackupScanCap = 128;           // peds_near cap for the law scan around the player
+constexpr int kTruceScanCap = 128;            // peds_near cap for the 1 Hz ambient-law scan around the zone (0.5.12: moved up for the shared snapshot)
 constexpr double kBackupOrderInterval = 2.0;  // seconds between partner order passes
 constexpr int kBackupOrderBudget = 14;        // most ped_fight orders per order pass
 constexpr int kBusterFragAmmo = 4;
@@ -4106,8 +4112,20 @@ void invalidateTransportPlaces() {
     g_trPlacesScanEpoch = 0;
 }
 
+// 0.5.12: true when any transport kind actually reads the places cache (airports for plane/drop waves, stations
+// for trains, marinas for boats); with all of them off the cache is never consulted, so no rescan is needed.
+bool transportsUsePlaces() {
+    return g_trPlaneWaves || g_trDropWaves || g_trTrainWaves || g_trBoatWaves;
+}
+
 void maybeRefreshTransportPlaces() {
     publishTransportPlaces();
+    // 0.5.12: the places rescan already runs as a post_job worker (with the g_trPlacesBusy flag) and is only
+    // needed when a transport kind that reads places (plane/drop/train/boat) is enabled; the throttle is raised
+    // from 2 s to 10 s so a moving zone cannot queue a rescan every few seconds. A new war still invalidates the
+    // cache and scans on the first tick. Results and semantics (airports/stations/marinas within their radii) are
+    // unchanged.
+    if (!transportsUsePlaces()) return;
     if (!hasPlacesApi()) {
         g_trPlaces.valid = false;
         return;
@@ -4122,7 +4140,7 @@ void maybeRefreshTransportPlaces() {
         return;
     }
     if (!needScan) return;
-    if (g_elapsed - g_trPlacesScanAt < 2.0) return;  // throttle rescans
+    if (g_elapsed - g_trPlacesScanAt < 10.0) return;  // 0.5.12: throttle rescans (was 2 s)
     g_trPlacesScanAt = g_elapsed;
     TransportPlacesCtx* ctx = new TransportPlacesCtx;
     ctx->centre = g_zoneCentre;
@@ -6213,6 +6231,7 @@ void startWar() {
     g_deaths = 0;
     g_elapsed = 0.0;
     g_pollTimer = 0.0;
+    g_pollCycle = 0;
     g_retargetTimer = 0.0;
     g_animalTimer = 0.0;
     g_wantedTimer = 0.0;
@@ -6754,19 +6773,83 @@ void refreshStartLabel() {
         g_api->item_set_label(g_api->context, g_startItem, g_warActive ? "Stop War" : "Start War");
 }
 
+// ---- 0.5.12 shared nearby snapshot -------------------------------------------------------------------------
+// trucePass (1 Hz, zone), wantedPass/adoptWantedPolice (1 Hz, player), recruitPass (2 s, zone) and findPlayer
+// (3 m, player) all used their own peds_near scan (and then their own ped_info per handle) in the same UI tick.
+// One snapshot per tick now holds the widest requested disc: one peds_near call plus one ped_info per returned
+// handle, and each feature filters the cached info by its own radius/filter/cap locally. The native call keeps
+// the exact peds_near semantics (caller cap; results nearest to the scan centre first), and a caller with a
+// smaller radius/cap takes the first `cap` entries of the cached list inside its radius, which is the same
+// list a direct call would have returned when the centre matches. A snapshot around another centre is only
+// reused while its disc contains the requested disc and it was not cut short by its cap.
+constexpr int kNearSnapMax = 128;  // largest scan cap any caller asks for (kTruceScanCap == kBackupScanCap)
+static_assert(kTruceScanCap <= kNearSnapMax && kBackupScanCap <= kNearSnapMax, "near snapshot cap is too small");
+struct NearSnapEntry {
+    KeroHandle h = KEROSENE_HANDLE_NONE;
+    bool infoOk = false;
+    KeroPedInfoV1 info{};
+};
+struct NearSnapshot {
+    bool valid = false;
+    KeroVec3 centre{};
+    float radius = 0.f;
+    int cap = 0;
+    int count = 0;
+    NearSnapEntry entries[kNearSnapMax];
+};
+NearSnapshot g_nearSnap;
+
+// Start of a UI tick: drop the previous tick's snapshot so the next scan is fresh.
+void beginNearCycle() { g_nearSnap.valid = false; }
+
+// Returns the cycle's snapshot for (centre, radius, cap), taking a fresh native scan when the cached one does not
+// cover the request.
+const NearSnapshot* nearSnapshot(const KeroVec3& centre, float radius, int cap) {
+    cap = clampInt(cap, 0, kNearSnapMax);
+    if (g_nearSnap.valid) {
+        const float centreGap = dist3(g_nearSnap.centre, centre);
+        const bool sameCentre = centreGap <= 0.01f;
+        const bool covered = sameCentre ? (g_nearSnap.radius >= radius)
+                                        : (g_nearSnap.count < g_nearSnap.cap &&
+                                           centreGap + radius <= g_nearSnap.radius + 0.01f);
+        if (covered && g_nearSnap.cap >= cap) return &g_nearSnap;
+    }
+    NearSnapshot& s = g_nearSnap;
+    s.valid = true;
+    s.centre = centre;
+    s.radius = radius;
+    s.cap = cap;
+    KeroHandle list[kNearSnapMax] = {};
+    const uint32_t n = cap > 0 ? g_api->peds_near(g_api->context, centre, radius, list, uint32_t(cap)) : 0;
+    s.count = clampInt(int(n), 0, cap);
+    for (int i = 0; i < s.count; ++i) {
+        s.entries[i].h = list[i];
+        s.entries[i].infoOk = false;
+        if (!handleValid(list[i])) continue;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, list[i], &info) != KEROSENE_OK) continue;
+        s.entries[i].info = info;
+        s.entries[i].infoOk = true;
+    }
+    return &s;
+}
+
 bool findPlayer(KeroHandle* out) {
     if (!g_world || !out) return false;
     KeroVec3 at{};
     if (g_api->player_pos(g_api->context, &at) != KEROSENE_OK) return false;
-    KeroHandle list[16];
-    const uint32_t n = g_api->peds_near(g_api->context, at, 3.f, list, 16);
-    for (uint32_t i = 0; i < n; ++i) {
-        KeroPedInfoV1 info{};
-        info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, list[i], &info) != KEROSENE_OK) continue;
-        if (info.alive != 1) continue;  // a corpse still nearby is not the player (crash guard)
-        if (info.flags & KEROSENE_PEDFLAG_PLAYER) {
-            *out = list[i];
+    // 0.5.12: share the tick's nearby snapshot (3 m, cap 16 preserved, order irrelevant here).
+    const NearSnapshot* snap = nearSnapshot(at, 3.f, 16);
+    int seen = 0;
+    for (int i = 0; i < snap->count && seen < 16; ++i) {
+        const NearSnapEntry& e = snap->entries[i];
+        if (!e.infoOk) continue;
+        if (dist3(e.info.pos, at) > 3.f + 0.01f) continue;
+        ++seen;
+        if (e.info.alive != 1) continue;  // a corpse still nearby is not the player (crash guard)
+        if (e.info.flags & KEROSENE_PEDFLAG_PLAYER) {
+            *out = e.h;
             return true;
         }
     }
@@ -6867,67 +6950,100 @@ void freeSpawnSlot(const Fighter& f) {
     if (size_t(f.spawnPosIndex) < g_usedSpawnAlive.size()) g_usedSpawnAlive[size_t(f.spawnPosIndex)] = 0;
 }
 
-void pollFighters() {
-    for (Fighter& f : g_fighters) {
-        if (!f.alive || f.despawned) continue;  // never call ped_info on a ped we already know is dead
-        KeroPedInfoV1 info{};
-        info.size = sizeof info;
-        const int32_t rc = g_api->ped_info(g_api->context, f.h, &info);
-        if (rc == KEROSENE_BAD_HANDLE) {
-            // Kerosene 0.12 @ 630b9e2: api_ped_info returns BAD_HANDLE only when entity::exists(p) is false or the
-            // handle is not a ped. A dead-but-existing ped still returns KEROSENE_OK with info.alive == 0 (its
-            // identity is kept), and pruneWorldPeds() drops vanished handles before the next cap check. So the
-            // handle is already gone/untracked: do not hand it to despawnCorpses(), which could despawn a reused
-            // handle. Release recruits through their normal path, then free our bookkeeping slot now.
-            if (f.alive) {
-                if (f.wantedCop) {
-                    // Adopted wanted cop: hand the (gone) handle back to Kerosene's release path, never despawn.
-                    releaseWantedCop(f, "lost", true);
-                } else if (f.truceCop) {
-                    // Adopted truce police: hand the (gone) handle back to Kerosene's release path, never despawn.
-                    releaseTruceCop(f, "lost", true);
-                } else if (f.recruit && !f.despawned) {
-                    // Keep the handle: releaseRecruit calls ped_release, which drops the adopted ped from
-                    // Kerosene's adopted list (skipping it leaked adopted slots too). A gone adopted ped is not
-                    // despawned; releaseRecruit skips ped_release when the handle no longer exists.
-                    releaseRecruit(f, "lost", true);
-                }
-                f.alive = false;
-                f.hp = 0.f;
-                f.deadSince = g_elapsed;
-                f.despawned = true;  // Kerosene prunes the gone handle; no later despawn of a possibly reused handle
-                recordDeath(f.faction);
-                markCombatActivityNear(f.pos);
-                removeBlip(f);
-                freeSpawnSlot(f);
+// 0.5.12 staggered polling: a full ped_info refresh for every living fighter every poll (0.5 s) was the addon's
+// largest per-tick native cost at high world-ped caps. Priority fighters are still refreshed every poll:
+// in combat (KEROSENE_PEDFLAG_IN_COMBAT from the last snapshot), pursuing, adopted/wanted cops and animals,
+// recently damaged or near a death (lastActivity within kPursuitIdle), or a player opponent inside engage range.
+// All other (idle/far) fighters go round-robin in kPollIdleStride slices: each one is refreshed once every
+// kPollIdleStride polls (2 s at stride 4), and every poll touches about 1/kPollIdleStride of them. A dead/gone
+// idle fighter or an idle fighter that enters combat can therefore be noticed up to (kPollIdleStride - 1) polls
+// (~1.5 s) late; the moment a refresh sees damage, death or IN_COMBAT the fighter is priority again. The
+// snapshot fields (pos, inVehicle, hp, lastActivity, alive) keep their meaning; nothing else changes.
+constexpr int kPollIdleStride = 4;
+
+bool pollPriority(const Fighter& f, const KeroVec3& playerPos, bool havePlayerPos) {
+    if (f.inCombat || f.pursuing) return true;
+    if (f.animal || f.truceCop || f.wantedCop) return true;
+    if (g_elapsed - f.lastActivity < kPursuitIdle) return true;  // recently damaged / engaged near a death
+    if (havePlayerPos && wantsPlayer(f.faction) && dist3(f.pos, playerPos) <= float(g_engageRange))
+        return true;  // one of the player's current opponents
+    return false;
+}
+
+void pollFighter(Fighter& f) {
+    KeroPedInfoV1 info{};
+    info.size = sizeof info;
+    const int32_t rc = g_api->ped_info(g_api->context, f.h, &info);
+    f.lastPolled = g_elapsed;
+    if (rc == KEROSENE_BAD_HANDLE) {
+        // Kerosene 0.12 @ 630b9e2: api_ped_info returns BAD_HANDLE only when entity::exists(p) is false or the
+        // handle is not a ped. A dead-but-existing ped still returns KEROSENE_OK with info.alive == 0 (its
+        // identity is kept), and pruneWorldPeds() drops vanished handles before the next cap check. So the
+        // handle is already gone/untracked: do not hand it to despawnCorpses(), which could despawn a reused
+        // handle. Release recruits through their normal path, then free our bookkeeping slot now.
+        f.inCombat = false;
+        if (f.alive) {
+            if (f.wantedCop) {
+                // Adopted wanted cop: hand the (gone) handle back to Kerosene's release path, never despawn.
+                releaseWantedCop(f, "lost", true);
+            } else if (f.truceCop) {
+                // Adopted truce police: hand the (gone) handle back to Kerosene's release path, never despawn.
+                releaseTruceCop(f, "lost", true);
+            } else if (f.recruit && !f.despawned) {
+                // Keep the handle: releaseRecruit calls ped_release, which drops the adopted ped from
+                // Kerosene's adopted list (skipping it leaked adopted slots too). A gone adopted ped is not
+                // despawned; releaseRecruit skips ped_release when the handle no longer exists.
+                releaseRecruit(f, "lost", true);
             }
-            continue;
-        }
-        if (rc != KEROSENE_OK) continue;
-        f.pos = info.pos;
-        f.inVehicle = info.in_vehicle != 0;
-        if (f.alive && float(info.health) < f.hp - 0.5f) f.lastActivity = g_elapsed;
-        f.hp = float(info.health);
-        if (f.alive && !info.alive) {
             f.alive = false;
             f.hp = 0.f;
             f.deadSince = g_elapsed;
-            if (f.wantedCop) {
-                // Adopted wanted cops are never despawned: hand them back to the game on death too.
-                releaseWantedCop(f, "died", true);
-            } else if (f.truceCop) {
-                // Adopted truce police are never despawned: hand them back to the game on death too.
-                releaseTruceCop(f, "died", true);
-            } else if (f.recruit) {
-                // Adopted peds are never despawned: hand them back on death too. A death counts as died only,
-                // not also as a release (0.5.2).
-                releaseRecruit(f, "died", true);
-            }
+            f.despawned = true;  // Kerosene prunes the gone handle; no later despawn of a possibly reused handle
             recordDeath(f.faction);
             markCombatActivityNear(f.pos);
             removeBlip(f);
             freeSpawnSlot(f);
         }
+        return;
+    }
+    if (rc != KEROSENE_OK) return;
+    f.pos = info.pos;
+    f.inVehicle = info.in_vehicle != 0;
+    f.inCombat = (info.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
+    if (f.alive && float(info.health) < f.hp - 0.5f) f.lastActivity = g_elapsed;
+    f.hp = float(info.health);
+    if (f.alive && !info.alive) {
+        f.alive = false;
+        f.inCombat = false;
+        f.hp = 0.f;
+        f.deadSince = g_elapsed;
+        if (f.wantedCop) {
+            // Adopted wanted cops are never despawned: hand them back to the game on death too.
+            releaseWantedCop(f, "died", true);
+        } else if (f.truceCop) {
+            // Adopted truce police are never despawned: hand them back to the game on death too.
+            releaseTruceCop(f, "died", true);
+        } else if (f.recruit) {
+            // Adopted peds are never despawned: hand them back on death too. A death counts as died only,
+            // not also as a release (0.5.2).
+            releaseRecruit(f, "died", true);
+        }
+        recordDeath(f.faction);
+        markCombatActivityNear(f.pos);
+        removeBlip(f);
+        freeSpawnSlot(f);
+    }
+}
+
+void pollFighters() {
+    KeroVec3 playerPos{};
+    const bool havePlayerPos = g_api->player_pos(g_api->context, &playerPos) == KEROSENE_OK;
+    const size_t slice = size_t(g_pollCycle++ % unsigned(kPollIdleStride));
+    for (size_t i = 0; i < g_fighters.size(); ++i) {
+        Fighter& f = g_fighters[i];
+        if (!f.alive || f.despawned) continue;  // never call ped_info on a ped we already know is dead
+        if (!pollPriority(f, playerPos, havePlayerPos) && ((i + slice) % size_t(kPollIdleStride)) != 0) continue;
+        pollFighter(f);
     }
 }
 
@@ -7963,18 +8079,31 @@ void stopTruce(const char* why) {
 // truce open; ambient peds that ped_adopt refuses (another addon's ped, the player's group) or that do not fit
 // the active world-ped cap (KEROSENE_LIMIT) do not block the end, since releasing the truce cannot free a slot for
 // them either.
-constexpr int kTruceScanCap = 128;
 void trucePass(double sinceLast) {
     if (!g_warActive || !g_warPoliceTruce || !g_api || !hasAdopt()) return;
+    // 0.5.12: the tick's shared nearby snapshot (zone centre, g_radius, kTruceScanCap); filter to g_radius
+    // locally when the snapshot was taken at a wider radius.
+    const NearSnapshot* snap = nearSnapshot(g_zoneCentre, float(g_radius), kTruceScanCap);
+    const bool wider = snap->radius > float(g_radius) + 0.01f;
     KeroHandle near[kTruceScanCap] = {};
-    const int found = int(g_api->peds_near(g_api->context, g_zoneCentre, float(g_radius), near, kTruceScanCap));
+    const NearSnapEntry* nearEntry[kTruceScanCap] = {};
+    int found = 0;
+    for (int i = 0; i < snap->count && found < kTruceScanCap; ++i) {
+        const NearSnapEntry& e = snap->entries[i];
+        // No position to prove an info-failed ped is outside the zone: keep it (the ambient loop skips it, the
+        // truce-cop zone check stays conservative).
+        if (wider && e.infoOk && dist3(e.info.pos, g_zoneCentre) > float(g_radius)) continue;
+        near[found] = e.h;
+        nearEntry[found] = &e;
+        ++found;
+    }
     KeroHandle ambient[kTruceScanCap] = {};
     int ambientCount = 0, onFoot = 0, inVeh = 0;
     for (int i = 0; i < found && ambientCount < kTruceScanCap; ++i) {
         if (!handleValid(near[i]) || isWarOwnedHandle(near[i])) continue;
-        KeroPedInfoV1 info{};
-        info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, near[i], &info) != KEROSENE_OK) continue;
+        const NearSnapEntry& e = *nearEntry[i];
+        if (!e.infoOk) continue;
+        const KeroPedInfoV1& info = e.info;
         if (info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
         if (!isLawPed(info)) continue;
@@ -8166,15 +8295,18 @@ KeroHandle chooseWantedCopInRadius(const Fighter& f, const KeroVec3& playerAt, f
 // Adopt ambient law peds around the player as wanted cops (on foot AND in vehicles: a pursuing cop car is the
 // point). Stops at `want`, the ped cap (KEROSENE_LIMIT) or the end of the scan.
 int adoptWantedPolice(const KeroVec3& at, int want) {
-    KeroHandle near[kBackupScanCap] = {};
-    const int found = int(g_api->peds_near(g_api->context, at, float(g_warBackupRadius), near, kBackupScanCap));
+    // 0.5.12: the tick's shared nearby snapshot around the player (g_warBackupRadius, kBackupScanCap); filter to
+    // the backup radius locally when the snapshot was taken at a wider radius.
+    const NearSnapshot* snap = nearSnapshot(at, float(g_warBackupRadius), kBackupScanCap);
+    const bool wider = snap->radius > float(g_warBackupRadius) + 0.01f;
     int adopted = 0, failed = 0, inCars = 0;
-    for (int i = 0; i < found && adopted < want; ++i) {
-        const KeroHandle h = near[i];
+    for (int i = 0; i < snap->count && adopted < want; ++i) {
+        const NearSnapEntry& e = snap->entries[i];
+        if (wider && (!e.infoOk || dist3(e.info.pos, at) > float(g_warBackupRadius))) continue;
+        const KeroHandle h = e.h;
         if (!handleValid(h) || isWarOwnedHandle(h)) continue;
-        KeroPedInfoV1 info{};
-        info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, h, &info) != KEROSENE_OK || info.alive != 1) continue;
+        if (!e.infoOk || e.info.alive != 1) continue;
+        const KeroPedInfoV1& info = e.info;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
         if (!isLawPed(info)) continue;  // 0.5.9: same broader law predicate as the Police Truce
         const int32_t rc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
@@ -8424,8 +8556,21 @@ void recruitPass() {
     const int limit = clampInt(g_ambientRecruits, 0, 24);
     if (recruitCount() >= limit) return;
 
-    KeroHandle near[64] = {};
-    const int found = int(g_api->peds_near(g_api->context, g_zoneCentre, float(recruitRadius()), near, 64));
+    // 0.5.12: shared nearby snapshot (zone centre, recruitRadius(), cap 64 preserved); local radius filter.
+    constexpr int kRecruitScanCap = 64;
+    const float recruitR = float(recruitRadius());
+    const NearSnapshot* snap = nearSnapshot(g_zoneCentre, recruitR, kRecruitScanCap);
+    const bool wider = snap->radius > recruitR + 0.01f;
+    KeroHandle near[kRecruitScanCap] = {};
+    const NearSnapEntry* nearEntry[kRecruitScanCap] = {};
+    int found = 0;
+    for (int i = 0; i < snap->count && found < kRecruitScanCap; ++i) {
+        const NearSnapEntry& e = snap->entries[i];
+        if (wider && (!e.infoOk || dist3(e.info.pos, g_zoneCentre) > recruitR)) continue;
+        near[found] = e.h;
+        nearEntry[found] = &e;
+        ++found;
+    }
     const bool adoptable = hasAdopt();
     if (!adoptable && !g_recruitLimitedLogged) {
         g_recruitLimitedLogged = true;
@@ -8443,12 +8588,12 @@ void recruitPass() {
             ++rOwn;
             continue;
         }
-        KeroPedInfoV1 info{};
-        info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, near[i], &info) != KEROSENE_OK) {
+        const NearSnapEntry& e = *nearEntry[i];
+        if (!e.infoOk) {
             ++rInfo;
             continue;
         }
+        const KeroPedInfoV1& info = e.info;
         if (firstCategory < 0) {
             firstCategory = int(info.category);
             firstSide = info.side;
@@ -8607,7 +8752,61 @@ void recruitPass() {
     }
 }
 
+// 0.5.12: take the cycle's single peds_near at the largest radius the scans due in this tick need, so the passes
+// below reuse it instead of each paying a wider rescan. The due tests mirror the early-outs of the passes; dt is
+// added here because recruit/truce/backup advance their timers inside the g_warActive block below.
+void prewarmNearSnapshot(double dt) {
+    if (!g_api || !g_warActive || !g_world) return;
+    struct Req {
+        KeroVec3 c;
+        float r;
+        int cap;
+    };
+    Req req[3] = {};
+    int n = 0;
+    if (g_ambientRecruits > 0 && g_recruitTimer + dt >= 2.0) {
+        const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+        const int limit = clampInt(g_ambientRecruits, 0, 24);
+        if (!(ownedPedCount() + std::max(1, g_waveSize) > cap) && recruitCount() < limit) {
+            req[n].c = g_zoneCentre;
+            req[n].r = float(recruitRadius());
+            req[n].cap = 64;
+            ++n;
+        }
+    }
+    if (g_warPoliceTruce && hasAdopt() && g_truceTimer + dt >= 1.0) {
+        req[n].c = g_zoneCentre;
+        req[n].r = float(g_radius);
+        req[n].cap = kTruceScanCap;
+        ++n;
+    }
+    if (g_warWantedBackup && g_backupEpisode && !g_truceActive && hasAdopt() &&
+        g_backupTimer + dt >= 1.0 && wantedCopsAlive() < kBackupMaxCops) {
+        KeroVec3 at{};
+        if (g_api->player_pos(g_api->context, &at) != KEROSENE_OK) at = g_zoneCentre;
+        req[n].c = at;
+        req[n].r = float(g_warBackupRadius);
+        req[n].cap = kBackupScanCap;
+        ++n;
+    }
+    if (n < 2) return;
+    // Pick the widest disc; skip the pre-scan unless it covers every other due request (otherwise each pass still
+    // scans for itself).
+    int widest = 0;
+    for (int i = 1; i < n; ++i)
+        if (req[i].r > req[widest].r) widest = i;
+    for (int i = 0; i < n; ++i) {
+        if (i == widest) continue;
+        if (req[widest].cap < req[i].cap) return;
+        if (dist3(req[widest].c, req[i].c) + req[i].r > req[widest].r + 0.01f) return;
+    }
+    nearSnapshot(req[widest].c, req[widest].r, req[widest].cap);
+}
+
 void tickWar(double dt) {
+    // 0.5.12: fresh nearby snapshot for this tick, prewarmed at the widest radius the due scans need.
+    beginNearCycle();
+    prewarmNearSnapshot(dt);
     // One road-spawn query per tick across all car jobs; the next frame tops it up.
     g_carRoadBudget.store(1);
     g_elapsed += dt;
@@ -9500,7 +9699,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.11-dev: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.12-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -9579,7 +9778,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.11-dev");
+    std::snprintf(out->version, sizeof out->version, "0.5.12-dev");
     return KEROSENE_OK;
 }
 

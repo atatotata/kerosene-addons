@@ -8,6 +8,33 @@ upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where th
 unavailable and (before World API 1.9) the world-ped cap falls back to the compiled 48, and on stock Kerosene
 0.14.2-alpha it shows only the World API requirement stub and stays inert.
 
+## [Unreleased] - 0.5.12-dev
+
+### Changed
+
+- Polling performance pass (0.5.12-dev), behavior-preserving; no change to spawning, relations, truce/recruit logic,
+  waves or menus; no new World API calls (everything stays behind the existing `KEROSENE_API_HAS` gates), version
+  is now `0.5.12-dev`. Not verified in-game (static/build validation only).
+  - **Staggered fighter polling**: `pollFighters()` (0.5 s) no longer calls `ped_info` on every living fighter
+    every poll. Priority fighters are still refreshed every poll: in combat (`KEROSENE_PEDFLAG_IN_COMBAT` from
+    the last snapshot), pursuing, adopted/wanted cops, animals, anyone damaged or near a death within the last
+    `kPursuitIdle` (8 s) and the player's current opponents inside engage range. Idle/far fighters go
+    round-robin in 4 slices (`kPollIdleStride`): each is refreshed once every 4 polls (2 s) and about a quarter
+    of them are refreshed per poll. `Fighter` keeps the cached snapshot (`pos`, `inVehicle`, `hp`, `inCombat`,
+    `lastPolled`). Dead/gone detection for idle fighters and an idle fighter first entering combat can be up to
+    3 polls (~1.5 s) late; once a refresh sees damage, death or IN_COMBAT the fighter is priority again. All
+    caps (`g_maxTotal`, host `world_ped_limit()`) and combat decisions are unchanged.
+  - **Shared nearby snapshot**: `trucePass` (1 Hz, zone, `kTruceScanCap` 128), `adoptWantedPolice` (1 Hz, player,
+    `kBackupScanCap` 128), `recruitPass` (2 s, zone, cap 64) and `findPlayer` (3 m, cap 16) reuse one `peds_near`
+    snapshot per tick (one native scan plus one `ped_info` per returned handle at the widest radius due that tick;
+    each pass filters by its own radius/filter/cap locally) instead of one native scan plus per-handle `ped_info`
+    each. A snapshot taken around another centre is only reused when its disc covers the request and its cap did
+    not cut it short; otherwise the pass scans for itself as before.
+  - **Transport places rescan**: the rescan was already a `post_job` worker with a busy flag; it is now skipped
+    while no place-using transport kind (plane, drop, train, boat) is enabled and its throttle is raised from
+    2 s to 10 s (a new war still invalidates the cache and scans on the first tick). Results and semantics are
+    unchanged.
+
 ## [Unreleased] - 0.5.11-dev
 
 ### Added

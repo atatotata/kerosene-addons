@@ -34,7 +34,7 @@ Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stage
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.9**, minor 9; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.11-dev** (a development build; tagged releases are on the
+Current version: **0.5.12-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
@@ -97,6 +97,13 @@ and safety caps are all menu settings and are saved between sessions.
   Peds`, default 48, range 8..512) on every call. **Max total peds** now ranges 8..512 (default 40 unchanged);
   the effective cap is the smaller of Max total peds and the host cap, so with the host default 48 nothing
   changes, and raising the host setting raises the limit. Older hosts without the getter fall back to 48.
+- **Lower idle polling cost (0.5.12-dev)** - behavior-preserving performance pass: fighters in combat, pursuing,
+  adopted cops, animals, recently damaged fighters and the player's nearby opponents are still refreshed every
+  0.5 s poll, while idle/far fighters are refreshed round-robin every 4th poll (2 s), so dead/gone detection for an
+  idle fighter can be up to ~1.5 s late. The truce, wanted-backup, recruit and player scans share one `peds_near`
+  snapshot per tick, and the transport-places worker rescan is throttled to 10 s and only runs while a
+  place-using transport kind (plane, drop, train, boat) is enabled. Spawning, relations, truce/recruit logic,
+  waves and menus are unchanged; not verified in-game.
 - **Safety caps and clean-up** - Max total peds (8-512, default 40; the effective cap is min(Max total, host
   Max World Peds, default 48)), max cars alive, Clean up now, and every stop path despawns or releases the
   peds, cars, aircraft and blips Ped War owns.
