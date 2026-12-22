@@ -9,7 +9,31 @@ unavailable, (before World API 1.9) the world-ped cap falls back to the compiled
 uses `wanted_get` stars only, and (before 1.12) vehicle, aircraft and boat crews keep the category models; on
 stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
 
-## [Unreleased] - 0.5.12-dev
+## [Unreleased] - 0.5.13-dev
+
+### Changed
+
+- Merged 0.5.13-dev: combines the two 0.5.12-dev feature lines (both kept in full below) on one branch, built
+  against the merged Kerosene World API 1.12 core (`feature/world-api-merged-0142` @ `c13820a`, World API 1.12,
+  minor 12: 1.9 world-ped cap + 1.10 model-catalog body copy + 1.11 `wanted_state_get` + 1.12
+  `spawn_*_crew_model`). From the wanted-all line: wanted/heat state gating (`wanted_state_get`, gated to wars
+  with Wanted backup armed), gendered crew-model fallback (retry once with the category call, per-faction
+  crew-model-failed flag), snapshot gender (`g_plans[slot].gender`), no-weapon melee fallback and arm
+  verification. From the performance line: staggered fighter polling (`pollFighters`, 4-slice round robin for
+  idle/far fighters, priority for in-combat/pursuing/adopted/animals/recently-damaged/near-player opponents),
+  the shared per-tick `peds_near` snapshot (`trucePass`, `adoptWantedPolice`, `recruitPass`, `findPlayer`; one
+  native scan per pass group, prewarmed at the widest due disc) and the transport-places rescan throttle (10 s,
+  only while a place-using transport kind is enabled). The two sides touch the same functions (`tickWar`,
+  `adoptWantedPolice`, `recruitPass`, `startWar`/`stopWar`); the merge keeps both: the wanted snapshot
+  (`refreshWantedState`) is taken once per tick before `g_elapsed += dt`, the nearby cycle is reset and
+  prewarmed at the top of `tickWar` (before the wanted snapshot), and the wanted-backup prewarm is only a
+  pre-scan - adoption still runs through `wantedPass` with its trigger/look-hold gating and `adoptWantedPolice`
+  still filters the shared snapshot (now with the wanted-state trigger) by radius. Vendored header re-pinned to
+  the merged core commit; no ABI change since 1.12. Version bumped 0.5.12-dev -> 0.5.13-dev (addon_info and the
+  init log line). Validation is static/build only (build `/W4` clean, 3 exports, offset probe vs 1.10 header
+  identical for all prior fields, new fields appended), not verified in-game.
+
+## [Unreleased] - 0.5.12-dev (wanted-all line)
 
 ### Added
 
@@ -92,6 +116,33 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   - The crew model pick now reads the per-war gender snapshot (`g_plans[slot].gender`, including locals, which
     did not record their snapshot before) instead of the live Faction gender setting, and keeps the
     `filterModels` sex test; the standalone police side uses the law plan's snapshot pool.
+
+## [Unreleased] - 0.5.12-dev (performance line)
+
+### Changed
+
+- Polling performance pass (0.5.12-dev), behavior-preserving; no change to spawning, relations, truce/recruit logic,
+  waves or menus; no new World API calls (everything stays behind the existing `KEROSENE_API_HAS` gates), version
+  is now `0.5.12-dev`. Not verified in-game (static/build validation only).
+  - **Staggered fighter polling**: `pollFighters()` (0.5 s) no longer calls `ped_info` on every living fighter
+    every poll. Priority fighters are still refreshed every poll: in combat (`KEROSENE_PEDFLAG_IN_COMBAT` from
+    the last snapshot), pursuing, adopted/wanted cops, animals, anyone damaged or near a death within the last
+    `kPursuitIdle` (8 s) and the player's current opponents inside engage range. Idle/far fighters go
+    round-robin in 4 slices (`kPollIdleStride`): each is refreshed once every 4 polls (2 s) and about a quarter
+    of them are refreshed per poll. `Fighter` keeps the cached snapshot (`pos`, `inVehicle`, `hp`, `inCombat`,
+    `lastPolled`). Dead/gone detection for idle fighters and an idle fighter first entering combat can be up to
+    3 polls (~1.5 s) late; once a refresh sees damage, death or IN_COMBAT the fighter is priority again. All
+    caps (`g_maxTotal`, host `world_ped_limit()`) and combat decisions are unchanged.
+  - **Shared nearby snapshot**: `trucePass` (1 Hz, zone, `kTruceScanCap` 128), `adoptWantedPolice` (1 Hz, player,
+    `kBackupScanCap` 128), `recruitPass` (2 s, zone, cap 64) and `findPlayer` (3 m, cap 16) reuse one `peds_near`
+    snapshot per tick (one native scan plus one `ped_info` per returned handle at the widest radius due that tick;
+    each pass filters by its own radius/filter/cap locally) instead of one native scan plus per-handle `ped_info`
+    each. A snapshot taken around another centre is only reused when its disc covers the request and its cap did
+    not cut it short; otherwise the pass scans for itself as before.
+  - **Transport places rescan**: the rescan was already a `post_job` worker with a busy flag; it is now skipped
+    while no place-using transport kind (plane, drop, train, boat) is enabled and its throttle is raised from
+    2 s to 10 s (a new war still invalidates the cache and scans on the first tick). Results and semantics are
+    unchanged.
 
 ## [Unreleased] - 0.5.11-dev
 

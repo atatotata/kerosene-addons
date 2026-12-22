@@ -34,7 +34,7 @@ Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stage
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.12**, minor 12; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.12-dev** (a development build; tagged releases are on the
+Current version: **0.5.13-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
@@ -103,6 +103,17 @@ and safety caps are all menu settings and are saved between sessions.
   `wanted_get()` on older hosts; and vehicle, aircraft and
   boat crews follow the Faction gender setting (Female only / Male only) through World API 1.12
   `spawn_*_crew_model`. See [Wanted backup](#wanted-backup).
+- **Lower idle polling cost (0.5.12-dev)** - behavior-preserving performance pass: fighters in combat, pursuing,
+  adopted cops, animals, recently damaged fighters and the player's nearby opponents are still refreshed every
+  0.5 s poll, while idle/far fighters are refreshed round-robin every 4th poll (2 s), so dead/gone detection for an
+  idle fighter can be up to ~1.5 s late. The truce, wanted-backup, recruit and player scans share one `peds_near`
+  snapshot per tick, and the transport-places worker rescan is throttled to 10 s and only runs while a
+  place-using transport kind (plane, drop, train, boat) is enabled. Spawning, relations, truce/recruit logic,
+  waves and menus are unchanged; not verified in-game.
+- **Merged 0.5.13-dev** - combines all of the above: the 0.5.12-dev wanted/heat state gating, gendered
+  crew-model fallback, snapshot gender, no-weapon melee fallback and arm verification, together with the
+  0.5.12-dev staggered fighter polling, shared nearby snapshot and transport throttle. Built against the merged
+  World API 1.12 header.
 - **Safety caps and clean-up** - Max total peds (8-512, default 40; the effective cap is min(Max total, host
   Max World Peds, default 48)), max cars alive, Clean up now, and every stop path despawns or releases the
   peds, cars, aircraft and blips Ped War owns.
@@ -218,8 +229,9 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `feat/wanted-state` @ `2a71bbc`
-(`2a71bbc5cc5f0251e3bc294425194493dcdfe294`): the custom World API fork (fork ABI 1.12, minor 12) rebased on
+The current header comes from `atatotata/Kerosene` `feature/world-api-merged-0142` @ `c13820a`
+(`c13820a17a06b16d3e8c88a51889432a7b40a33e`, 0.5.13-dev; the merged core that adds World API 1.11/1.12 to
+`feature/world-api-0.14.2` @ `20cb4b5`): the custom World API fork (fork ABI 1.12, minor 12) rebased on
 upstream Kerosene v0.14.2-alpha. It keeps every stock ABI 1.3 field first and unchanged (so stock 0.14.2-alpha
 offsets match) and appends the World API fields after them, ending with `wanted_state_get` (wanted stars, law
 wanted score, red heat stars and their flags, World API 1.11) and `spawn_vehicle_crew_model` /
@@ -933,7 +945,7 @@ already tracks (cops adopted before the backup ends); a buster that died or vani
 skipped, and the escalation re-arm can replace a buster's launcher with the tier loadout later in the war;
 eligibility only checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the all-star
 coverage (wanted stars, law wanted score, red heat stars) relies on what `wanted_state_get` reports and is not
-verified in-game yet - 0.5.12-dev is build-validated only.
+verified in-game yet - 0.5.12-dev and the merged 0.5.13-dev are build-validated only.
 
 ## World-ped cap
 
