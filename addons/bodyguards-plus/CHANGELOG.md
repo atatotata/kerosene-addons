@@ -3,6 +3,24 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.15] - 2026-12-22
+
+### Fixed
+
+- **Bleed-out latch no longer clears itself at critical health.** Field log (Melee, `hire_health=0`): a guard
+  latched down at hp 1-10 cleared after 4.5 s with no new hp drop (`not bleeding out (hp N stable), standing down
+  cleared`), resumed tasks, got back up and was latched again seconds later. The latch now remembers its reason:
+  a critical-hp latch (hp at or below the down threshold at latch time, ragdolled or not) clears only on death or a
+  full-health heal; only a ragdoll-only latch at healthy hp stability-clears as before. After a ragdoll-only
+  stability clear, ragdoll alone re-latches only when hp drops below the cleared level or 10 s
+  (`kStandDownRagdollCooldown`) pass, so a knock-down fight cannot cycle latch -> clear -> resume.
+- **Melee item gives are counted only once they land.** `armItemsViaKerosene` now waits (up to 45 frames, the same
+  window the gun-strip wait uses) for `HAS_PED_GOT_WEAPON` to confirm each give before counting it, so
+  `armed (collection, N items via kerosene)` and `armed` re-arm logs reflect what is actually carried. The re-arm
+  verify re-reads `heldWeapon`/`meleeHeld`/`gunsHeld` directly and the failure line now reports them
+  (`still unarmed after re-arm: <name> (held <hash>, meleeHeld <n>)`); the 5 s watchdog's Melee empty-handed case
+  queues the re-arm job instead of the equip-only `armNow`.
+
 ## [0.1.14] - 2026-12-22
 
 ### Added

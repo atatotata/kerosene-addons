@@ -770,6 +770,7 @@ int knownGunClass(uint32_t h) {
 
 int weaponSet();  // defined just below the helpers; the strip runs only for the Melee setting
 bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equip);  // defined below
+bool guardStandDown(const Entity& p);  // defined below; armItemsViaKerosene's settle wait re-checks it
 
 // Everything of interest on one guard right now: which probe hashes it holds. Kept deliberately cheap.
 struct CarriedProbe {
@@ -920,12 +921,24 @@ int armItemsViaKerosene(const Entity& p, int setOverride = -1) {
             const uint32_t hash = kMelee[i].hash;
             if (!hash || hasWeapon(p, hash)) continue;
             if (giveItemViaKerosene(p, hash, 1, i == 0)) {
-                ++given;
-                if (i == 0) equipped = true;
+                // 0.1.15: the give is async (Kerosene waits on the game's task, the item still needs to land in
+                // the inventory). Do not count it until HAS_PED_GOT_WEAPON confirms it; poll during the same
+                // 45-frame window the gun-strip wait uses, re-checking g_api/alive/standDown every frame.
+                bool landed = false;
+                for (int f = 0; f < 45 && !landed; ++f) {
+                    WAIT(0);
+                    if (!g_api || !alive(p) || guardStandDown(p)) break;
+                    if (hasWeapon(p, hash)) landed = true;
+                }
+                if (landed) {
+                    ++given;
+                    if (i == 0) equipped = true;
+                }
+                if (!g_api || !alive(p) || guardStandDown(p)) break;
             }
             if (g_itemsRefused) break;
         }
-        if (!equipped && g_api && alive(p)) {  // first item was held or its give failed: equip the first held one
+        if (!equipped && g_api && alive(p)) {  // first item was held or its give failed: equip the first confirmed held one
             for (int i = 0; i < kMeleeCount; ++i)
                 if (hasWeapon(p, kMelee[i].hash)) {
                     setCurrentWeapon(p, kMelee[i].hash);
@@ -988,9 +1001,11 @@ struct Guard {
     // Down state (0.1.8). Latched while the guard looks down; no tasking/regroup/arm/health work until it
     // dies or the latch clears (recovery rule in think()'s guard health loop).
     bool standDown = false;
+    bool standDownCritical = false;  // 0.1.15: latched at hp <= guardDownHp(): never stability-clears
     int standDownHp = 0;          // health last seen while latched (a drop restarts the stability timer)
     double standDownDropAt = 0;   // last time health dropped while latched
-    int standDownClearedHp = 0;   // hp at which a stable latch was cleared: low health alone re-latches only below it
+    int standDownClearedHp = 0;   // hp at which a ragdoll-only latch was cleared: ragdoll re-latches only below it
+    double standDownRagdollClearAt = -1e9;  // 0.1.15: time of last ragdoll-only stability clear (10 s re-latch cooldown)
     double stripAt = 0;            // last on-demand strip queued for this guard (throttle)
     bool stripInFlight = false;    // one strip job at a time per guard
     uint32_t stripFailsHash = 0;   // a hash whose class took nothing twice: stop trying it for this guard
@@ -1084,9 +1099,13 @@ bool guardStandDown(const Entity& p) {
     const Guard* g = guardOf(p);
     return (g && g->standDown) || guardDownNow(p);
 }
-// A latched guard whose health has not dropped for this long, and that is not ragdolled, is not bleeding
-// out: the latch clears (think(), guard health loop) and normal work resumes.
+// A ragdoll-only latch (healthy hp, see Guard::standDownCritical) whose health has not dropped for this
+// long, and that is not ragdolled, is not bleeding out: the latch clears (think(), guard health loop) and
+// normal work resumes. A critical-hp latch never clears this way (0.1.15).
 constexpr double kStandDownStable = 4.5;
+// A ragdoll-only latch that stability-cleared will not re-latch on ragdoll alone for this long (unless hp
+// dropped below the cleared level): stops the latch -> 4.5 s clear -> resume -> latch cycle in a fight.
+constexpr double kStandDownRagdollCooldown = 10.0;
 
 // -----------------------------------------------------------------------------------------------------------
 // on-demand melee strip (worker fiber): a Melee guard still holding a firearm H in play loses it here.
@@ -2376,7 +2395,11 @@ void regroup() {
             if (set != kWeaponNone) {
                 const int held = meleeFighter(g.ped) ? meleeHeld(g.ped) : gunsHeld(g.ped, set);
                 if (held == 0) {
-                    armNow(g.ped);
+                    // 0.1.15: Melee with nothing held: the tick-side armNow can only re-equip an item that is
+                    // already there, so it can never repair missing items. Queue the worker re-arm job (which
+                    // re-gives through Kerosene) instead. Gun sets keep the collection give on the tick.
+                    if (set == kWeaponMelee) armAllAsync("watchdog");
+                    else armNow(g.ped);
                     g.armAt = g_now;
                 }
             }
@@ -2650,6 +2673,7 @@ void think(double now) {
         if (g.deadAt == 0 && !alive(g.ped)) {
             g.deadAt = now;
             g.standDown = false;
+            g.standDownCritical = false;
             g.standDownClearedHp = 0;
             if (g.pursueActive) endPursuit(g, "guard down", now);
             knote("Bodyguard down (%d left)", aliveCount());
@@ -2659,19 +2683,20 @@ void think(double now) {
         // ragdolled with low health) stands down: it gets no tasking, no clearTasks, no regroup, station,
         // arm, health or strip work, so the game's bleed-out is left alone (0.1.6 field report: a mortally
         // wounded guard re-tasked every tick got back up and resumed fighting).
-        // Recovery, so a guard that is merely hurt cannot stay latched forever:
-        //   - the latch clears on death (deadAt path above), or
-        //   - when the guard is back at its configured maximum health and not ragdolled, or
-        //   - when it is not ragdolled and its health has not dropped for kStandDownStable (4.5 s): it is
-        //     stable (or rising), not bleeding out. Normal think()/regroup() work resumes next tick.
+        // Two latch reasons (0.1.15):
+        //   - critical-hp latch (hp <= guardDownHp() at latch time, ragdolled or not): clears ONLY on death
+        //     or when the guard is back at full configured health and not ragdolled (heal). It never
+        //     stability-clears: 4.5 s with a steady hp of 1-10 is a bleed-out waiting to die, and clearing
+        //     it resumed tasks that stood the guard back up into combat (field log 12/22).
+        //   - ragdoll-only latch (hp above the threshold, ragdolled at <= 100 hp): clears on death, full
+        //     heal, or not ragdolled with no hp drop for kStandDownStable (4.5 s) - a false positive.
+        // After a ragdoll-only stability clear at hp H, ragdoll alone re-latches only when hp dropped below
+        // H or kStandDownRagdollCooldown (10 s) passed since the clear, so a knock-down fight cannot cycle
+        // latch -> clear -> resume every 5-15 s. The cleared memory resets once hp is above the threshold
+        // and the guard is not ragdolled.
         // Nothing here heals: a guard still below its maximum after a stability clear keeps that health
         // until the player heals it (Toughness change -> applyHealth) or it is reclaimed the normal way.
-        // loadState adopts a down guard without healing it, so a reclaim does not clear the latch either;
-        // a guard that bled out keeps losing health or stays ragdolled, so it stays latched until it dies.
-        // Re-latch guard: after a stability clear at hp H (standDownClearedHp = H) low health alone
-        // re-latches only when health drops below H, so a stable hurt guard does not latch again every
-        // tick; the cleared level resets once health is back above the down threshold, so a new wound
-        // latches as usual.
+        // loadState adopts a down guard without healing it, so a reclaim does not clear the latch either.
         if (g.deadAt == 0 && alive(g.ped)) {
             const int hp = health(g.ped);
             const bool ragdolled = isRagdoll(g.ped);
@@ -2681,22 +2706,34 @@ void think(double now) {
                     g.standDownDropAt = now;
                 }
                 const bool healed = hp >= maxHealth() && !ragdolled;
-                const bool stable = !ragdolled && now - g.standDownDropAt >= kStandDownStable;
+                const bool stable =
+                    !g.standDownCritical && !ragdolled && now - g.standDownDropAt >= kStandDownStable;
                 if (healed || stable) {
                     g.standDown = false;
+                    g.standDownCritical = false;
                     if (healed) {
                         g.standDownClearedHp = 0;
+                        g.standDownRagdollClearAt = -1e9;
                         klog(0, "wounded: %s back to full health (hp %d), standing down cleared", g.name.c_str(), hp);
                     } else {
                         g.standDownClearedHp = hp;
+                        g.standDownRagdollClearAt = now;
                         klog(0, "wounded: %s not bleeding out (hp %d stable), standing down cleared", g.name.c_str(), hp);
                     }
                 }
             } else {
-                if (g.standDownClearedHp > 0 && hp > guardDownHp()) g.standDownClearedHp = 0;
-                const bool down = hp <= guardDownHp() || (ragdolled && hp <= 100);
-                if (down && (g.standDownClearedHp == 0 || hp < g.standDownClearedHp)) {
+                if (g.standDownClearedHp > 0 && hp > guardDownHp() && !ragdolled) {
+                    g.standDownClearedHp = 0;
+                    g.standDownRagdollClearAt = -1e9;
+                }
+                const bool critical = hp <= guardDownHp();
+                const bool ragdollDown = ragdolled && hp <= 100;
+                const bool ragdollRelatch = g.standDownClearedHp == 0 || hp < g.standDownClearedHp ||
+                                            now - g.standDownRagdollClearAt >= kStandDownRagdollCooldown;
+                const bool down = critical || (ragdollDown && ragdollRelatch);
+                if (down) {
                     g.standDown = true;
+                    g.standDownCritical = critical;
                     g.standDownHp = hp;
                     g.standDownDropAt = now;
                     klog(0, "wounded: %s down (hp %d), standing down until death", g.name.c_str(), hp);
@@ -3103,10 +3140,11 @@ void loadState() {
         makeOurs(e);
         if (guardDownNow(e)) {
             // Adopt the ped without harden/brace/healing: resetting its health or tasking it would cancel
-            // the bleed-out. It stands down until it dies, its health holds steady for kStandDownStable
-            // not ragdolled, or a heal brings it back to full health (see think()). This does not heal it,
-            // so a reclaim does not clear the latch.
+            // the bleed-out. It stands down until it dies, its health is back at full (heal), or - for a
+            // ragdoll-only latch - it holds steady for kStandDownStable not ragdolled (see think()). This
+            // does not heal it, so a reclaim does not clear the latch.
             g.standDown = true;
+            g.standDownCritical = health(e) <= guardDownHp();
             g.standDownHp = health(e);
             g.standDownDropAt = g_now;
             klog(0, "reclaimed %s already down (hp %d), standing down until death", g.name.c_str(), health(e));
@@ -3404,15 +3442,21 @@ void armJob(void*) {
             if (!g_api || !alive(e) || guardStandDown(e)) continue;
             armNow(e);
         }
-        if (!g_api || !alive(e)) continue;
+        if (!g_api || !alive(e) || guardStandDown(e)) continue;  // dead/down mid-job: no log
         Guard* g = guardOf(e);
         if (!g) continue;
-        if (hasWeaponForFight(e)) {
-            klog(0, "re-armed %s (%d items given, now holding %08X)", g->name.c_str(), given,
-                 unsigned(heldWeapon(e)));
+        // 0.1.15: re-read what is actually in hand / carried before declaring anything. The worker job has
+        // already settled the gives (armItemsViaKerosene waits for HAS_PED_GOT_WEAPON on Melee); these direct
+        // reads tell "items absent" apart from "items present but heldWeapon == 0".
+        const uint32_t heldNow = heldWeapon(e);
+        const int meleeNow = meleeHeld(e);
+        const int gunsNow = (set == kWeaponMelee || set == kWeaponNone) ? 0 : gunsHeld(e, set);
+        if (hasWeaponForFight(e) || heldNow != 0 || meleeNow > 0 || gunsNow > 0) {
+            klog(0, "re-armed %s (%d items given, now holding %08X)", g->name.c_str(), given, unsigned(heldNow));
         } else if (g_now - g->rearmFailLogAt >= 10.0) {
             g->rearmFailLogAt = g_now;
-            klog(1, "still unarmed after re-arm: %s", g->name.c_str());
+            klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow),
+                 meleeNow);
         }
     }
 }
@@ -3796,7 +3840,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.14");
+    snprintf(out->version, sizeof out->version, "0.1.15");
     return KEROSENE_OK;
 }
 
@@ -3822,7 +3866,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.14",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.15",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

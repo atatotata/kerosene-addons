@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.14 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.15 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.13.1-alpha (addon ABI 1.2).
@@ -37,6 +37,9 @@ Notes
 -----
 - "When You Go Inside" (station) and "Climb & Vault" are experimental and
   default OFF.
+- 0.1.15: a critical-hp bleed-out latch no longer clears after 4.5 s stable (only death or a full heal clears it);
+  ragdoll-only re-latch has a 10 s cooldown unless hp drops. Melee gives are counted only once
+  `HAS_PED_GOT_WEAPON` confirms them, and `still unarmed after re-arm` now shows the held hash and meleeHeld count.
 - 0.1.14: Formation Spacing gains a fifth level, "Extra Wide" (4.0x); existing levels and saved settings unchanged.
 - 0.1.13: weapon re-arm (watchdog, Weapons change, Diagnostics Arm Now/Rearm) now re-gives missing
   melee/gun items on a worker job, single-flight with a 2 s queue backoff, and verifies each guard.
@@ -52,10 +55,11 @@ Notes
   and run about once per second (staggered) while idle, returning to every 0.25 s tick in combat.
   Stale foes are pruned on the foe-scan cadence, so an idle foe can linger up to about 1 s longer.
 - A downed (bleeding-out) guard is left alone (no tasks, no clearTasks) until it dies, its health is back at
-  full and it is not ragdolled, or its health holds steady (not ragdolled) for about 4.5 s - then the addon
-  resumes follow/arm/harden. The addon does not heal it, and a reclaim from state.ini adopts a down guard
-  without healing it. 0.1.8 removed the two bleed-out status natives 0.1.6 used: they faulted.
+  full and it is not ragdolled, or (ragdoll-only latch at healthy hp) its health holds steady (not ragdolled) for
+  about 4.5 s - then the addon resumes follow/arm/harden. A critical-hp latch never clears on the 4.5 s timer.
+  The addon does not heal it, and a reclaim from state.ini adopts a down guard without healing it. 0.1.8 removed
+  the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.14 ready (...)".
+  "Bodyguards+ 0.1.15 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.
