@@ -120,6 +120,17 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
       `gunHash` is cleared or updated on melee/bat success, on a give reporting no hash, and follows the
       buster launcher (one tracked gun per ped). A truce needing more than half the ped cap is turned off for
       the war with one log line and holds no slots.
+    - **Second review pass (build-validated only, not verified in-game)**: arm steps that carry a tracked gun
+      hash read the hash first and never re-set an existing tracker entry to the full budget (a holstered-then-
+      drawn gun is not refilled); a read-only armed verdict no longer wipes `gunHash` (only a give loadout
+      replaces it). A re-equip counts as armed only once weapon 0 reads in hand (the give answers OK on a
+      failed equip), reports the distinct verdict `WPN_RE_EQUIP` that keeps the no-weapon spacing, and its
+      attempt count persists on the fighter (one re-equip pass per ~2 s) until the gun is confirmed or replaced.
+      Escalation-off arm steps with a tracked hash run the same unconfirmed re-equip/carry-over path before the
+      Heavy-equivalent give. Each arm item is checked against its own war epoch and results/deferred rechecks
+      are stamped with it; upgrade kept/re-armed counts are reported only by final verdicts (including deferred
+      rechecks); the buster Heavy fallback reports its new gun hash; the per-adoption recruit room check no
+      longer subtracts the cleanup count twice.
 
 ## [Unreleased] - 0.5.12-dev (wanted-all line)
 
