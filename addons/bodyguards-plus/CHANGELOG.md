@@ -3,6 +3,35 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.17] - 2026-12-22
+
+### Fixed
+
+- **One guard's pursuit blocked the other six.** When a chasing guard got within 20 m,
+  `provokeTarget` marked the target as a squad-wide foe (`ordered`), so every other guard took it as a
+  direct fight (`fight`) and the pursuit-start gate (`!g.target.valid()`) then never opened for them;
+  a non-empty foe list also stopped follow/catch-up/harden for the whole squad. The provoked target is
+  now private to the chasing guard (`g.pursue`/`g.target` only - no `g_foes` entry), so the other
+  guards pursue their own candidates and follow normally. If the ped actually attacks the player or
+  the squad, the normal foe scan still marks it a real foe and everyone defends. Player-ordered Attack
+  is unchanged (still squad-wide, ordered/direct).
+- **Step-aside cancelled fights.** The line-of-fire step-aside used `taskFollow`, which cancels the
+  `TASK_COMBAT_PED` of a guard that was already fighting a foe - guards 80-128 m from hostiles were
+  re-tasked every few seconds and never closed in. Step-aside now only applies when the guard has no
+  target and no pursuit of its own.
+
+### Added
+
+- **Direct-fight logging.** `<guard> fights foe (ordered|direct|other, <dist> m)` when a guard starts
+  or changes a direct fight (the foe path was silent before), throttled to the existing re-task cadence.
+- **Idle-no-pursuit line.** When candidates exist but guards are not pursuing, one squad line every
+  10 s counts the reasons: busy/target, cap, no weapon, cooldown, vehicle, other.
+- **Slow-tick breakdown.** When a whole think tick exceeds 5 ms, one line at most every 10 s with the
+  section times (health, scan, candidates, guards), the slowest guard, and guard/foe/candidate counts.
+  Timing only - nothing was optimised on a guess.
+
+Untested in game; build-checked only.
+
 ## [0.1.16] - 2026-12-22
 
 ### Fixed

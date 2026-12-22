@@ -534,6 +534,19 @@ bool g_stealthHeurLogged = false;
 // 0.1.12: throttled "pursuit paused: ..." gate logs in collectCands(), one per 10 s per reason
 constexpr double kPauseLogGap = 10.0;
 double g_pauseLogHoldAt = -1e9, g_pauseLogStationAt = -1e9, g_pauseLogStealthAt = -1e9;
+// 0.1.17: slow-tick section timing (think()) and the idle-no-pursuit aggregate, both throttled below.
+double g_noPursueLogAt = -1e9, g_slowTickLogAt = -1e9;
+// 0.1.17: QueryPerformanceCounter clock for the slow-tick breakdown. qpcMs() returns -1 when QPC is
+// unavailable (sections then report 0). Two counter reads per section boundary: negligible next to natives.
+inline double qpcMs() {
+    static LARGE_INTEGER freq{};
+    static bool ok = QueryPerformanceFrequency(&freq) != 0 && freq.QuadPart > 0;
+    if (!ok) return -1;
+    LARGE_INTEGER n{};
+    QueryPerformanceCounter(&n);
+    return double(n.QuadPart) * 1000.0 / double(freq.QuadPart);
+}
+inline double secMs(double a, double b) { return a < 0 || b < 0 ? 0.0 : b - a; }
 // 0.1.16: pursuit candidate diagnostics (collectCands), logged when the candidate count changes or at
 // most once per 10 s; ped_info result counters for the current scan and the ped_info error log throttle.
 double g_candLogAt = -1e9;
@@ -2053,11 +2066,13 @@ bool beginPursuit(Guard& g, const Cand& c, double now) {
     return true;
 }
 
-void provokeTarget(const Entity& p, const Entity& guard, double now) {
+void provokeTarget(const Entity& p, const Entity& guard, double) {
     registerTarget(guard, p);
     taskFight(p, guard);
-    // Not direct: a pursued target must never count as preempting its own pursuit (see think()).
-    markFoe(p, now, true, true, false);
+    // 0.1.17: no markFoe here. This chase target belongs to this guard alone (g.pursue/g.target); putting
+    // it in the squad-wide g_foes made every other guard take it as a direct fight and blocked their own
+    // pursuits/follow (06:41 session: 7 guards parked ~50 m away, only the provoking guard pursued). If the
+    // ped actually attacks the player or the squad, scanFoes() marks it as a real foe and everyone defends.
 }
 
 void timelineFollow(Guard& g, const Entity& target, float behind, double now);
@@ -2778,6 +2793,20 @@ void think(double now) {
         g_playerRef = me;
         g_nextRegroup = 0;
     }
+    // 0.1.17 slow-tick instrumentation: qpcStart brackets the whole think() body below.
+    const double qpcStart = qpcMs();
+    double qpcHealth = qpcStart, qpcScan = qpcStart, qpcCands = qpcStart, qpcGuards = qpcStart;
+    int slowestGuard = -1; double slowestGuardMs = 0;
+    struct GuardTimer {  // RAII: closes the per-guard bracket on every continue in the loop below;
+                         // `go` stays false for a guard that exits at the loop top (dead/down), so such
+                         // a guard is never named slowest.
+        double t0; int idx; int* slowest; double* slowestMs; bool go = false;
+        ~GuardTimer() {
+            if (!go) return;
+            const double ms = secMs(t0, qpcMs());
+            if (ms > *slowestMs) { *slowestMs = ms; *slowest = idx; }
+        }
+    };
     // guard health / death / down latch. Runs before regroup() so a guard that just went down is skipped
     // there on the same tick.
     for (size_t i = 0; i < g_guards.size();) {
@@ -2875,10 +2904,13 @@ void think(double now) {
         regroup();
         g_nextRegroup = now + 2.0;
     }
+    qpcHealth = qpcMs();
     if (g_guards.empty()) {
         if (g_stationed) exitStation("no guards", now);
         return;
     }
+    // 0.1.17 idle-no-pursuit reasons (counted in the per-guard loop, logged once below when due)
+    int nBusy = 0, nVeh = 0, nCap = 0, nNoWeapon = 0, nOther = 0, nCooldown = 0;
     const Entity veh = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", me, 0);
     const bool riding = veh.valid();
     const Vector3 here = coords(me);
@@ -2905,9 +2937,11 @@ void think(double now) {
     trackAim(now);
     scanFoes(now, hot);
     markEspAssault(now, hot);
+    qpcScan = qpcMs();
 
     vector<Cand> cands;
     collectCands(cands, now, hot);
+    qpcCands = qpcMs();
     const float radius = g_gangRadius;
     const bool tell = now >= g_nextRegister;
     if (tell) g_nextRegister = now + 2.0;
@@ -2915,6 +2949,8 @@ void think(double now) {
     int slot = 0;
     for (Guard& g : g_guards) {
         const int mySlot = slot++;
+        // 0.1.17 slow-tick: RAII per-guard bracket (closes on every continue below, not just fall-through).
+        GuardTimer guardTimer{qpcMs(), mySlot + 1, &slowestGuard, &slowestGuardMs};
         if (g.deadAt != 0 || !alive(g.ped)) continue;
         // Standing down (latched in the guard health loop above): tell it nothing until it dies or the latch
         // clears (full health and not ragdolled, or health holding steady while not ragdolled for 4.5 s).
@@ -2922,6 +2958,7 @@ void think(double now) {
         // vehicle/station work, target registration) would cancel the bleed-out and stand the ped up,
         // so skip the guard entirely; regroup() skips it too.
         if (g.standDown) continue;
+        guardTimer.go = true;  // past the skips above: this guard's time counts as slowest candidate
         const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
         const Vector3 at = coords(g.ped);
 
@@ -3076,6 +3113,15 @@ void think(double now) {
                 if (best.valid() && (!same(g.target, best) || now - g.taskedAt > kPursueNoCombatAfter)) {
                     const bool pursuing = g.pursueActive && same(g.pursue, best);
                     fight(g, best, now, true, pursuing);
+                    // 0.1.17: direct-fight logging (the foe path used to be silent). Same cadence as the
+                    // retask above, so at most one line per guard change / re-task gap.
+                    {
+                        const Foe* bf = nullptr;
+                        for (const Foe& f : g_foes)
+                            if (same(f.ped, best)) { bf = &f; break; }
+                        const char* kind = bf && bf->ordered ? "ordered" : bf && bf->direct ? "direct" : "other";
+                        klog(0, "%s fights foe (%s, %.0f m)", g.name.c_str(), kind, bf ? bestD : 0.f);
+                    }
                 }
             }
         }
@@ -3084,6 +3130,19 @@ void think(double now) {
         // every pursued gang fighter became "hostile" the moment it shot, ending all 7 pursuits).
         const bool pursuingOwn = g.pursueActive && g.target.valid() && same(g.pursue, g.target);
         const bool preempting = g.target.valid() && isFoe(g.target) && !pursuingOwn;
+        // 0.1.17 idle-no-pursuit reasons: count guards the pursuit-start gate below skipped while
+        // candidates exist. One squad line is logged after the loop (throttled to 10 s below).
+        if (!cands.empty() && !g.pursueActive) {
+            const bool gateOpen = !preempting && !g.target.valid() && !gv.valid() &&
+                                  pursuingCount() < g_gangPoint && hasWeaponForFight(g.ped);
+            if (g_hold || g_stationed || g_playerStealth || g.station != 0) nBusy++;
+            else if (preempting || g.target.valid()) nBusy++;
+            else if (gv.valid()) nVeh++;
+            else if (pursuingCount() >= g_gangPoint) nCap++;
+            else if (!hasWeaponForFight(g.ped)) nNoWeapon++;
+            else if (gateOpen && !coolingMemo(cands[0].ped, now)) nCooldown++;
+            else if (gateOpen) nOther++;  // was taken by another guard this tick
+        }
         if (g.pursueActive) {
             updatePursuit(g, preempting, now, here, radius, gv);
             if (g.pursueActive) continue;
@@ -3178,8 +3237,10 @@ void think(double now) {
             g.lastDist = d;
         }
 
-        // in line of fire: step aside (not from a seat: taskFollow would cancel the leave task)
-        if (!g_foes.empty() && !gv.valid()) {
+        // in line of fire: step aside (not from a seat: taskFollow would cancel the leave task).
+        // 0.1.17: only when this guard has no task of its own - stepAside issues taskFollow, which cancels
+        // the TASK_COMBAT_PED a guard in a direct fight is running (guards 80-128 m away never closed in).
+        if (!g_foes.empty() && !gv.valid() && !g.target.valid() && !g.pursueActive) {
             for (const Foe& f : g_foes) {
                 if (!alive(f.ped)) continue;
                 if (inLineOfFire(at, coords(f.ped), here)) {
@@ -3201,6 +3262,33 @@ void think(double now) {
             continue;
         }
         ++i;
+    }
+    qpcGuards = qpcMs();
+
+    // 0.1.17: why idle guards are not pursuing while candidates exist - one squad line, at most every 10 s.
+    if (!cands.empty() && nBusy + nVeh + nCap + nNoWeapon + nCooldown + nOther > 0 &&
+        now - g_noPursueLogAt >= kPauseLogGap) {
+        g_noPursueLogAt = now;
+        klog(0, "pursuit: %d idle guard(s) not pursuing (candidates %d): busy/target %d, cap %d, no weapon %d, cooldown %d, vehicle %d, other %d",
+             nBusy + nVeh + nCap + nNoWeapon + nCooldown + nOther, int(cands.size()), nBusy, nCap, nNoWeapon,
+             nCooldown, nVeh, nOther);
+    }
+
+    // 0.1.17 slow tick: whole-tick time over 5 ms -> one breakdown at most every 10 s. Sections are the
+    // real think() phases (health loop above qpcStart is not bracketed, so its cost folds into the first
+    // section); guards/foes/candidates counts and the slowest guard are named so a stall is attributable.
+    {
+        const double total = secMs(qpcStart, qpcGuards);
+        if (total > 5.0 && now - g_slowTickLogAt >= 10.0) {
+            g_slowTickLogAt = now;
+            double healthMs = secMs(qpcStart, qpcHealth);
+            double scanMs = secMs(qpcHealth, qpcScan);
+            double candsMs = secMs(qpcScan, qpcCands);
+            double guardsMs = secMs(qpcCands, qpcGuards);
+            klog(1, "tick took %.1f ms (limit 5 ms): health %.1f, scan %.1f, cands %.1f, guards %.1f (slowest #%d %.1f ms; guards %d, foes %d, candidates %d)",
+                 total, healthMs, scanMs, candsMs, guardsMs, slowestGuard, slowestGuardMs, int(g_guards.size()),
+                 int(g_foes.size()), int(cands.size()));
+        }
     }
 }
 
@@ -3956,7 +4044,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.16");
+    snprintf(out->version, sizeof out->version, "0.1.17");
     return KEROSENE_OK;
 }
 
@@ -3984,7 +4072,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.16",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.17",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
