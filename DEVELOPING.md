@@ -21,7 +21,7 @@ Each addon is its own `.asi` built from the [Kerosene addon API](https://github.
   | Stat Editor | `addons/statedit` | `update/kerosene-0.14.5` | 0.3.0 |
   | Body Shape Takeover | `addons/bodyshape` | `update/kerosene-0.14.5` | 0.1.0 |
   | World Timers | `addons/worldtimers` | `update/kerosene-0.14.5` | 0.1.0 |
-  | Stealth Sight | `addons/stealthsight` | `main` | 0.1.0 |
+  | Stealth Sight | `addons/stealthsight` | `main` | 0.2.0 |
 
   The 0.14.5 rebuilds of Map ESP, Stat Editor, MapContrib and World Timers, and the first import of Body Shape Takeover and Stealth Sight, were applied as `git apply --directory=addons/<short>` patches from the standalone working copies (`kerosene-mapesp` etc.), not merged as git histories.
 

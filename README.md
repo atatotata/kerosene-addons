@@ -14,7 +14,7 @@ Standalone addons for the [Kerosene](https://kerosene.gg) trainer for **GTA VI**
 | **[Stat Editor](addons/statedit/README.md)** | Edits your Health, Stamina and Focus, with a lock toggle for each stat. | — |
 | **[Body Shape Takeover](addons/bodyshape/README.md)** | Changes your character's body shape, copies a body from an NPC, and can remember a takeover between loads. | Needs the Kerosene **World API fork**. |
 | **[World Timers](addons/worldtimers/README.md)** | Adds a page for resetting open-world cooldown timers (gang hideouts, vehicle fence, vendors). | Reset actions need the World API fork; the backend is not working yet (see its README). |
-| **[Stealth Sight](addons/stealthsight/README.md)** | Makes peds aim worse when they cannot see you (or each other) well, and can make a ped that loses sight of you search for you instead (experimental). | Needs the Kerosene **World API fork**. |
+| **[Stealth Sight](addons/stealthsight/README.md)** | Makes peds aim worse when they cannot see you (or each other) well, can make a ped that loses sight of you search for you, and (experimental) lets calm peds ignore you and lit spots undo the night at night. | Needs the Kerosene **World API fork**. |
 
 ## How to install
 
