@@ -305,6 +305,10 @@ Addons > Ped War
                                        effect next war)
     Truce holdouts                     0% | 10% | 25% | 40% of each gang keeps fighting
                                        during a truce (default 25%; takes effect next war)
+    Truce area                         Warzone only | 100 m | 200 m | 300 m around the
+                                       zone centre where police count for the truce and
+                                       truce police are kept; never smaller than the
+                                       warzone (default 200 m; takes effect next war)
     Moving war                         follow mode only: while you drive, rival cars and
                                        crews clash on the road ahead; foot, car and
                                        transport waves pause while rolling (default off;
@@ -726,6 +730,11 @@ takes effect next war):
 - **Police truce**: on/off (default off).
 - **Police needed**: 1, 2, 4, 6 or 8 ambient police in the area to trigger (default 4).
 - **Truce holdouts**: 0%, 10%, 25% or 40% of each gang keeps fighting during the truce (default 25%).
+- **Truce area (0.5.13-dev)**: Warzone only, 100 m, 200 m or 300 m around the zone centre where ambient police
+  count for the truce, are adopted as truce police and are kept (default 200 m). The effective truce area is
+  `max(live warzone radius, Truce area)`, so it is never smaller than the warzone and a warzone radius change
+  mid-war applies at once; **Warzone only** keeps the old warzone-radius detection. Tradeoff: with Police needed
+  at 1, a wide area means truces start more often and last longer.
 
 Saved setting note (0.5.10-dev): `values.ini` stores the list index, and adding "1 police" at index 0 shifted the
 other choices up one. A **Police needed** index saved by 0.5.9-dev or earlier now picks the next-lower count
@@ -839,17 +848,24 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
   holdout flags are cleared and living fighters are put back on their faction sides, any surviving adopted truce
   police are released (`ped_release`, entries removed without despawn), pursuit state is reset and the 20 s
   cooldown starts. Stopping the war releases truce police and reverts relations too; the next war starts clean.
-  **Truce police that leave the zone** (for example a cop adopted out of a patrol car that drives away) are
-  released when the 1 Hz zone scan does not find them among the peds near the zone centre for 3 consecutive
-  passes (`ped_release`, blip removed, logged as `truce police: released (left the area)`, never despawned); if
-  that leaves no living truce police, the normal 3 s hysteresis ends the truce. The check uses the scan's handle
-  list only, with no extra per-ped calls, and does not touch wanted cops.
+  **Truce police that leave the truce area** (for example a cop adopted out of a patrol car that drives away)
+  are released only once they are beyond the truce area plus 50 m for 3 consecutive 1 Hz passes (`ped_release`,
+  blip removed, never despawned, logged as `truce police: released (left the truce area (D m from the zone, edge
+  E m))`). A truce cop missing from the 128-ped scan is judged by its `ped_info` position, so being crowded out
+  of the scan no longer counts as having left; a valid handle whose `ped_info` fails counts as a miss
+  (`left the truce area (position unknown)`), so it cannot hold the truce open forever. If that leaves no living
+  truce police, the normal 3 s hysteresis ends the truce. Wanted cops are untouched.
+- **Fighting in the truce area (0.5.13-dev)**: while a truce is active, the catch-up pass and the relocation
+  pass follow the truce area (the reclaim line is never inside the truce area + 50 m), so gang fighters sent
+  after truce police outside the warzone are not pulled back to the zone centre or reclaimed and respawned
+  mid-fight. Engage range, pursuit caps and the warzone radius itself are unchanged.
 - **Scan diagnostics (0.5.9-dev)**: while a truce-armed war is running, the 1 Hz scan keeps the count of
-  unadopted ambient law peds in the zone (on foot + in vehicles, whether or not a truce is active) and logs at
+  unadopted ambient law peds in the truce area (on foot + in vehicles, whether or not a truce is active) and logs at
   most once per 10 s `truce: ambient law N (F on foot, V in vehicles) unadopted, P truce police live, need K,
-  zone R m`, so a log shows whether the truce is waiting for law peds or for adoptable ones. The same unadopted
-  count is the `ambient` field of the 5 s telemetry line and its war-long maximum is the `ambient peak` field of
-  the war-end truce summary.
+  zone R m, truce area A m`, so a log shows whether the truce is waiting for law peds or for adoptable ones.
+  The truce-start line and the war-start `police truce on` line also give the truce area and warzone radius. The
+  same unadopted count is the `ambient` field of the 5 s telemetry line and its war-long maximum is the
+  `ambient peak` field of the war-end truce summary.
 - **Limitations**: ambient law peds adopted by another addon or in the player's group cannot be adopted and are
   skipped; `ped_adopt` may refuse a law ped still sitting in a vehicle, and such a ped is simply retried on later
   scans; the scan sees only the nearest 128 peds of any kind around the player inside the zone radius, so in a

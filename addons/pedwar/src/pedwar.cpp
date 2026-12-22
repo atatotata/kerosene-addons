@@ -114,6 +114,10 @@ int g_truceHoldoutIdx = 2;  // 0..3 -> 0, 10, 25, 40 % holdouts per gang
 // 1 -> 2, 2 -> 4, 3 -> 6; old index 0 = 2 now means 1). Accepted for this development build; the default stays 4.
 const int kPoliceNeededChoices[5] = {1, 2, 4, 6, 8};
 const int kTruceHoldoutChoices[4] = {0, 10, 25, 40};
+// 0.5.13 truce area: radius around the zone centre used to detect, adopt and keep truce police. The effective
+// radius is max(g_radius, this), so it is never smaller than the warzone; 0 = Warzone only. Snapshotted at startWar.
+int g_truceAreaIdx = 2;     // 0..3 -> Warzone only, 100 m, 200 m, 300 m (default 200 m)
+const int kTruceAreaChoices[4] = {0, 100, 200, 300};
 
 // Moving war (0.5.7, off by default): rolling road skirmishes while the player drives in Follow-player mode.
 // Snapshotted at startWar, so changes take effect next war.
@@ -375,6 +379,7 @@ int airCrewPending();
 int transportCrewPending();
 int movingCrewPending();
 int trucePoliceAlive();
+float truceAreaRadius();  // 0.5.13: max(live g_radius, Truce area setting), never smaller than the warzone
 int truceReserveSlots(int cap);  // 0.5.13 M2/B: ped slots held back from our spawns for truce police + wanted cops
 void reserveSplit(int cap, int& truceSlots, int& wantedSlots);  // 0.5.13 B: the truce / wanted-cop parts of that
 int wantedCopsAlive();
@@ -475,6 +480,8 @@ size_t g_ammoCursor = 0;
 // truce transition and API call (side_relation, ped_adopt, ped_set_side, ped_release) runs on the UI fiber in tickWar.
 constexpr double kTruceCooldown = 20.0;      // seconds after a truce ends before another may start
 constexpr double kTruceEndHysteresis = 3.0;  // seconds with no truce police and no ambient police before it ends
+constexpr float kTruceAreaReleaseMargin = 50.0f;  // 0.5.13: truce police are released beyond truce area + this
+int g_warTruceArea = 0;          // 0.5.13 snapshot: extra truce area radius in metres (0 = warzone only)
 bool g_warPoliceTruce = false;   // setting on and this war qualifies (a partner faction, adopt API and sides present)
 // 0.5.13 M2: ped slots our own spawns leave free for truce police. Recomputed each tick from the per-war Max
 // Police Needed (g_warTruceNeed) minus the truce police alive now, so adopted truce cops (which are owned
@@ -3423,7 +3430,10 @@ constexpr float kCatchUpFactor = 0.6f;
 constexpr float kCatchUpRunSpeed = 4.0f;  // m/s: the API takes a speed, not a walk/run flag
 
 void catchUpPass() {
-    const float r = float(g_radius);
+    // 0.5.13 truce area: during an active truce the catch-up line follows the truce area (max of live warzone
+    // radius and the Truce area setting), so fighters sent at truce police outside the warzone are not pulled
+    // back to the zone centre mid-fight. Same as before outside a truce and for "Warzone only".
+    const float r = (g_truceActive && g_warPoliceTruce) ? truceAreaRadius() : float(g_radius);
     const float limit = r * kCatchUpFactor;
     const float engage = float(g_engageRange);
     for (Fighter& f : g_fighters) {
@@ -3445,6 +3455,12 @@ void catchUpPass() {
 
 void relocatePass() {
     const float r = float(g_radius);
+    // 0.5.13 truce area: during an active truce the reclaim line is never inside the truce area (+ margin): a
+    // gang fighter sent at a truce cop outside the warzone would otherwise be reclaimed and respawned mid-fight
+    // (chase / reclaim ping-pong). Outside a truce and for "Warzone only" this is the old r * kReclaimFactor.
+    const float reclaimLine = (g_truceActive && g_warPoliceTruce)
+                                  ? std::max(r * kReclaimFactor, truceAreaRadius() + kTruceAreaReleaseMargin)
+                                  : r * kReclaimFactor;
     std::vector<Fighter> doomed;
     int missing[kSideCount] = {};
     int reclaimed = 0;
@@ -3458,7 +3474,7 @@ void relocatePass() {
         // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals,
         // AA gunners and truce police (adopted: never despawned) are left alone until they unload. At most
         // kReclaimPerPass per pass (0.5.3).
-        if (d > r * kReclaimFactor && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole &&
+        if (d > reclaimLine && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole &&
             !f.truceCop && !f.wantedCop) {
             if (f.recruit) {
                 releaseRecruit(f, "left the zone");
@@ -7271,6 +7287,7 @@ void startWar() {
     // missing skips it.
     g_warTruceNeed = kPoliceNeededChoices[clampInt(g_policeNeededIdx, 0, 4)];
     g_warTruceHoldoutPct = kTruceHoldoutChoices[clampInt(g_truceHoldoutIdx, 0, 3)];
+    g_warTruceArea = kTruceAreaChoices[clampInt(g_truceAreaIdx, 0, 3)];  // 0.5.13: 0 = Warzone only
     g_warPoliceTruce = false;
     if (g_policeTruce) {
         int partners = 0;
@@ -7636,8 +7653,10 @@ void startWar() {
                  rTruce, rWanted, rTruce + rWanted, g_effectiveCap);
     }
     if (g_warPoliceTruce)
-        logf(KEROSENE_LOG_INFO, "police truce on (need %d, holdouts %d%%, reserving up to %d ped slots for truce police)",
-             g_warTruceNeed, g_warTruceHoldoutPct,
+        logf(KEROSENE_LOG_INFO,
+             "police truce on (need %d, holdouts %d%%, truce area %.0f m%s, reserving up to %d ped slots for truce police)",
+             g_warTruceNeed, g_warTruceHoldoutPct, double(truceAreaRadius()),
+             g_warTruceArea > 0 ? "" : " (warzone only)",
              std::min(g_warTruceNeed, std::max(0, (g_effectiveCap > 0 ? g_effectiveCap
                                                                        : std::min(g_maxTotal, worldPedLimit())) /
                                                       2)));  // 0.5.13 M2
@@ -9105,6 +9124,13 @@ int releaseAllTrucePolice(const char* why, bool erase) {
     return released;
 }
 
+// 0.5.13 truce area radius: the wider of the live warzone radius (g_radius can change mid-war) and the
+// "Truce area" setting snapshotted for this war (0 = Warzone only). Never smaller than the warzone.
+float truceAreaRadius() {
+    const float setting = float(g_warTruceArea);
+    return setting > float(g_radius) ? setting : float(g_radius);
+}
+
 int trucePoliceAlive() {
     int n = 0;
     for (const Fighter& f : g_fighters)
@@ -9303,8 +9329,8 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
     g_retargetTimer = 3.0;  // fresh fight orders on the next tick
     g_pursueTimer = 1.0;    // and a pursuit pass right away
     logf(KEROSENE_LOG_INFO,
-         "truce: %d ambient police in the area (need %d): %d gangs pause, %d holdouts keep fighting",
-         ambientCount, g_warTruceNeed, gangs, holdouts);
+         "truce: %d ambient police in the area (need %d, truce area %.0f m, warzone %.0f m): %d gangs pause, %d holdouts keep fighting",
+         ambientCount, g_warTruceNeed, double(truceAreaRadius()), double(g_radius), gangs, holdouts);
 }
 
 // End the truce: normal relations, holdout flags cleared and fighters back on their faction sides, surviving
@@ -9371,18 +9397,21 @@ void stopTruce(const char* why) {
 // them either.
 void trucePass(double sinceLast) {
     if (!g_warActive || !g_warPoliceTruce || !g_api || !hasAdopt()) return;
-    // 0.5.12: the tick's shared nearby snapshot (zone centre, g_radius, kTruceScanCap); filter to g_radius
-    // locally when the snapshot was taken at a wider radius.
-    const NearSnapshot* snap = nearSnapshot(g_zoneCentre, float(g_radius), kTruceScanCap);
-    const bool wider = snap->radius > float(g_radius) + 0.01f;
+    // 0.5.13 truce area: the truce scans, adopts and keeps police out to max(worldzone radius, Truce area setting).
+    // Computed live: g_radius can change mid-war (it is never stored).
+    // 0.5.12: the tick's shared nearby snapshot covers the truce area; filter to it locally when the snapshot was
+    // taken at a wider radius.
+    const float area = truceAreaRadius();
+    const NearSnapshot* snap = nearSnapshot(g_zoneCentre, area, kTruceScanCap);
+    const bool wider = snap->radius > area + 0.01f;
     KeroHandle near[kTruceScanCap] = {};
     const NearSnapEntry* nearEntry[kTruceScanCap] = {};
     int found = 0;
     for (int i = 0; i < snap->count && found < kTruceScanCap; ++i) {
         const NearSnapEntry& e = snap->entries[i];
-        // No position to prove an info-failed ped is outside the zone: keep it (the ambient loop skips it, the
-        // truce-cop zone check stays conservative).
-        if (wider && e.infoOk && dist3(e.info.pos, g_zoneCentre) > float(g_radius)) continue;
+        // No position to prove an info-failed ped is outside the truce area: keep it (the ambient loop skips it,
+        // the truce-cop keep/release check treats a missing one by its ped_info position, see below).
+        if (wider && e.infoOk && dist3(e.info.pos, g_zoneCentre) > area) continue;
         near[found] = e.h;
         nearEntry[found] = &e;
         ++found;
@@ -9406,35 +9435,58 @@ void trucePass(double sinceLast) {
     g_truceAmbientFoot = onFoot;
     g_truceAmbientInVeh = inVeh;
     if (ambientCount > g_truceAmbientPeak) g_truceAmbientPeak = ambientCount;
-    // 0.5.9 M1: a truce cop that leaves the zone (e.g. a law ped adopted out of a car that drives away) would keep
-    // trucePoliceAlive() > 0, hold the 3 s end rule and a world-ped slot, and keep drawing gang fighters after it.
-    // The zone scan already returns the nearest kTruceScanCap peds around the zone centre inside g_radius, so a
-    // living truce cop inside the zone is in `near`. No extra ped_info call: match handles against `near` and
-    // release (ped_release, never despawn, blip removed, "left the area") after kTruceZoneMisses consecutive
-    // passes without finding the cop there. Releasing only sets flags on the entry (no erase), so the loop over
-    // g_fighters stays valid, and wanted cops (truceCop == false) are untouched.
+    // 0.5.13 truce area keep/release hysteresis: a truce cop seen in the scan is inside; one missing from the
+    // scan may simply be crowded out of the 128 nearest peds, so its ped_info position decides instead. Inside
+    // the release edge (truce area + kTruceAreaReleaseMargin) the miss counter resets; beyond it the counter
+    // climbs and the cop is released after kTruceZoneMisses consecutive passes, with the distance in the reason.
+    // A valid handle whose ped_info fails (or reports it dead/dying) counts as a miss so it cannot hold the truce
+    // open forever; pollFighters releases dead handles through releaseTruceCop("died"/"lost") as usual.
+    // Releasing only sets flags on the entry (no erase), so the loop over g_fighters stays valid, and wanted cops
+    // (truceCop == false) are untouched.
     constexpr int kTruceZoneMisses = 3;
+    const float releaseEdge = area + kTruceAreaReleaseMargin;
     for (Fighter& f : g_fighters) {
         if (!f.truceCop || f.despawned || !f.alive) continue;
-        bool inZone = false;
+        bool seen = false;
         for (int i = 0; i < found; ++i)
             if (sameHandle(near[i], f.h)) {
-                inZone = true;
+                seen = true;
                 break;
             }
-        if (inZone) {
+        if (seen) {
             f.zoneMiss = 0;
             continue;
         }
-        if (++f.zoneMiss >= kTruceZoneMisses) releaseTruceCop(f, "left the area", false);
+        if (!handleValid(f.h)) {
+            if (++f.zoneMiss >= kTruceZoneMisses) releaseTruceCop(f, "left the truce area (handle gone)", false);
+            continue;
+        }
+        KeroPedInfoV1 fi{};
+        fi.size = sizeof fi;
+        const int32_t irc = g_api->ped_info(g_api->context, f.h, &fi);
+        if (irc == KEROSENE_OK && fi.alive == 1) {
+            const float d = dist3(fi.pos, g_zoneCentre);
+            if (d <= releaseEdge) {
+                f.zoneMiss = 0;
+                continue;
+            }
+            if (++f.zoneMiss >= kTruceZoneMisses) {
+                char why[128];
+                snprintf(why, sizeof why, "left the truce area (%.0f m from the zone, edge %.0f m)", double(d),
+                         double(releaseEdge));
+                releaseTruceCop(f, why, false);
+            }
+            continue;
+        }
+        if (++f.zoneMiss >= kTruceZoneMisses) releaseTruceCop(f, "left the truce area (position unknown)", false);
     }
     // 0.5.9 diagnostics: at most one line per 10 s (1 Hz pass), in both states, so a log shows the unadopted
-    // ambient law peds in the zone against the live (adopted) truce police and the number needed to start.
+    // ambient law peds in the area against the live (adopted) truce police and the number needed to start.
     if (truceWarnDue(g_truceScanWarnAt)) {
         logf(KEROSENE_LOG_INFO,
-             "truce: ambient law %d (%d on foot, %d in vehicles) unadopted, %d truce police live, need %d, zone %.0f m",
+             "truce: ambient law %d (%d on foot, %d in vehicles) unadopted, %d truce police live, need %d, zone %.0f m, truce area %.0f m",
              g_truceAmbient, g_truceAmbientFoot, g_truceAmbientInVeh, trucePoliceAlive(), g_warTruceNeed,
-             double(g_radius));
+             double(g_radius), double(area));
     }
     if (!g_truceActive) {
         if (ambientCount >= g_warTruceNeed && g_elapsed >= g_truceCooldownUntil) startTruce(ambient, ambientCount);
@@ -10200,7 +10252,7 @@ void prewarmNearSnapshot(double dt) {
     }
     if (g_warPoliceTruce && hasAdopt() && g_truceTimer + dt >= 1.0) {
         req[n].c = g_zoneCentre;
-        req[n].r = float(g_radius);
+        req[n].r = truceAreaRadius();  // 0.5.13: truce area (max of warzone radius and the Truce area setting)
         req[n].cap = kTruceScanCap;
         ++n;
     }
@@ -10583,6 +10635,7 @@ void KEROSENE_CALL onRecruitRadius(void*, int32_t value) { g_recruitRadius = cla
 void KEROSENE_CALL onPoliceTruce(void*, int32_t value) { g_policeTruce = value ? 1 : 0; }
 void KEROSENE_CALL onPoliceNeeded(void*, int32_t value) { g_policeNeededIdx = clampInt(value, 0, 4); }
 void KEROSENE_CALL onTruceHoldouts(void*, int32_t value) { g_truceHoldoutIdx = clampInt(value, 0, 3); }
+void KEROSENE_CALL onTruceArea(void*, int32_t value) { g_truceAreaIdx = clampInt(value, 0, 3); }
 // 0.5.7 moving war rows (snapshotted in startWar, so changes take effect next war).
 void KEROSENE_CALL onMovingWar(void*, int32_t value) { g_movingWar = value ? 1 : 0; }
 void KEROSENE_CALL onMovingSpacing(void*, int32_t value) { g_movingSpacingIdx = clampInt(value, 0, 2); }
@@ -10692,6 +10745,7 @@ const char* const kAmmoEmptyOptions[] = {"Melee", "Retreat", "Resupply at anchor
 // 0.5.6 police truce option lists (counts passed to add_list must match these sizes: 5 and 4).
 const char* const kPoliceNeededOptions[] = {"1 police", "2 police", "4 police", "6 police", "8 police"};
 const char* const kTruceHoldoutOptions[] = {"0%", "10%", "25%", "40%"};
+const char* const kTruceAreaOptions[] = {"Warzone only", "100 m", "200 m", "300 m"};  // 0.5.13 truce area
 const char* const kMovingSpacingOptions[] = {"15 s", "20 s", "30 s"};
 const char* const kMovingLeadOptions[] = {"140 m", "180 m", "220 m"};
 const char* const kBackupRadiusOptions[] = {"150 m", "200 m", "250 m"};
@@ -10793,6 +10847,11 @@ void buildMenus() {
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce holdouts",
                                  "Share of each gang that keeps fighting during a truce. Takes effect next war.",
                                  kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce area",
+                                 "Area around the zone centre where ambient police count for the truce and truce police "
+                                 "are kept; never smaller than the warzone. Warzone only = the warzone radius. A wider "
+                                 "area means truces start more often and last longer. Takes effect next war.",
+                                 kTruceAreaOptions, 4, g_truceAreaIdx, onTruceArea, nullptr));
         // 0.5.7 moving war: saved rows, snapshotted at startWar. Follow-player mode only; Fixed mode does nothing.
         saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Moving war",
                                    "Follow mode only: while you drive, rival cars and crews clash on the road ahead "
@@ -11031,6 +11090,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_warPoliceTruce = false;
     g_warTruceNeed = 4;
     g_warTruceHoldoutPct = 25;
+    g_warTruceArea = 0;
     g_warEscMaxTier = 4;  // 0.5.13 M1
     g_backupNoPartnerLogged = false;
     g_recruitLawBackupLogged = false;
@@ -11156,6 +11216,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_policeTruce = g_policeTruce ? 1 : 0;
     g_policeNeededIdx = clampInt(g_policeNeededIdx, 0, 4);
     g_truceHoldoutIdx = clampInt(g_truceHoldoutIdx, 0, 3);
+    g_truceAreaIdx = clampInt(g_truceAreaIdx, 0, 3);  // 0.5.13 truce area: 0 = Warzone only .. 300 m
     // 0.5.7 moving war: clamp the saved values (indices into kMovingSpacingChoices / kMovingLeadChoices).
     g_movingWar = g_movingWar ? 1 : 0;
     g_movingSpacingIdx = clampInt(g_movingSpacingIdx, 0, 2);

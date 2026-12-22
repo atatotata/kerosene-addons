@@ -141,6 +141,18 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
       line now records it when the ped lacks the armed flag. Upgrade recheck finding the old gun in hand counts
       as kept; deferred rechecks with no war epoch are dropped instead of being stamped with the next war;
       re-equip log text corrected (one real round is handed back).
+- **Police truce area (0.5.13-dev, build-validated only, not verified in-game):** the truce is no longer limited
+  to the warzone radius. New saved row **Truce area** (Warzone only / 100 m / 200 m / 300 m, default 200 m,
+  snapshotted at startWar) widens the area used to count, adopt and keep truce police to `max(live warzone
+  radius, Truce area)`. Keep/release hysteresis: a truce cop is released only beyond the truce area + 50 m for 3
+  consecutive 1 Hz passes, with the distance in the release reason; a cop missing from the 128-ped scan is judged
+  by its `ped_info` position (being crowded out no longer counts as leaving; a handle that is gone or whose
+  `ped_info` fails counts as a miss and is released as position unknown). `catchUpPass` and `relocatePass` follow
+  the truce area while a truce is active so fighters sent at truce police outside the warzone are not pulled
+  back or reclaimed mid-fight (engage range and pursuit caps unchanged). The truce-start line, the 10 s
+  diagnostic and the war-start `police truce on` line show truce area and warzone radius; ambient counts cover
+  the truce area. RecruitPass still leaves ambient law peds for the truce. Tradeoff: with Police needed at 1 a
+  wide area means truces start more often and last longer.
 
 ## [Unreleased] - 0.5.12-dev (wanted-all line)
 

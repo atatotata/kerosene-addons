@@ -24,8 +24,10 @@ anti-air run only when the war's Max tier is 3 or more, the Police truce
 reserves ped slots for its police, Wanted backup works in any formation with
 a partner (never adopting in the Target role), tier upgrades do not
 refill finite ammo and are paced, empty-hand repairs give the current
-tier's weapons, wanted cops get a small slot reserve, and a failed boat
-pick falls back to one other enabled transport), all under
+tier's weapons, wanted cops get a small slot reserve, a failed boat
+pick falls back to one other enabled transport, and the Police truce
+covers a wider Truce area (Warzone only / 100 / 200 / 300 m, default
+200 m) beyond the warzone radius), all under
 Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
