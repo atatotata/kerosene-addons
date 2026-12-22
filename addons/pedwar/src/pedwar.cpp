@@ -10788,11 +10788,10 @@ void backupOrderPass() {
                     if (f.despawned || !sameHandle(f.h, h)) continue;
                     if (!f.buster) break;
                     f.launcherHash = kBusterLauncherHash;
-                        f.launcherArmTried = true;
-                        f.launcherInHand = false;
-                        f.launcherEquipPending = false;
-                        break;
-                    }
+                    f.launcherArmTried = true;
+                    f.launcherInHand = false;
+                    f.launcherEquipPending = false;
+                    break;
                 }
             }
             if (r.armed > 0)
