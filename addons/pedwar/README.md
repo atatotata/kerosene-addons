@@ -484,25 +484,37 @@ Addons > Ped War
   OK for a tracked rifle, so it is never trusted by itself. If another weapon is in hand the gunner is not ordered
   to fight that pass and a worker re-equip (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) puts the tracked
   launcher back in hand with no refill. Re-equips are bounded: at most 3 attempts per role assignment (reset only
-  by a confirmed in-hand read); after the last one the role ends and the fighter returns to normal orders (see
-  below). The off-hand `ped_fight` on foot targets still has whatever weapon the game leaves in hand, so a launcher
-  may be fired at people on foot when the game keeps it out; there is no API to force the holster. A dry gunner
-  goes through When Empty instead (see [Finite ammo](#finite-ammo)). Whether the rockets hit the aircraft is up to
-  the game. A crew whose aircraft is briefly lost (left the window, pilot read failed, going down) is held for a
-  10 s grace before it is released, so a short gap causes no crew churn and no role ends; after the grace the crew
-  is unassigned (logged once as `air N left the AA range` when the aircraft still exists) and re-assigned only
-  when an aircraft is back inside 300 m. Released, dead and erased fighters are dropped from the crew before every
-  re-task, dead gunners are replaced, roles are cleared on a switch, and the pilot is re-read from the aircraft.
+  by a confirmed in-hand read); after the last one the role ends as a failed launcher role and the fighter
+  returns to normal orders (see below). The off-hand `ped_fight` on foot targets still has whatever weapon the game
+  leaves in hand, so a launcher may be fired at people on foot when the game keeps it out; there is no API to force
+  the holster. A dry gunner goes through When Empty instead (see [Finite ammo](#finite-ammo)). Whether the rockets
+  hit the aircraft is up to the game. A crew whose aircraft is gone or has no valid pilot is held for a 10 s grace
+  before it is released, so a short gap causes no crew churn and no role ends; an aircraft that still exists but is
+  no longer hostile (truce, alliance) is different: the crew is released at once (not a failure, no
+  `launcherFails`), and the ex-gunners are re-tasked right away (a new target, else the hold/normal orders), so
+  their old `ped_fight` on that pilot is replaced; once a truce ends crews form again. After the grace the crew is
+  unassigned (logged once as `air N left the AA range` when the aircraft still exists) and re-assigned only when an
+  aircraft is back inside 300 m. Released, dead and erased fighters are dropped from the crew before every re-task,
+  dead gunners are replaced, roles are cleared on a switch, and the pilot is re-read from the aircraft.
   When an AA role ends on a living fighter (crew dropped, re-equip attempts exhausted, arm failed, the aircraft
   stayed lost past the grace) the launcher role is cleared and the normal current-tier loadout is queued through
-  the paced arm queue (`ARM_RESTORE`): the new primary is tracked with `min(budget, remaining launcher rounds)`,
-  so ending a role never hands out a fresh full budget (a dry launcher is left to When Empty, a fighter who was a
-  buster and still holds the buster launcher keeps that role). Ex-gunners are not re-picked for 15 s. Gunners are
-  not picked while their When Empty state is active or pending (melee bat or resupply in flight). `aaArmJob`
-  counts an arm as successful only when the launcher give landed AND the explicit-hash tracking succeeded (finite
-  ammo on); `air N lost` is as before (`lost (shot down)` when AA gunners were assigned and it was destroyed,
-  `lost (destroyed)` otherwise, low-altitude removals separately). Only destroyed aircraft (or dead pilots) count
-  as downed, not ones that fly out of range.
+  the paced arm queue (`ARM_RESTORE`): the new primary is tracked with `carry` rounds - the saved pre-launcher rifle
+  count read by the old `gunHash` before the launcher replaced the tracker when that is known (`launcherSavedRounds`;
+  not overwritten while he already holds a launcher, cleared when a different gun is accepted or a normal resupply
+  happens), else the launcher's remaining tracked rounds, else the launcher budget. A carry of 0 (dry launcher, or a
+  saved count of 0) is tracked at 0 rounds and left to When Empty, never turned into a full budget, so ending a role
+  never hands out a fresh full budget. A failure - launcher arm failed, 3 failed re-equips, or 3 failed launcher
+  resupplies - goes through `failLauncherRole`: the buster role is turned off (no re-arm or re-roll as a buster in
+  that war, out of the buster queue), `launcherFails` is incremented (at 2 the fighter is never picked as an AA
+  gunner again that war; not reset by success and not counted for a crew drop, melee strip or a holdout leaving),
+  `aaRole` is cleared so the next AA pass drops him from the crew, and the normal restore runs. A non-failure end
+  (crew drop, holdout leaving) of a buster who still holds the buster launcher keeps that role. Ex-gunners are not
+  re-picked for 15 s. Gunners are not picked while their When Empty state is active or pending (melee bat or
+  resupply in flight). `aaArmJob` counts an arm as successful only when the launcher give landed AND the
+  explicit-hash tracking succeeded (finite ammo on), and its Heavy fallback tracks the gun in hand so the ped is
+  never left untracked/infinite; `air N lost` is as before (`lost (shot down)` when AA gunners were assigned and it
+  was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately). Only destroyed aircraft (or dead
+  pilots) count as downed, not ones that fly out of range.
 - **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
   each other's view. Once a second, per faction, a fighter that is alive, on foot, and either has its nearest
   living enemy beyond **Engage range** or has had no HP drop or nearby death for 8 s counts as idle/far.
@@ -698,14 +710,14 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
     gun in hand (`ped_ammo_set`); it never sets weapon 0 on empty hands. **Launcher resupply (0.5.13-dev):** a
     fighter whose launcher role is still confirmed (anti-air gunner, or a buster whose launcher give landed) gets
     the launcher back instead: the worker re-gives that launcher, untracks it and tracks it again by explicit hash
-    with a fresh launcher budget (twelve of the fighter budget, at least 3 rounds). That is the Resupply path
+    with a fresh launcher budget (a twelfth of the fighter budget, at least 3 rounds). That is the Resupply path
     itself, not a refill: re-assignment and re-arming never re-set a tracked launcher. The worker reports the
     outcome back; the pending flag is cleared either way and the 10 s hold restarts, so a resupply that failed or
     left the ped untracked is retried after another 10 s. If the launcher give landed but the by-hash tracking
     failed, the worker first retries on the weapon in hand (the launcher just equipped, verified back to the
     launcher hash) so the ped is not left untracked; if tracking still fails the role is kept for up to 3 failed
-    resupplies, after which the role ends, the empty state is cleared and the fighter returns to normal orders and
-    a normal loadout. The war summary logs `ammo: resupply outcomes: queued Q, succeeded S, failed F, died before
+    resupplies, after which it ends as a failed launcher role (`failLauncherRole`: buster role off, counted in
+    `launcherFails`), the empty state is cleared and the fighter returns to normal orders and a normal loadout. The war summary logs `ammo: resupply outcomes: queued Q, succeeded S, failed F, died before
     refill D` (D = died in the Resupply empty state before rounds were confirmed again). An arm-queue item whose
     `post_job` fails goes back to the front of the queue instead of being dropped (`ARM_RESTORE` items are paced
     with the upgrade batches).
@@ -1074,8 +1086,14 @@ only for Join A and none for Target).
 (deterministic per faction: 25 % is every 4th fighter, 50 % every 2nd). A worker job gives busters the Hauners H-AT
 launcher and frag grenades; if the give fails the buster falls back to the Heavy loadout (`ped_arm_set` tier 2).
 Under Finite Ammo the launcher is capped by its explicit hash to the same launcher ammo the anti-air gunners use
-(a twelfth of the fighter budget, at least 3 rounds), and the launcher hash is reported back to the fighter. The
-launcher is never re-set on a buster who already has it tracked (no fresh rounds from re-arming).
+(a twelfth of the fighter budget, at least 3 rounds), and the launcher hash is reported back to the fighter only
+when the tracking succeeded (`applyFiniteAmmo`; if the by-hash set fails, the worker retries on the weapon in hand,
+the launcher just equipped, and requires the launcher hash to read back; otherwise the Heavy fallback runs and
+tracks the fallback gun in hand under the finite budget, never leaving the buster untracked/infinite). A buster
+whose launcher gives or re-equips keep failing has a failed launcher role (`failLauncherRole`: no longer a buster,
+no re-arm or re-roll that war, counted in `launcherFails`). The launcher is never re-set on a buster who already
+has it tracked (no fresh rounds from re-arming). Before the launcher replaces the tracker, the tracked rounds of
+his current gun are saved and restored exactly when the buster role ends (saved 0 goes to When Empty).
 
 **Launcher targeting (0.5.13-dev).** Any fighter with a confirmed launcher role (a buster whose launcher give
 landed, reported back by the arm job; the buster roll alone does not count; AA gunners use their own crew path) is
@@ -1101,9 +1119,11 @@ no vehicle target the fighter keeps its normal orders and the game decides which
 launcher fighter follows When Empty like any other gun - Melee strips the launcher and ends the role (bat + normal
 targets), Retreat runs to the anchor, Resupply runs to the anchor and a launcher resupply returns the launcher to a
 fighter whose role is still confirmed. When a launcher role ends (re-equip attempts exhausted, tracking failed
-repeatedly, or a Melee bat / other gun really landed) the launcher hash is cleared and, unless the launcher is dry,
-one paced `ARM_RESTORE` item gives the current-tier loadout carrying `min(budget, remaining launcher rounds)`
-over, so a role change never hands out a fresh full budget; the ex-fighter is left out of launcher roles for 15 s.
+repeatedly, or a Melee bat / other gun really landed) the launcher hash is cleared and, unless the launcher is dry
+and no saved pre-launcher count is known, one paced `ARM_RESTORE` item gives the current-tier loadout carrying the
+saved pre-launcher rifle count exactly (else `min(budget, remaining launcher rounds)`) over, so a role change never
+hands out a fresh full budget (a saved 0 is tracked at 0 rounds and left to When Empty); a failed role (see above)
+counts in `launcherFails` and ends the buster role, and the ex-fighter is left out of launcher roles for 15 s.
 **Launcher notes.** When a wanted cop's car disappears or they get out, the next target pick simply treats them as
 ordinary wanted cops (or as a foot target for a launcher fighter with no vehicle in range).
 

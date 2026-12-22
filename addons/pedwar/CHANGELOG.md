@@ -13,6 +13,27 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
+- **Launcher role follow-up (0.5.13-dev, build-validated only, not verified in-game)**:
+  - A failed launcher role now turns the buster role off first (`failLauncherRole`): the fighter is no longer a
+    buster, is out of the buster arm queue, and is not re-rolled or re-armed as a buster in the same war. Applied
+    to every failure path: 3 failed re-equips, an arm that did not land/track, and 3 failed launcher resupplies.
+    Non-failure buster ends (crew drop, holdout leaving) keep the buster role.
+  - `busterArmJob` reports the launcher role under finite ammo only when tracking succeeded (by hash, or by
+    weapon 0 with the launcher hash verified back); otherwise the Heavy fallback runs and tracks the fallback gun
+    in hand, so no buster is left untracked/infinite. `aaArmJob`'s Heavy fallback also tracks the gun in hand.
+  - `Fighter.launcherFails` counts failed launcher roles (arm failed, exhausted re-equips, 3 failed resupply
+    tracking); at 2 the fighter is never picked as an AA gunner again that war. Not incremented for a crew drop,
+    melee strip or holdout leaving, and not reset on success.
+  - The tracked rounds of the gun held before a launcher role (`launcherSavedRounds`, read by the old `gunHash`)
+    are restored exactly when the role ends (busters included); a saved 0 is tracked at 0 rounds and left to
+    When Empty. Without a saved value the remaining launcher rounds, else the launcher budget, are carried.
+    Cleared when a different gun is accepted or a normal resupply happens. `giveWeaponsFor` now keeps an explicit
+    0-round carry, and the `ARM_RESTORE` worker no longer drops the carry when escalation is off.
+  - AA crew grace (10 s) now applies only when the aircraft is gone or has no valid pilot. An aircraft that still
+    exists but stopped being hostile (truce, alliance) releases the crew at once without counting a failure, and
+    the ex-gunners are re-tasked immediately so their old `ped_fight` on that pilot is replaced; crews form again
+    once the truce ends.
+  - Tooltip: explosive/launcher rounds are a twelfth of the fighter budget (at least 3), not a quarter.
 - **Launcher targeting review fixes (0.5.13-dev, build-validated only, not verified in-game)**: a launcher role is
   now bounded and reversible. Re-equips are capped at 3 per role assignment (reset only by a confirmed in-hand
   read), each `ARM_LAUNCHER_EQUIP` result is sequence-stamped so only provably stale items are ignored; a real
