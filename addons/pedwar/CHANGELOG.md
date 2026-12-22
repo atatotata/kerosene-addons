@@ -35,6 +35,50 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   init log line). Validation is static/build only (build `/W4` clean, 3 exports, offset probe vs 1.10 header
   identical for all prior fields, new fields appended), not verified in-game.
 
+### Fixed
+
+- 0.5.13-dev toggle-combination pass ("most, if not all combinations of toggles can work with each other"):
+  - **Escalation off + Finite Ammo (H1)**: arming no longer stops at the Heavy collection (`ped_arm_set`), which
+    in this game build can leave nothing in hand and made the verify/fallback walk the fighter down to a T0 give
+    loadout or the bat. With `ped_give_weapon` present the worker now gives the Heavy-equivalent loadout directly
+    with `giveWeaponsFor(..., tier 3)` (T0 sidearm + T3 primary, never the T4 explosive), applies the finite cap
+    to the primary and starts tracking; the spawn path, arm queue, resupply and T0 recheck all use it. Only
+    when every give fails does it fall back to `ped_arm_set(2)` and the existing verify/bat path. Without
+    `ped_give_weapon` the old path stays. Tooltip/docs updated.
+  - **Aircraft needs Max tier 3+ (M1)**: `g_warEscMaxTier` is snapshotted at war start (gates are no longer
+    updateEscalation's only cap); `updateAirWaves` returns before its timer when the snapshot is below 3 (no
+    more `air wave skipped: escalation tier below 3` every interval), `updateAntiAir` clears its roles and
+    returns, and the war-start log says `aircraft skipped: needs Escalation max tier 3+ (...)` once. The
+    Aircraft / Anti-air / Max tier tooltips and README say so.
+  - **Ped-slot reservation for the Police truce (M2)**: while a war is armed for the truce, every owned-ped room
+    check (foot waves, recruits, car/air/transport waves, moving-war skirmishes, wanted cops, relocate pass)
+    subtracts `truceReserveSlots(cap)` = `min(need - trucePoliceAlive(), cap / 2)` slots, so `ped_adopt` for
+    truce police does not hit the world-ped cap right after a spawn filled it. Adopted truce police shrink the
+    reservation; it is zero once the active truce holds at least `need` live truce police, and clamped to half
+    the cap so small wars cannot deadlock. `slotUsageText` shows `reserved for truce`; the war-start log says
+    `police truce on (need N, holdouts P%, reserving up to K ped slots for truce police)`.
+  - **Wanted backup in any formation with a partner (M3)**: eligibility now needs at least one partner faction
+    (non-law gang/local plan, the Police truce rule) instead of gang-vs-gang (no law plan, two gangs). In Gangs
+    vs Police the gang partners assist against wanted cops while the law war faction stays outside the backup.
+    Role rules unchanged (Watching all partners, Join faction A faction A only, Target none). In Target (no
+    partner can be assisted) no wanted cops are adopted and no window opens: one
+    `backup: no partner factions can assist in this role; wanted cops not adopted` line per war. While a backup
+    window is active, `recruitPass` leaves ambient law peds for the wanted cops (`recruit scan: N law peds left
+    for wanted backup` once per war); otherwise law recruitment is unchanged.
+  - **Keep wanted down tooltip (M4)**: says it is paused while Wanted backup is armed for the war and resumes
+    next war / when backup is not armed (behaviour unchanged).
+  - **Police truce wording for Gangs vs Police (M5, docs only)**: the menu tooltip and README state that a law
+    war faction counts as police - partner gangs hold fire against each other, not against police (they keep
+    fighting the law war faction and the adopted truce police). Relation matrix unchanged.
+  - **Escalation upgrade + Finite Ammo (L2)**: the tier-rise upgrade skips fighters walking back to their
+    anchor (`ammoWalkingBack`) and marks its arm items `keepRounds`; the worker leaves a finite fighter whose
+    in-hand gun is still tracked by `ped_ammo_get` alone (no re-give, remaining rounds kept - no free refill).
+    Untracked/unknown finite fighters and non-finite fighters keep the previous re-arm behaviour.
+  - **Double log prefix (L3)**: the trains-disabled warning no longer embeds its own `pedwar: ` prefix.
+  - **Crew gender comment/tooltip (L4)**: Factions gender help no longer says category crews are never
+    gender-controlled; it reflects 0.5.12+ (crew-model spawns for Female-only/Male-only factions, category
+    fallback otherwise).
+
 ## [Unreleased] - 0.5.12-dev (wanted-all line)
 
 ### Added

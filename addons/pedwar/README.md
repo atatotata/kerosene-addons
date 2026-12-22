@@ -66,7 +66,11 @@ and safety caps are all menu settings and are saved between sessions.
   native. See [Vehicle waves](#vehicle-waves) and [Transport reinforcements](#transport-reinforcements).
 - **Escalation and aircraft** - optional tiers T0-T4 raise weapons and vehicles over time, and helicopter waves
   (Circle & shoot or Land & rappel) can be sent on their own timer. See [Escalation](#escalation).
-- **Anti-air (gangs)** - when an enemy aircraft comes within range, the nearest gang fighters pick up launchers and
+- **Combination fixes (0.5.13-dev)** - Escalation off + Finite Ammo arms a Heavy-equivalent give loadout
+  instead of falling to T0/bat; Aircraft and anti-air only run when the war's Max tier is 3+ (silent below,
+  one war-start log); Police truce reserves ped slots for its police; Wanted backup works in any formation
+  with a partner and does not adopt in Target role; tier upgrades do not refill finite ammo or re-arm walkers.
+- **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
   engage it (an Escalation toggle, on by default).
 - **Finite ammo (0.5.5)** - every armed fighter can be given a limited ammo budget (60, 120, 240 or 480 rounds) and
   switches to melee, retreat or resupply at the anchor when empty. See [Finite ammo](#finite-ammo).
@@ -75,7 +79,7 @@ and safety caps are all menu settings and are saved between sessions.
   gangs hold fire while a share of each gang keeps fighting. See [Police truce](#police-truce).
 - **Moving war (0.5.7-dev, off by default)** - in Follow-player mode, driving fast makes rival cars and crews clash
   on the road ahead while foot, car and transport waves pause. See [Moving war](#moving-war).
-- **Wanted backup and vehicle busters (0.5.8-dev, off by default)** - in a gang-vs-gang war, police that come for
+- **Wanted backup and vehicle busters (0.5.8-dev, off by default; any partner since 0.5.13-dev)** - in any war with at least one partner faction, police that come for
   you while wanted are adopted as backup targets; your partner gangs turn launchers on their cars. See
   [Wanted backup](#wanted-backup).
 - **Broader police recognition and truce scan diagnostics (0.5.9-dev)** - SWAT & Tactical, Military & Coast Guard
@@ -290,9 +294,10 @@ Addons > Ped War
                                        may be slightly slower (default off; needs a
                                        newer Kerosene, else an info row says so)
     Police truce                       every formation: enough ambient police in the
-                                       zone make the gangs hold fire while a share of
-                                       each gang keeps fighting; a police faction acts
-                                       as police (default off; takes effect next war;
+                                       zone make the partner gangs hold fire against each other while a share of
+                                       each keeps fighting; a law faction counts as
+                                       police, partners still fight it; reserves ped slots
+                                       (default off; takes effect next war;
                                        see "Police truce")
     Police needed                      1 police | 2 police | 4 police | 6 police | 8 police ambient
                                        police in the zone to trigger (default 4; takes
@@ -307,7 +312,7 @@ Addons > Ped War
                                        rolling skirmishes (default 20 s; takes effect next war)
     Skirmish lead                      140 m | 180 m | 220 m ahead of your vehicle
                                        (default 180 m; takes effect next war)
-    Wanted backup                      gang-vs-gang only: while you are wanted, nearby
+    Wanted backup                      any formation with a partner (Watching/Join A/Target)
                                        police become backup targets for your partner
                                        gangs (default off; takes effect next war; see
                                        "Wanted backup")
@@ -331,11 +336,14 @@ Addons > Ped War
   Escalation >
     Escalation                         raise weapons and vehicles over time (default off)
     Step every                         minutes per tier, 1-10 (default 2)
-    Max tier                           highest tier reached, 1-4 (default 4)
+    Max tier                           highest tier reached, 1-4 (default 4); aircraft
+                                       needs 3 or more, below that anti-air is inert
     Start tier                         tier the war starts at, 0-2 (default 0)
-    Upgrade existing fighters          re-arm living fighters when the tier rises (default on)
-    Aircraft                           send an air wave on its own timer (default off;
-                                       needs the air World API)
+    Upgrade existing fighters          re-arm living fighters when the tier rises; with
+                                       Finite Ammo a tracked gun keeps its rounds (default on)
+    Aircraft                           send an air wave once the war reaches tier 3 (needs
+                                       Escalation and Max tier 3+; default off; needs
+                                       the air World API)
     Max aircraft                       1-2 alive at once (default 1)
     Aircraft behaviour                 Circle & shoot | Land & rappel (default Circle & shoot)
   Reinforcements >
@@ -358,7 +366,8 @@ Addons > Ped War
       Limits                           info row; each missing API toggle shows "Needs newer Kerosene"
   You >
     Role                               Watching | Join faction A | Target (default Watching)
-    Keep wanted down                   on/off (default on)
+    Keep wanted down                   on/off (default on); paused while Wanted backup
+                                       is armed for the war
     Faction blips                      on/off (default off)
   Safety >
     Clean up now                       despawn everything this addon owns
@@ -647,6 +656,13 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
 - The settings are snapshotted at war start: Finite Ammo on/off, Ammo per Fighter and When Empty are fixed for the
   war (every arm site, resupply, the melee queues and the empty pass read only the snapshot); changing them
   mid-war takes effect next war. Restores always untrack, whatever the snapshot was.
+- **Escalation off + Finite Ammo (0.5.13-dev):** with Finite Ammo on and Escalation off, arming no longer stops
+  at `ped_arm_set` (the Heavy collection, which in this build can leave nothing in hand and used to drop the
+  fighter to a T0 loadout or the bat). When `ped_give_weapon` is available the worker gives the Heavy-equivalent
+  loadout directly with `giveWeaponsFor` at tier 3 (same T0 sidearm + T3 primary a Heavy escalation fighter gets,
+  never the T4 explosive), caps the rounds and tracks it; the spawn path, the arm queue, resupply and the T0
+  recheck all use this path. Only when every give fails does it fall back to `ped_arm_set` and the verification
+  below. Without `ped_give_weapon` the old `ped_arm_set` behaviour stays.
 - **No weapon in hand fallback (0.5.11-dev, refined 0.5.12-dev):** with Escalation off (or when every give hash
   is blacklisted) the war arms fighters through the engine loadout (`ped_arm_set`); in this game build that can
   leave a ped with nothing in hand, and the game does not make a weaponless ped pursue or fight. After every
@@ -668,7 +684,9 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   fallback. The empty pass only queues this check for a finite fighter that has not reached the empty state yet
   (no When Empty action taken, no melee bat give pending or given): once per episode, then every 10 s while it
   stays marked unarmed (not counted again). When Empty Melee, Retreat and Resupply keep working exactly as
-  before.
+  before. **Escalation upgrade + Finite Ammo (0.5.13-dev):** a tier rise is not a refill - the upgrade skips
+  fighters walking back to their anchor (Retreat/Resupply), and a finite-ammo fighter whose in-hand gun is still
+  tracked by `ped_ammo_get` keeps that gun and whatever rounds remain (no re-give, no re-cap).
 
 ## Police truce
 
@@ -701,6 +719,19 @@ produced one) is skipped. Otherwise the war runs normally and the war-start log 
 `police truce: skipped this war (...)` line when the toggle was on but the war did not qualify; the skip reasons
 are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sides not available).
 
+- **Ped-slot reservation (0.5.13-dev)**: from the moment the war starts with Police truce armed, every
+  owned-ped spawn check leaves room for the truce police: foot waves, ambient recruits, car, air and transport
+  waves, moving-war skirmishes, wanted cops and the relocate pass all subtract
+  `min(need - trucePoliceAlive(), cap / 2)` slots from their room (need = Police needed, truce police alive =
+  living adopted truce cops). The reservation shrinks by itself while the truce holds at least `need` live truce
+  police and is zero once that is reached, so an active truce with enough police no longer holds slots back;
+  adopted truce police still count as owned peds. It is clamped to half the effective cap so a very small Max
+  total peds cannot deadlock spawning, and `slotUsageText` shows it as `reserved for truce`. The war-start log
+  adds `reserving up to K ped slots for truce police`.
+- **Gangs vs Police**: during a truce the partner gangs hold fire against each other, not against police: a law
+  war faction counts as police, so partner mains and holdouts keep fighting it (and the adopted truce police),
+  while the law war faction and the truce police stay neutral to each other. In the same formation ambient
+  police in the zone are still adopted as truce police and a single partner still qualifies.
 - **Area and detection**: once a second a scan calls `peds_near` on the war zone circle (zone centre, zone radius)
   for the nearest **128 peds of any kind** (Kerosene does not clamp the cap; the list comes from the game's
   nearby-ped list around the player, sorted by distance to the player), then filters for living ambient law peds.
@@ -875,9 +906,16 @@ gang-vs-gang war. It is snapshotted at war start, so changing it takes effect ne
   partner fighters only get backup orders while they and the wanted cop are inside it.
 - **Vehicle busters**: 0, 25 or 50 % of partner gang fighters (default 25 %) carry an anti-vehicle launcher.
 
-Eligibility: a gang-vs-gang war (no law faction among the plans, at least two gang/local factions), plus
-`ped_adopt`/`ped_release` and `wanted_get` in the World API. (The Police truce itself now works in every
-formation; Wanted backup keeps this narrower rule.) When the toggle is on but the war does
+Eligibility (0.5.13-dev): any formation with **at least one partner faction** (a gang or local plan, the same
+partner rule as the Police truce), plus `ped_adopt`/`ped_release` and `wanted_get` in the World API. A law war
+faction is not a partner: in Gangs vs Police the gang partners assist against wanted cops while the law war
+faction simply stays outside the backup. The role still decides who is ordered: **Target** has no partner that
+can be ordered, so in that role no wanted cops are adopted at all and the log says `backup: no partner factions
+can assist in this role; wanted cops not adopted` once (no backup window opens). While a backup window is active
+and a law war faction exists, ambient law peds are left to the backup: `recruitPass` skips law recruits (one
+`recruit scan: N law peds left for wanted backup` line per war) so law recruitment does not take the peds or
+slots the wanted cops need; with no backup window active, or no law war faction, law recruitment works as
+before. When the toggle is on but the war does
 not qualify, the war log says `wanted backup: skipped this war (reason)` and `wanted backup off`; when it arms, the
 war log says `wanted backup on (radius R m, vehicle busters P%, end delay 5 s; wanted + score + heat states
 (wanted_state_get))` on World API 1.11+ hosts, or `...; wanted stars only (wanted_get, no wanted_state_get)` on
@@ -885,7 +923,8 @@ older Kerosene.
 
 **Keep wanted down pauses.** While the wanted backup is armed for a war, the `Keep wanted down` clearing is
 suppressed for the whole war (clearing wanted would close the backup window the feature is built around). The menu
-setting itself is untouched and applies again next war.
+setting itself is untouched (the in-game tooltip says so) and it applies again next war, or whenever Wanted
+backup is not armed.
 
 **How it works (0.5.12-dev: every wanted/heat star state).** While this war has Wanted backup armed, every tick
 on the UI thread the mod makes one `wanted_state_get()` call (World API 1.11) and keeps the result in a per-tick
@@ -949,6 +988,29 @@ skipped, and the escalation re-arm can replace a buster's launcher with the tier
 eligibility only checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the all-star
 coverage (wanted stars, law wanted score, red heat stars) relies on what `wanted_state_get` reports and is not
 verified in-game yet - 0.5.12-dev and the merged 0.5.13-dev are build-validated only.
+
+## Toggle combinations (0.5.13-dev)
+
+Some settings only make sense together, and since 0.5.13-dev the menu tooltips, logs and docs say so where it
+matters:
+
+- **Police truce with gangs vs police**: the truce pauses partner gangs against each other, never against a law
+  war faction (or the adopted truce police). From 0.5.13 a truce-armed war also **reserves ped slots** for the
+  truce police: every owned-ped spawn room check (foot waves, car, air and transport waves, moving-war
+  skirmishes, recruits, wanted cops) leaves `min(need - trucePoliceAlive(), cap / 2)` slots free while the truce
+  is armed, so `ped_adopt` does not run into the world-ped cap exactly when the last spawn filled it. The
+  reservation is clamped to half the effective cap (never deadlocking small wars), is zero once the active truce
+  holds at least `need` live truce police, and is included in `slotUsageText` as `reserved for truce`. The war
+  log shows `police truce on (need N, holdouts P%, reserving up to K ped slots for truce police)`.
+- **Aircraft needs Max tier 3+**: with **Escalation** off or **Max tier** below 3 the air-wave timer and
+  anti-air are skipped entirely (no periodic "air wave skipped" lines); the war log says
+  `aircraft skipped: needs Escalation max tier 3+ (...)` once. The Aircraft and Anti-air menu tooltips say so.
+- **Escalation off + Finite Ammo**: arms with the Heavy-equivalent give loadout instead of the Heavy
+  collection; see [Finite ammo](#finite-ammo).
+- **Escalation upgrade + Finite Ammo**: tier upgrades do not refill tracked guns and skip fighters walking back
+  to their anchor; see [Finite ammo](#finite-ammo).
+- **Wanted backup with any partner**: needs at least one gang/local partner faction, not only gang-vs-gang; in
+  **Target** role no wanted cops are adopted; see [Wanted backup](#wanted-backup).
 
 ## World-ped cap
 
@@ -1052,7 +1114,13 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   armed or `wanted_state_get` is unavailable, `heat` prints `look` while the records are being looked for);
   `wanted_state_get` is not called at all while Wanted backup is not armed for the war. The war-end summary adds
   `wanted backup: starts S, active T s, cops adopted A, killed K, released R, buster orders N` when the war
-  started with it armed.
+  started with it armed. 0.5.13: `backup: no partner factions can assist in this role; wanted cops not adopted`
+  once when the role leaves no partner to assist (Target), and one `recruit scan: N law peds left for wanted
+  backup` per war while a backup window holds law recruits back for the wanted cops.
+- Toggle combinations (0.5.13-dev): `aircraft skipped: needs Escalation max tier 3+ (...)` once at war start
+  when Aircraft is on but the war's Max tier is below 3; `police truce on (need N, holdouts P%, reserving up to K
+  ped slots for truce police)` at war start and `reserved for truce` in `slotUsageText`. The trains-disabled
+  warning now reads `pedwar: trains are disabled (unsafe in this game build)` (single prefix).
 - Crew models (0.5.12-dev): a rate-limited `pedwar: crew: faction F is <gender> but its model pool has no usable
   crew model; the crew keeps the category model` warning when a gender-restricted faction has no crew model for
   its pool and falls back to the category call; and a rate-limited `pedwar: crew: faction F crew model could not be

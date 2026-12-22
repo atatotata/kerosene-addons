@@ -18,7 +18,12 @@ wanted/heat star state - wanted stars, law wanted score and red heat stars -
 and vehicle, aircraft and boat crews follow the faction gender setting;
 0.5.13-dev: merges that feature line with the lower idle polling cost pass -
 staggered fighter polling, one shared nearby snapshot per tick and a 10 s
-transport-places rescan throttle), all under
+transport-places rescan throttle - and a toggle-combination pass: Escalation
+off with Finite Ammo arms a Heavy-equivalent give loadout, aircraft and
+anti-air run only when the war's Max tier is 3 or more, the Police truce
+reserves ped slots for its police, Wanted backup works in any formation with
+a partner (never adopting in the Target role), and tier upgrades do not
+refill finite ammo), all under
 Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
