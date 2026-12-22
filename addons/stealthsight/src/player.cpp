@@ -300,6 +300,17 @@ void goLookPoint(Cand& c, double now) {
     if (sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_go_to))
         sight::g_api->ped_go_to(sight::g_api->context, c.ped, c.stepPoint, kWalkSpeed);
 }
+// Walk to the newest lastSeen from the start: used when a glimpse during a search moved it.
+void goLastSeen(Cand& c, double now) {
+    c.arriveWalk = true;
+    c.bestDist = 1e9f;  // the next polled position sets it
+    c.bestDistAt = now;
+    c.lookIdx = 0;
+    c.pausing = false;
+    c.stepAt = now;
+    if (sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_go_to))
+        sight::g_api->ped_go_to(sight::g_api->context, c.ped, c.lastSeen, kWalkSpeed);
+}
 // One frame of the searching walk (0.1.1). `pos` is a freshly polled ped position, or null when this frame has none.
 // First the ped walks to lastSeen. Within kArriveLastSeen of it, or when it has not got closer for kNoProgress, it
 // looks around instead of standing idle: up to kLookPoints spots around lastSeen, one after another, pausing
@@ -565,6 +576,9 @@ void tick() {
                 if (!lk.known) {
                     if (c.reactAt > 0) c.reactPaused = true;  // unknown: pause the reaction clock, no reset
                 } else if (lk.blocked) {
+                    // Glimpsed you, then lost you again: lastSeen moved with the glimpse, so walk there instead of to
+                    // the old place, and start the look-around over.
+                    if (c.reactAt > 0) goLastSeen(c, now);
                     c.reactAt = 0; c.reactLastClearAt = 0; c.reactSpan = 0; c.reactLooks = 0; c.reactPaused = false;
                 } else {
                     const float cd = lk.distance >= 0.f ? lk.distance : c.lastDist;
@@ -635,6 +649,8 @@ void tick() {
                     pos = &info.pos;
                 }
             }
+            // Never give up or change step while it is looking at you: a blocked look restarts the walk above.
+            if (c.reactAt > 0) continue;
             if (searchStep(c, now, pos)) {  // spots run out: gave up, no further task, cooldown applies
                 endSearch(c, now, kEndGaveUp, LoseState::Watching);
                 continue;
