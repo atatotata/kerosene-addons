@@ -16,9 +16,9 @@ const KeroseneApiV1* g_api = nullptr;
 // Shared summary counters (defined in core.cpp / player.cpp; declared here so the header stays untouched).
 long long g_statRaysTotal = 0, g_statRaysMax = 0, g_statTicks = 0;  // reset by the 60 s summary in onTick
 int       g_statDims = 0;                                           // mirrors core's dim table size
-extern long long g_loseAttemptsP, g_loseReturnsP;                   // defined in player.cpp
 
 namespace core { int raysThisFrame(); int dimsActive(); }  // defined in core.cpp (not in sight.h, by design)
+namespace player { int searchSummary(char* out, uint32_t cap); }  // defined in player.cpp: cumulative search tally
 
 void logf(const char* fmt, ...) {
     if (!g_api) return;
@@ -93,13 +93,14 @@ void CALLBACK onTick(void*, double) {  // KeroTickFn (matches register_tick)
         g_summaryAt = now;
         const double avgRays = g_statTicks ? double(g_statRaysTotal) / double(g_statTicks) : 0.0;
         const double avgTick = g_tickN ? g_tickMsSum / double(g_tickN) : 0.0;
+        // 0.1.1: searches since load, by end reason (player.cpp), and their mean length. Cumulative, not reset here.
+        char searches[320];
+        player::searchSummary(searches, uint32_t(sizeof searches));
         logf("stealthsight summary: peds player=%d pairs=%d, rays/frame avg %.2f max %lld, tick ms avg %.3f "
-             "max %.3f, dims %d, lose attempts %lld returns %lld",
-             player::count(), pairs::count(), avgRays, g_statRaysMax, avgTick, g_tickMsMax, g_statDims,
-             g_loseAttemptsP, g_loseReturnsP);
+             "max %.3f, dims %d, %s",
+             player::count(), pairs::count(), avgRays, g_statRaysMax, avgTick, g_tickMsMax, g_statDims, searches);
         g_tickMsSum = 0; g_tickMsMax = 0; g_tickN = 0;
         g_statRaysTotal = 0; g_statRaysMax = 0; g_statTicks = 0;
-        g_loseAttemptsP = 0; g_loseReturnsP = 0;
     } else if (g_summaryAt == 0) {
         g_summaryAt = now;
     }
@@ -203,7 +204,7 @@ void buildMenu() {
 }  // namespace
 }  // namespace sight
 
-KEROSENE_ADDON_MANIFEST("io.github.atatotata.stealthsight", "Stealth Sight", "0.1.0", 12);
+KEROSENE_ADDON_MANIFEST("io.github.atatotata.stealthsight", "Stealth Sight", "0.1.1", 12);
 
 extern "C" {
 
@@ -215,7 +216,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.stealthsight");
     snprintf(out->name, sizeof out->name, "Stealth Sight");
-    snprintf(out->version, sizeof out->version, "0.1.0");
+    snprintf(out->version, sizeof out->version, "0.1.1");
     return KEROSENE_OK;
 }
 
@@ -243,7 +244,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
         sight::g_subOff = api->subscribe(api->context, KEROSENE_EVENT_EFFECTS_OFF, sight::onEvent, nullptr);
         if (sight::g_subDied) sight::g_events = sight::g_subDied;
     }
-    sight::logf("stealthsight: Stealth Sight 0.1.0 ready (ABI %u.%u, game %u)", api->abi_major, api->abi_minor,
+    sight::logf("stealthsight: Stealth Sight 0.1.1 ready (ABI %u.%u, game %u)", api->abi_major, api->abi_minor,
                 api->game_build);
     return KEROSENE_OK;
 }

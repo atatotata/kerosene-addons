@@ -21,8 +21,16 @@ back. "Turn Everything Off" in Kerosene also switches this addon's own toggles o
 
 The experimental lose/search (part 1 only, off by default) watches for a ped that has stayed blind to you
 for a few seconds, is on foot, is not a mission/scripted or law ped, and is more than 6 m away while you are
-not firing. It then clears the ped's tasks once and sends it to the last place it saw you. If it fights you
-again within 3 seconds that counts as a failure; after two failures it is left alone.
+not firing. It then clears the ped's tasks once and sends it to the last place it saw you. When it gets
+within about 3 m of that place (or stops getting closer for about 4 s) it looks around: it walks to up to
+three spots about 4–8 m from that place, one after another, pauses about 1.5 s at each, and leaves a spot
+it cannot reach in about 5 s for the next. When the spots run out it gives up and goes back to watching;
+a 30 s limit is kept as a backstop. While searching it never fights on a single clear look: it has to see
+you continuously for a moment (0.8 s at 25 m or more, falling to 0.2 s at 8 m or less), or react at once
+if you fire while it sees you. If it fights you again within 3 seconds without having seen you, that counts
+as a failure; after two failures it is left alone. After any search ends on a ped (seen, failed, held,
+gave up, time limit, fighting someone else, or gone) that ped is left alone for 6 seconds. The search only
+ever uses the last place it saw you, never where you are now.
 
 ## Defaults
 
@@ -45,7 +53,8 @@ deliberately conservative because ray cost is unmeasured:
 - weather/night factors, the seeing-range distance falloff, and the lowered fire rate (50, restored to an
   assumed 100 — there is no getter) have never been measured against the game;
 - whether a ped can actually be made to lose you has not been probed yet: lose/search is experimental and
-  the reaction probe has not been run.
+  the reaction probe has not been run. The 0.1.1 search timings (reaction time, look-around spots, 6 s
+  cooldown, 0.5 s poll; named in `src/player.cpp`) are untested guesses too.
 
 ## Files
 
