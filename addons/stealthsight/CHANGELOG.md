@@ -10,7 +10,7 @@ Not tested in the game yet: this build has only been compiled, not run.
   default; 10 to 80). While such a ped ignores you, it also ignores other things around it; that is a known
   side effect of how it works and it is untested. This is experimental.
 - New "Lights at night" toggle under General, off by default and needing "Weather and night" on. At night,
-  when a target is near lamps, near headlights, indoors or was just fired at, the target counts as lit and the
+  when a target is near lamps, near headlights, indoors or has just fired, the target counts as lit and the
   night part of the sight score is eased toward no penalty. It never makes sight better than in daylight,
   weather still applies in full, and no other aim penalty was floored, capped or softened. With it off the
   scores are exactly what they were in 0.1.1. It is an estimate only: lamp state and headlights are assumed
