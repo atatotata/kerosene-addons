@@ -370,6 +370,10 @@ int ammoMeleeTries = 0;            // bat give attempts queued this empty episod
     // hostile-to-player probe corrects this fighter again.
     bool orderedPlayer = false;
     double playerFixUntil = 0.0;
+    // 0.5.13 review g: diagnostics for the hostile-to-player probe and creation order tracking.
+    int spawnKind = 0;       // 0 wave, 1 car, 2 air, 3 transport, 5 moving, 4 recruit, 6 truce cop, 7 wanted cop, 8 animal
+    double spawnAt = 0.0;    // g_elapsed when configureFighter first configured this fighter
+    int hostileFixes = 0;    // correction attempts for targeting the player while friendly (0 = never detected)
     // 0.5.13 final review M-B: repair budget for automatic no-weapon gun handouts (maybeQueueRepair): episodes
     // used, earliest time the next episode may be queued (exponential back-off), and the stop flag set when the
     // episode cap is reached. Reset only when the periodic read finds weapon 0 in hand with rounds again.
@@ -438,6 +442,7 @@ void refreshWantedState();  // 0.5.12: per-tick wanted state snapshot (defined w
 const char* wantedStateText(char* buf, size_t n);  // 0.5.13: wanted alliance logs
 void updateWantedAlliance(bool warStarting);       // 0.5.13: wanted alliance state machine (defined after wantedStateText)
 bool hasPedTargetsPlayer();                        // 0.5.13: ABI minor 14 ped_targets_player probe (defined with the probe)
+bool pedCurrentPos(const Fighter& f, KeroVec3& out);  // 0.5.13 review f: fresh ped position for hold orders
 void backupOrderPass();
 std::vector<Fighter> g_pending;
 std::mutex g_pendingMutex;
@@ -605,6 +610,8 @@ int g_allyOnCount = 0, g_allyOffCount = 0;
 // 0.5.13 hostile-to-player probe (ABI minor 14 ped_targets_player): detections and corrections for the war summary.
 int g_hostileDetected = 0, g_hostileCorrected = 0, g_hostileHold = 0;
 int g_hostileByRole[3] = {0, 0, 0};
+int g_hostileSkipped = 0;  // detections not re-tasked (vehicle, AA gunner, ammo walk-back, pending arm/resupply)
+int g_hostileRecur = 0;    // corrections that did not hold: detected again after a correction
 double g_hostileLogAt = -1e9;
 size_t g_hostileCursor = 0;
 struct BusterArmCtx {
@@ -4107,6 +4114,14 @@ void removeBlip(Fighter& f) {
 // ---- war lifecycle ------------------------------------------------------------------------------
 void configureFighter(Fighter& f) {
     if (f.configured || !g_api) return;
+    // 0.5.13 review g: creation diagnostics for the hostile-to-player probe (age since first configuration, kind).
+    f.spawnAt = g_elapsed;
+    if (f.spawnKind == 0) {
+        if (f.animal) f.spawnKind = 8;
+        else if (f.recruit) f.spawnKind = 4;
+        else if (f.truceCop) f.spawnKind = 6;
+        else if (f.wantedCop) f.spawnKind = 7;
+    }
     // 0.5.6: every spawned/recruited/gunner/crew Fighter gets its side through fighterSideFor, so holdout fighters
     // land on their gang's holdout side while a truce runs.
     const uint32_t side = fighterSideFor(f.faction, f.holdout);
@@ -4644,6 +4659,7 @@ void convertCarCrew(CarRun& c) {
             continue;
         }
         Fighter f{};
+        f.spawnKind = 1;  // 0.5.13 review g: creation kind for hostile-probe diagnostics
         f.h = c.crew[i];
         f.faction = c.faction;
         f.type = carCrewType(c.faction);
@@ -5214,6 +5230,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         }
         if (g_api->ped_rappel(g_api->context, a.crew[i]) == KEROSENE_OK) ++g_airRappelled;
         Fighter f{};
+        f.spawnKind = 2;  // 0.5.13 review g: creation kind for hostile-probe diagnostics
         f.h = a.crew[i];
         f.faction = a.faction;
         f.type = a.type;
@@ -5871,6 +5888,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
             continue;
         }
         Fighter f{};
+        f.spawnKind = 3;  // 0.5.13 review g: creation kind for hostile-probe diagnostics
         f.h = t.crew[i];
         f.faction = t.faction;
         f.type = t.theme;
@@ -6453,6 +6471,7 @@ void convertMovingCrew(MovingSkirmish& s) {
                 continue;
             }
             Fighter f{};
+            f.spawnKind = 5;  // 0.5.13 review g: creation kind for hostile-probe diagnostics
             f.h = s.crew[c][i];
             f.faction = s.faction[c];
             f.type = carCrewType(s.faction[c]);
@@ -8264,6 +8283,7 @@ void startWar() {
     g_allyPlayerPed = KeroHandle{};
     g_allyOnCount = g_allyOffCount = 0;
     g_hostileDetected = g_hostileCorrected = g_hostileHold = 0;
+    g_hostileSkipped = g_hostileRecur = 0;
     g_hostileByRole[0] = g_hostileByRole[1] = g_hostileByRole[2] = 0;
     g_hostileLogAt = -1e9;
     g_hostileCursor = 0;
@@ -8599,6 +8619,7 @@ void stopWar(const char* reason) {
     // 0.5.13 wanted alliance and hostile-to-player probe counters for the summary.
     const int allyOn = g_allyOnCount, allyOff = g_allyOffCount;
     const int hostileSeen = g_hostileDetected, hostileFixed = g_hostileCorrected, hostileHoldN = g_hostileHold;
+    const int hostileSkipN = g_hostileSkipped, hostileRecurN = g_hostileRecur;
     const int hostileR0 = g_hostileByRole[0], hostileR1 = g_hostileByRole[1], hostileR2 = g_hostileByRole[2];
     const bool truceEligible = g_warPoliceTruce;  // per-war snapshot for the summary line
     const int truceAmbientPeak = g_truceAmbientPeak;  // 0.5.9: peak unadopted ambient law count this war
@@ -8784,8 +8805,9 @@ void stopWar(const char* reason) {
              ammoResupplied, rFailed, rDied);
     logf(KEROSENE_LOG_INFO,
          "player alliance: on %d, off %d; hostile to player: detected %d (Watching %d, Join faction A %d, Target "
-         "%d), corrected %d, hold orders %d",
-         allyOn, allyOff, hostileSeen, hostileR0, hostileR1, hostileR2, hostileFixed, hostileHoldN);
+         "%d), corrected %d, hold orders %d, not corrected (vehicle/aa/ammo busy) %d, correction did not hold %d",
+         allyOn, allyOff, hostileSeen, hostileR0, hostileR1, hostileR2, hostileFixed, hostileHoldN, hostileSkipN,
+         hostileRecurN);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
@@ -8966,7 +8988,9 @@ void retargetAll() {
             const bool playerHold = f.orderedPlayer && !f.inVehicle && !f.animal && !f.aaRole && !f.truceCop &&
                                     !f.wantedCop && !ammoWalkingBack(f) && handleValid(f.h);
             if (truceHold || playerHold) {
-                g_api->ped_go_to(g_api->context, f.h, f.pos, 1.0f);
+                KeroVec3 here{};
+                pedCurrentPos(f, here);  // 0.5.13 review f: hold at the current ped position, not a stale poll
+                g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
                 if (truceHold) f.truceGoTo = true;
                 if (playerHold) {
                     f.orderedPlayer = false;
@@ -9047,19 +9071,48 @@ bool hasPedTargetsPlayer() {
     return false;
 #endif
 }
+bool isLawTypeFaction(int faction) {
+    return faction == kPoliceFaction || (faction >= 0 && faction < g_planCount && g_plans[faction].type == FT_LAW);
+}
+const char* spawnKindName(int kind) {
+    switch (kind) {
+        case 1: return "car crew";
+        case 2: return "air crew";
+        case 3: return "transport";
+        case 4: return "recruit";
+        case 5: return "moving";
+        case 6: return "truce cop";
+        case 7: return "wanted cop";
+        case 8: return "animal";
+        default: return "wave";
+    }
+}
+bool pedCurrentPos(const Fighter& f, KeroVec3& out) {
+    out = f.pos;
+    if (!g_api || !handleValid(f.h)) return false;
+    KeroPedInfoV1 info{};
+    info.size = sizeof info;
+    if (g_api->ped_info(g_api->context, f.h, &info) != KEROSENE_OK) return false;
+    out = info.pos;
+    return true;
+}
 void hostilePlayerPass() {
 #if defined(KEROSENE_ADDON_ABI_MINOR) && KEROSENE_ADDON_ABI_MINOR >= 14u
     if (!hasPedTargetsPlayer() || g_fighters.empty()) return;
     const size_t total = g_fighters.size();
     KeroVec3 playerAt{};
     const bool havePos = g_havePlayer && g_api->player_pos(g_api->context, &playerAt) == KEROSENE_OK;
+    const bool hasGetSide = KEROSENE_API_HAS(g_api, ped_get_side) && g_api->ped_get_side != nullptr;
     int checked = 0;
     size_t last = g_hostileCursor % total;
     for (size_t k = 0; k < total && checked < kHostileProbePerTick; ++k) {
         const size_t idx = (g_hostileCursor + k) % total;
         last = idx;
         Fighter& f = g_fighters[idx];
-        if (!f.alive || f.despawned || f.animal || f.aaRole || !handleValid(f.h)) continue;
+        if (!f.alive || f.despawned || f.animal || !handleValid(f.h)) continue;
+        // 0.5.13 review a: police are never re-sided or re-tasked. Truce police, wanted cops and every law-type
+        // faction keep their normal relation (the probe does not even read them).
+        if (f.truceCop || f.wantedCop || isLawTypeFaction(f.faction)) continue;
         if (wantsPlayer(f.faction)) continue;  // the role wants the player: not a friendly
         if (g_elapsed < f.playerFixUntil) continue;
         ++checked;
@@ -9067,17 +9120,36 @@ void hostilePlayerPass() {
         if (g_api->ped_targets_player(g_api->context, f.h, &out) != KEROSENE_OK || out != 1) continue;
         ++g_hostileDetected;
         if (g_role >= 0 && g_role < 3) ++g_hostileByRole[g_role];
+        // 0.5.13 review c: every detection arms the per-fighter cooldown, including the branches that do not re-task.
+        f.playerFixUntil = g_elapsed + kHostileFixCooldownS;
+        const bool recur = f.hostileFixes > 0;
+        if (recur) ++g_hostileRecur;  // 0.5.13 review g: detected again after a correction
         const float d = havePos ? dist3(f.pos, playerAt) : 0.f;
-        if (f.inVehicle) {
+        // 0.5.13 review g: diagnostics that separate the candidate causes (all from values this build can read).
+        char state[96];
+        const uint32_t expectedSide = fighterSideFor(f.faction, f.holdout);
+        const uint32_t actualSide = hasGetSide ? g_api->ped_get_side(g_api->context, f.h) : 0u;
+        const char* busy = nullptr;
+        if (f.inVehicle) busy = "in a vehicle";
+        else if (f.aaRole) busy = "aa gunner";
+        else if (ammoWalkingBack(f) || f.ammoEmptyAction != -1) busy = "ammo walk-back";
+        else if (f.ammoMeleePending || f.ammoResupplyPending || f.ammoResupplyCounting || f.launcherEquipPending)
+            busy = "pending arm/resupply";
+        if (busy) {
+            ++g_hostileSkipped;
             if (g_elapsed - g_hostileLogAt >= 10.0) {
                 g_hostileLogAt = g_elapsed;
                 logf(KEROSENE_LOG_INFO,
-                     "hostile: faction %d role %s targets the player at %.0f m (in a vehicle); not re-tasked",
-                     f.faction, roleName(), double(d));
+                     "hostile: faction %d role %s targets the player at %.0f m; not re-tasked (%s)%s; wanted %s; side "
+                     "%08X expected %08X; age %.0f s (%s); alliance %d truce %d; fix #%d",
+                     f.faction, roleName(), double(d), busy, recur ? "; correction did not hold" : "",
+                     wantedStateText(state, sizeof state), unsigned(actualSide), unsigned(expectedSide),
+                     g_elapsed - f.spawnAt, spawnKindName(f.spawnKind), g_wantedAllyActive ? 1 : 0,
+                     g_truceActive ? 1 : 0, f.hostileFixes);
             }
             continue;
         }
-        const uint32_t side = fighterSideFor(f.faction, f.holdout);
+        const uint32_t side = expectedSide;
         if (side) g_api->ped_set_side(g_api->context, f.h, side);
         const bool holdoutNow = f.holdout && g_truceActive && g_warPoliceTruce;
         applyPlayerRelationToSide(holdoutNow ? kHoldoutBase + f.faction : f.faction);
@@ -9088,18 +9160,23 @@ void hostilePlayerPass() {
             g_api->ped_fight(g_api->context, f.h, target);
             f.orderedPlayer = sameHandle(target, g_player);
         } else {
-            g_api->ped_go_to(g_api->context, f.h, f.pos, 1.0f);
+            KeroVec3 here{};
+            pedCurrentPos(f, here);  // 0.5.13 review f: hold at the current ped position, not a stale poll
+            g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
             f.orderedPlayer = false;
             ++g_hostileHold;
         }
-        f.playerFixUntil = g_elapsed + kHostileFixCooldownS;
+        ++f.hostileFixes;
         ++g_hostileCorrected;
         if (g_elapsed - g_hostileLogAt >= 10.0) {
             g_hostileLogAt = g_elapsed;
             logf(KEROSENE_LOG_INFO,
-                 "hostile: faction %d role %s targets the player at %.0f m (on foot); side and player relation "
-                 "re-applied, %s",
-                 f.faction, roleName(), double(d), how);
+                 "hostile: faction %d role %s targets the player at %.0f m; side and player relation re-applied, %s%s; "
+                 "wanted %s; side %08X expected %08X; age %.0f s (%s); alliance %d truce %d; fix #%d",
+                 f.faction, roleName(), double(d), how, recur ? " (correction did not hold)" : "",
+                 wantedStateText(state, sizeof state), unsigned(actualSide), unsigned(expectedSide),
+                 g_elapsed - f.spawnAt, spawnKindName(f.spawnKind), g_wantedAllyActive ? 1 : 0,
+                 g_truceActive ? 1 : 0, f.hostileFixes);
         }
     }
     g_hostileCursor = (last + 1) % total;
@@ -10277,6 +10354,7 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
         f.truceGoTo = false;         // 0.5.13: one own-position order per truce at most
     }
     applyRelations();
+    applyPlayerRelations();  // 0.5.13 review f: player relations stay current across truce changes
     resetPursuitState();
     g_retargetTimer = 3.0;  // fresh fight orders on the next tick
     g_pursueTimer = 1.0;    // and a pursuit pass right away
@@ -10309,6 +10387,7 @@ void endTruce(const char* why) {
         f.lastActivity = g_elapsed;
     }
     applyRelations();
+    applyPlayerRelations();  // 0.5.13 review f: player relations stay current across truce changes
     resetPursuitState();
     g_retargetTimer = 3.0;
     g_pursueTimer = 1.0;
@@ -10334,6 +10413,7 @@ void stopTruce(const char* why) {
     }
     resetPursuitState();
     applyRelations();  // g_truceActive is false: normal matrix
+    applyPlayerRelations();  // 0.5.13 review f: player relations stay current across truce changes
 }
 
 // 1 Hz pass on the UI fiber. Counts living ambient law peds inside the war zone (g_zoneCentre, g_radius: the
@@ -10525,10 +10605,14 @@ int wantedBustersAlive() {
     return n;
 }
 
-// Partners: Watching -> every gang-type plan; Join faction A -> faction 0 only; Target -> none. Police and animals
-// are never partners (kPoliceFaction/kAnimalFaction are not gang plans).
+// 0.5.13 review d: partners against wanted police. Watching -> every gang-type plan. Join faction A -> faction 0
+// only, Target -> none, EXCEPT while the wanted alliance is active: then every partner (non-law) gang may assist
+// against wanted cops in every role, still only with the existing Wanted backup setting on and the same limits
+// (radius, kBackupMaxCops, ped cap, busters share). With Wanted backup off gangs only stay friendly to the player.
+// Police and animals are never partners (kPoliceFaction/kAnimalFaction are not gang plans).
 bool wantedAssistFaction(int faction) {
     if (!g_warWantedBackup || !isPartnerFaction(faction)) return false;
+    if (wantedAllyFaction(faction)) return true;
     if (g_role == 2) return false;
     if (g_role == 1) return faction == 0;
     return true;
@@ -10771,11 +10855,9 @@ void updateWantedAlliance(bool warStarting) {
     if (trigger) {
         g_wantedAllyAt = g_elapsed;
         g_wantedAllyLooking = false;
+        g_wantedAllyLookAt = g_elapsed;  // 0.5.13 review e: look budget starts only on a real trigger
     } else if (looking && g_wantedAllyActive) {
-        if (!g_wantedAllyLooking) {
-            g_wantedAllyLooking = true;
-            g_wantedAllyLookAt = g_elapsed;
-        }
+        g_wantedAllyLooking = true;
         if (g_elapsed - g_wantedAllyLookAt <= kBackupLookupMax) g_wantedAllyAt = g_elapsed;
     } else {
         g_wantedAllyLooking = false;
@@ -10847,11 +10929,9 @@ void wantedPass(double sinceLast) {
     if (trigger) {
         g_backupWantedAt = g_elapsed;
         g_backupLooking = false;
+        g_backupLookStartAt = g_elapsed;  // 0.5.13 review e: the look budget starts only on a real trigger
     } else if (looking && g_backupEpisode) {
-        if (!g_backupLooking) {
-            g_backupLooking = true;
-            g_backupLookStartAt = g_elapsed;
-        }
+        g_backupLooking = true;
         if (g_elapsed - g_backupLookStartAt <= kBackupLookupMax) g_backupWantedAt = g_elapsed;
     } else {
         g_backupLooking = false;
@@ -12011,7 +12091,7 @@ void buildMenus() {
         saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Wanted backup",
                                    "Any formation with at least one partner (gang/local) faction: while you are "
                                    "wanted in any star state, nearby police are adopted as backup targets for your "
-                                   "partner gangs (Watching: all partners, Join faction A: faction A, Target: none; "
+                                   "partner gangs (Watching: all partners, Join faction A: faction A, Target: none; while the wanted alliance is active every partner gang assists in every role, Target included; "
                                    "no adoption when no partner can assist). In Gangs vs Police the law war faction "
                                    "is not a partner. Keep wanted down pauses. Takes effect next war.",
                                    g_wantedBackup, onWantedBackup, nullptr));

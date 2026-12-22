@@ -70,7 +70,8 @@ and safety caps are all menu settings and are saved between sessions.
 - **Combination fixes (0.5.13-dev)** - Escalation off + Finite Ammo arms a Heavy-equivalent give loadout
   instead of falling to T0/bat; Aircraft and anti-air only run when the war's Max tier is 3+ (silent below,
   one war-start log); Police truce reserves ped slots for its police; Wanted backup works in any formation
-  with a partner and does not adopt in Target role; tier upgrades do not refill finite ammo or re-arm fighters running back.
+  with a partner and does not adopt in Target role (unless the wanted alliance is active: then every partner gang
+  helps against wanted cops in Target and Join faction A too); tier upgrades do not refill finite ammo or re-arm fighters running back.
 - **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
   engage it (an Escalation toggle, on by default). Gunners keep their slot while alive and are ordered at the
   aircraft only while the launcher is in hand (up to 3 re-equip tries, then the role ends and the fighter returns to
@@ -1074,6 +1075,14 @@ suppressed for the whole war (clearing wanted would close the backup window the 
 setting itself is untouched (the in-game tooltip says so) and it applies again next war, or whenever Wanted
 backup is not armed.
 
+**Wanted alliance and Wanted backup together (0.5.13-dev).** The alliance does not arm the backup on its own: with
+Wanted backup off, gangs only stay friendly to the player. With Wanted backup on and the alliance active, every
+partner gang can assist against wanted police in every role (Target and Join faction A included), with the existing
+backup limits (radius, at most 6 adopted cops, ped cap, buster share, no adoption while a truce is active). In Target
+and Join faction A that eligibility exists only while the alliance is active: when it ends, the backup window closes
+with `no partner can assist in this role` and the adopted cops are released. Watching is unchanged. The war-start
+backup gate has no role check, so a Target or Join faction A war can use it as soon as the player becomes wanted.
+
 **Wanted alliance (0.5.13-dev, core behaviour, always on, no setting).** While the player has any wanted state -
 wanted stars > 0 (white, hollow or flashing), the law's wanted score > 0, or red heat > 0 (solid or hollow) - every
 partner (non-law) war faction and its holdout side is `KEROSENE_REL_COMPANION` to the player and no gang order may
@@ -1087,7 +1096,12 @@ backup and the role's relations return. A heat LOOKING read never starts the all
 most 8 s. The gamemode log lines are `alliance: gang factions become the player's companions (...)`,
 `alliance: off, wanted state cleared (...)`, `alliance: player ped changed; role relations re-applied` and the
 war-start line, and the summary has `player alliance: on N, off N; hostile to player: detected N (Watching N, Join
-faction A N, Target N), corrected N, hold orders N`.
+faction A N, Target N), corrected N, hold orders N, not corrected (vehicle/aa/ammo busy) N, correction did not hold N`.
+The `hostile:` line also carries the wanted state text, the side the ped reports (`ped_get_side`) against the expected
+side, the fighter's age since first configuration and spawn kind (wave/car crew/air crew/transport/recruit/moving/
+truce cop/wanted cop), the alliance and truce flags and the fix number; `correction did not hold` is appended when the
+same fighter is detected again after a correction. The look-hold budget (8 s for backup and alliance) starts only on
+a real wanted/score/heat trigger, so flapping between LOOKING and a known heat 0 cannot restart it.
 
 **How it works (0.5.12-dev: every wanted/heat star state).** While this war has Wanted backup armed, every tick
 on the UI thread the mod makes one `wanted_state_get()` call (World API 1.11) and keeps the result in a per-tick
@@ -1338,10 +1352,14 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   gang factions become the player's companions (wanted W, score S, heat H, role R); ...` and `pedwar: alliance: off,
   wanted state cleared (...); role relations restored`), a player ped change is logged, and each war logs the start
   line or `alliance: player not wanted at war start`. With World API 1.14 `ped_targets_player` the probe logs at
-  most one line per 10 s: `pedwar: hostile: faction F role R targets the player at D m (on foot|in a vehicle); ...`
-  with how it was corrected (`normal target`, `hold order` or `not re-tasked`), and the summary line `pedwar:
+  most one line per 10 s: `pedwar: hostile: faction F role R targets the player at D m; ...` with how it was handled
+  (`normal target`, `hold order`, or `not re-tasked (in a vehicle|aa gunner|ammo walk-back|pending arm/resupply)`),
+  the wanted text, side against expected side, age and spawn kind, alliance and truce flags, and `correction did not
+  hold` on a repeat detection; police (law factions, truce police, wanted cops) and animals are never probed or
+  re-tasked, and a probe never cancels a run-back, resupply or launcher arm. Summary line: `pedwar:
   player alliance: on N, off N; hostile to player: detected N (Watching N, Join faction A N, Target N), corrected N,
-  hold orders N`. The telemetry line carries `ally 0/1 hostile D/C`.
+  hold orders N, not corrected (vehicle/aa/ammo busy) N, correction did not hold N`. The telemetry line carries
+  `ally 0/1 hostile D/C`.
 - No-weapon fallback (0.5.11-dev, refined 0.5.12-dev): `pedwar: armed: no weapon in hand after <step>; trying
   the T0 give loadout` (or `giving the melee fallback`, or `no ped_give_weapon to fall back on, normal fight
   orders stay`), `pedwar: armed: fighter had no weapon in hand; gave the melee fallback (baseball bat)`,
@@ -1378,12 +1396,13 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   cops (...)`, `backup: wanted state (wanted W, score S, heat H look|unsupported): ...`,
   `backup: wanted cop died|released (reason)`, `backup: over after T s: wanted/heat state cleared (...), ...`,
   `backup: armed N busters (...)` and rate-limited `backup: ...` warnings. The 5 s telemetry line adds `backup A
-  wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when this war has no Wanted backup
-  armed or `wanted_state_get` is unavailable, `heat` prints `look` while the records are being looked for);
-  `wanted_state_get` is not called at all while Wanted backup is not armed for the war. The war-end summary adds
+  wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when `wanted_state_get` is unavailable,
+  `heat` prints `look` while the records are being looked for; 0.5.13 wanted alliance: `wanted_state_get` is read
+  during every war, also without Wanted backup armed). The war-end summary adds
   `wanted backup: starts S, active T s, cops adopted A, killed K, released R, buster orders N` when the war
   started with it armed. 0.5.13: `backup: no partner can assist in this role (Target); wanted cops not adopted`
-  once when the role leaves no partner to assist, and one `recruit scan: N law peds left for wanted backup`
+  once when the role leaves no partner to assist (in Target, and in Join faction A when no faction 0 is present, that
+  is now only while the wanted alliance is not active), and one `recruit scan: N law peds left for wanted backup`
   per war while a backup window holds law recruits back for the wanted cops.
 - Toggle combinations (0.5.13-dev): `aircraft skipped: needs Escalation max tier 3+ (...)` once at war start
   when Aircraft is on but the war's Max tier is below 3; `police truce on (need N, holdouts P%, reserving up to K

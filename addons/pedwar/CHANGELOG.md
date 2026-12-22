@@ -34,6 +34,8 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
+- **Wanted alliance review follow-up (0.5.13-dev, build-validated only, not verified in-game)**: wanted police backup with the alliance active now uses every partner gang against wanted cops in all roles (Target and Join faction A included) while Wanted backup is on, with the existing limits; Target/Join A eligibility closes with the alliance. The hostile-to-player probe never touches police (law factions, truce police, wanted cops) or animals, never re-tasks a fighter in a vehicle, an AA gunner, a fighter running back empty or one with a pending arm/resupply (it still counts and logs them), and always arms the per-fighter cooldown. The probe log now carries wanted text, side against expected side, age, spawn kind, alliance and truce flags and a repeat-detection marker; the summary adds `not corrected` and `correction did not hold` counts. The 8 s LOOKING hold for backup and alliance starts only on a real trigger. Player relations are re-applied on every truce change and hold orders use the current ped position. The Wanted backup tooltip and docs state the alliance override. Failed AA and buster arming posts clear `launcherSavedRounds`.
+
 - **Launcher role follow-up (0.5.13-dev, build-validated only, not verified in-game)**:
   - A failed launcher role now turns the buster role off first (`failLauncherRole`): the fighter is no longer a
     buster, is out of the buster arm queue, and is not re-rolled or re-armed as a buster in the same war. Applied
