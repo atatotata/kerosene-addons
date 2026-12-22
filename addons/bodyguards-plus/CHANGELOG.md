@@ -12,12 +12,13 @@ All notable changes to this project are documented here. The format is based on
   direct fight (`fight`) and the pursuit-start gate (`!g.target.valid()`) then never opened for them;
   a non-empty foe list also stopped follow/catch-up/harden for the whole squad. The provoked target is
   now private to the chasing guard (`g.pursue`/`g.target` only - no `g_foes` entry), so the other
-  guards pursue their own candidates and follow normally. If the ped actually attacks the player or
-  the squad, the normal foe scan still marks it a real foe and everyone defends. Player-ordered Attack
+  guards pursue their own candidates and follow normally. A ped that fights back against
+  only the guard(s) chasing it stays private too; attacking the player, or a guard that is not chasing it,
+  makes it a foe and everyone defends. Player-ordered Attack
   is unchanged (still squad-wide, ordered/direct).
 - **Step-aside cancelled fights.** The line-of-fire step-aside used `taskFollow`, which cancels the
-  `TASK_COMBAT_PED` of a guard that was already fighting a foe - guards 80-128 m from hostiles were
-  re-tasked every few seconds and never closed in. Step-aside now only applies when the guard has no
+  `TASK_COMBAT_PED` of a guard that was already fighting a foe. This may be why guards sometimes stood off
+  from hostiles without pursuing; not confirmed. Step-aside now only applies when the guard has no
   target and no pursuit of its own.
 
 ### Added

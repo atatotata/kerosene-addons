@@ -1724,6 +1724,20 @@ bool cachedFightsSquad(const Entity& e) {
     }
     return inCombatWithSquad(e);
 }
+// 0.1.17: a ped fighting only the guard(s) chasing it is that chase, not an attack on the squad. provokeTarget()
+// makes it fight its guard, so without this the next scan would put it in g_foes and stop everyone else's
+// pursuit and follow again. Attacking you, or a guard that is not chasing it, still makes it a foe.
+bool privateChase(const Entity& e, const Entity& me) {
+    bool chased = false;
+    for (const Guard& g : g_guards)
+        if (g.pursueActive && same(g.pursue, e)) chased = true;
+    if (!chased || cachedAttacksPlayer(e, me)) return false;
+    for (const Guard& g : g_guards) {
+        if (g.pursueActive && same(g.pursue, e)) continue;
+        if (g.deadAt == 0 && alive(g.ped) && inCombatWith(e, g.ped)) return false;
+    }
+    return true;
+}
 // hostileToUs() for the scans, cached for this think cycle (same rule, same short-circuit order).
 bool cachedHostile(const Entity& e, const Entity& me) {
     if (PedInfo* pi = pedInfo(e))
@@ -2072,7 +2086,7 @@ void provokeTarget(const Entity& p, const Entity& guard, double) {
     // 0.1.17: no markFoe here. This chase target belongs to this guard alone (g.pursue/g.target); putting
     // it in the squad-wide g_foes made every other guard take it as a direct fight and blocked their own
     // pursuits/follow (06:41 session: 7 guards parked ~50 m away, only the provoking guard pursued). If the
-    // ped actually attacks the player or the squad, scanFoes() marks it as a real foe and everyone defends.
+    // ped attacks the player or a guard not chasing it, scanFoes() makes it a foe (see privateChase()).
 }
 
 void timelineFollow(Guard& g, const Entity& target, float behind, double now);
@@ -2626,6 +2640,7 @@ void scanFoes(double now, bool hot) {
             const bool attacks = cachedAttacksPlayer(p, me);
             const bool fightsUs = cachedFightsSquad(p);
             if (!attacks && !fightsUs) continue;
+            if (!attacks && privateChase(p, me)) continue;
             // Not currentTarget(p): GET_CURRENT_TARGET_FOR_PED crashed Kerosene on this game build (12/15),
             // and direct == attacks was all it ever decided. A ped shooting at someone else is not ours.
             markFoe(p, now, false, true, attacks);
@@ -2662,7 +2677,7 @@ void markEspAssault(double now, bool hot) {
         ++scanned;
         if (added >= 12 || int(g_foes.size()) >= 24) break;
         const Entity& p = g_snapPeds[i];
-        if (cachedHostile(p, me) && !isFoe(p)) {
+        if (cachedHostile(p, me) && !isFoe(p) && !privateChase(p, me)) {
             markFoe(p, now, true, false, true);
             ++added;
         }
@@ -3120,7 +3135,7 @@ void think(double now) {
                         for (const Foe& f : g_foes)
                             if (same(f.ped, best)) { bf = &f; break; }
                         const char* kind = bf && bf->ordered ? "ordered" : bf && bf->direct ? "direct" : "other";
-                        klog(0, "%s fights foe (%s, %.0f m)", g.name.c_str(), kind, bf ? bestD : 0.f);
+                        klog(0, "%s fights foe (%s, %.0f m)", g.name.c_str(), kind, dist(coords(best), at));
                     }
                 }
             }
@@ -3130,19 +3145,7 @@ void think(double now) {
         // every pursued gang fighter became "hostile" the moment it shot, ending all 7 pursuits).
         const bool pursuingOwn = g.pursueActive && g.target.valid() && same(g.pursue, g.target);
         const bool preempting = g.target.valid() && isFoe(g.target) && !pursuingOwn;
-        // 0.1.17 idle-no-pursuit reasons: count guards the pursuit-start gate below skipped while
-        // candidates exist. One squad line is logged after the loop (throttled to 10 s below).
-        if (!cands.empty() && !g.pursueActive) {
-            const bool gateOpen = !preempting && !g.target.valid() && !gv.valid() &&
-                                  pursuingCount() < g_gangPoint && hasWeaponForFight(g.ped);
-            if (g_hold || g_stationed || g_playerStealth || g.station != 0) nBusy++;
-            else if (preempting || g.target.valid()) nBusy++;
-            else if (gv.valid()) nVeh++;
-            else if (pursuingCount() >= g_gangPoint) nCap++;
-            else if (!hasWeaponForFight(g.ped)) nNoWeapon++;
-            else if (gateOpen && !coolingMemo(cands[0].ped, now)) nCooldown++;
-            else if (gateOpen) nOther++;  // was taken by another guard this tick
-        }
+        bool noWeapon = false;
         if (g.pursueActive) {
             updatePursuit(g, preempting, now, here, radius, gv);
             if (g.pursueActive) continue;
@@ -3152,6 +3155,7 @@ void think(double now) {
         // `!gv.valid()`: it is asked to leave above and starts the pursuit once it is out.
         if (!preempting && !g.target.valid() && !gv.valid() && pursuingCount() < g_gangPoint) {
             if (!hasWeaponForFight(g.ped)) {
+                noWeapon = true;
                 if (now - g.unarmedLogAt > 30.0) {
                     klog(1, "%s has no weapon for pursuit: arming", g.name.c_str());
                     g.unarmedLogAt = now;
@@ -3191,6 +3195,17 @@ void think(double now) {
                     }
             }
             if (g.pursueActive) continue;
+        }
+        // 0.1.17: this guard starts no pursuit this tick although there are candidates: count why.
+        if (!cands.empty()) {
+            bool cooling = false;
+            for (const Cand& c : cands) cooling = cooling || coolingMemo(c.ped, now) != nullptr;
+            if (g.target.valid()) nBusy++;
+            else if (gv.valid()) nVeh++;
+            else if (noWeapon) nNoWeapon++;
+            else if (pursuingCount() >= g_gangPoint) nCap++;
+            else if (cooling) nCooldown++;
+            else nOther++;
         }
 
         // fight over: back to following
@@ -3239,7 +3254,7 @@ void think(double now) {
 
         // in line of fire: step aside (not from a seat: taskFollow would cancel the leave task).
         // 0.1.17: only when this guard has no task of its own - stepAside issues taskFollow, which cancels
-        // the TASK_COMBAT_PED a guard in a direct fight is running (guards 80-128 m away never closed in).
+        // the TASK_COMBAT_PED a guard in a direct fight is running.
         if (!g_foes.empty() && !gv.valid() && !g.target.valid() && !g.pursueActive) {
             for (const Foe& f : g_foes) {
                 if (!alive(f.ped)) continue;
