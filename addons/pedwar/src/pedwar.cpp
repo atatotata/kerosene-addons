@@ -4186,6 +4186,8 @@ void drainPending() {
         // 0.5.6 police truce: a partner spawn arriving during a truce rolls the holdout chance before its side is set.
         if (!f.holdoutRolled && g_truceActive && g_warPoliceTruce && !f.holdout && isPartnerFaction(f.faction))
             f.holdout = truceRollHoldout();
+        // 0.5.13: rolled on the worker during a truce that has ended since; join the normal gang side.
+        if (!g_truceActive || !g_warPoliceTruce) f.holdout = false;
         f.buster = rollingBusterFor(f.faction);  // 0.5.8: vehicle-buster roll, once at Fighter creation
         configureFighter(f);
         if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: armed with a finite budget
