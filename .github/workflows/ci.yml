@@ -89,7 +89,10 @@ jobs:
           })
           $names | ForEach-Object { Write-Host "export: $_" }
           $expected = @('kerosene_addon_info', 'kerosene_addon_init', 'kerosene_addon_shutdown')
-          if ($names.Count -ne 3) { throw "Expected exactly 3 exports in $asi, found $($names.Count)" }
+          $optional = @('kerosene_addon_manifest')  # optional Kerosene Workshop manifest export
+          foreach ($n in $names) {
+            if (($expected -notcontains $n) -and ($optional -notcontains $n)) { throw "Unexpected export in $asi: $n" }
+          }
           foreach ($e in $expected) {
             if ($names -notcontains $e) { throw "Missing export: $e" }
           }

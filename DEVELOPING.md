@@ -42,7 +42,7 @@ build.bat
 
 `build.bat` in each addon finds MSVC itself (or uses an already-set-up developer prompt) and builds against the headers and ViceHook SDK vendored in that addon's `include\` and `third_party\vicehook\`. `package.ps1` (Ped War: `tools\package.ps1`) builds the release zip(s) into the addon's `dist\` folder. Ped War's `tools\package.ps1 -KeroseneDir <built Kerosene checkout>` additionally produces the with-Kerosene-WorldAPI zip.
 
-CI (`.github/workflows/ci.yml`) runs on `windows-latest` for `main` and pull requests: a matrix builds every addon with its own `build.bat`, checks that the `.asi` exports exactly the three Kerosene addon entry points (`kerosene_addon_info`, `kerosene_addon_init`, `kerosene_addon_shutdown`), runs MapContrib's URL-construction self-check, packages the addon and uploads the build and zip artifacts.
+CI (`.github/workflows/ci.yml`) runs on `windows-latest` for `main` and pull requests: a matrix builds every addon with its own `build.bat`, checks that the `.asi` exports the three Kerosene addon entry points (`kerosene_addon_info`, `kerosene_addon_init`, `kerosene_addon_shutdown`) and nothing else except the optional Workshop export `kerosene_addon_manifest`, runs MapContrib's URL-construction self-check, packages the addon and uploads the build and zip artifacts.
 
 ## Releases and tags
 
