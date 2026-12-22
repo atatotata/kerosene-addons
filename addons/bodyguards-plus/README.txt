@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.13 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.14 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.13.1-alpha (addon ABI 1.2).
@@ -37,6 +37,7 @@ Notes
 -----
 - "When You Go Inside" (station) and "Climb & Vault" are experimental and
   default OFF.
+- 0.1.14: Formation Spacing gains a fifth level, "Extra Wide" (4.0x); existing levels and saved settings unchanged.
 - 0.1.13: weapon re-arm (watchdog, Weapons change, Diagnostics Arm Now/Rearm) now re-gives missing
   melee/gun items on a worker job, single-flight with a 2 s queue backoff, and verifies each guard.
 - 0.1.12: pursuit no longer stops or refuses to start at wanted level 3+. The
@@ -55,6 +56,6 @@ Notes
   resumes follow/arm/harden. The addon does not heal it, and a reclaim from state.ini adopts a down guard
   without healing it. 0.1.8 removed the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.13 ready (...)".
+  "Bodyguards+ 0.1.14 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.

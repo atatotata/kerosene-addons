@@ -539,9 +539,12 @@ int g_climb = 0;  // off
 int g_drop = 0, g_avoidWater = 1, g_climbGiveup = 4;
 
 const char* const kHealthNames[] = {"Normal", "Tough (2x)", "Tank (4x)", "Invincible"};
-const char* const kSpacingNames[] = {"Tight", "Normal", "Loose", "Wide"};
-const float kSpacingScales[] = {0.6f, 1.f, 1.6f, 2.4f};
-float spacingScale() { return kSpacingScales[g_spacing < 0 ? 0 : g_spacing > 3 ? 3 : g_spacing]; }
+const char* const kSpacingNames[] = {"Tight", "Normal", "Loose", "Wide", "Extra Wide"};
+const float kSpacingScales[] = {0.6f, 1.f, 1.6f, 2.4f, 4.0f};
+constexpr int kSpacingCount = int(sizeof(kSpacingScales) / sizeof(kSpacingScales[0]));
+float spacingScale() {
+    return kSpacingScales[g_spacing < 0 ? 0 : g_spacing >= kSpacingCount ? kSpacingCount - 1 : g_spacing];
+}
 float spaced(float d) { return d * spacingScale(); }
 
 const float kSlots[kMax][2] = {{-1.4f, -1.2f}, {1.4f, -1.2f}, {-2.4f, -2.6f}, {2.4f, -2.6f},
@@ -3129,7 +3132,7 @@ void loadSettings() {
     g_weapon = ini.geti("hire_weapon", g_weapon);
     g_health = std::max(0, std::min(ini.geti("hire_health", g_health), 3));
     g_count = std::max(1, std::min(ini.geti("hire_count", g_count), kMax));
-    g_spacing = std::max(0, std::min(ini.geti("spacing", g_spacing), 3));
+    g_spacing = std::max(0, std::min(ini.geti("spacing", g_spacing), kSpacingCount - 1));
     g_defend = ini.geti("defend", g_defend ? 1 : 0) != 0;
     g_assist = ini.geti("assist", g_assist ? 1 : 0) != 0;
     g_ride = ini.geti("ride", g_ride ? 1 : 0) != 0;
@@ -3707,8 +3710,10 @@ void buildMenus() {
                       "While you sneak: following guards walk instead of running, move slower, stay out of action mode and start no fights or pursuits on their own (they still defend against real attackers). Crouching itself cannot be forced. Default off.",
                       g_stealthMirror ? 1 : 0,
                       [](void*, int32_t v) { g_stealthMirror = v != 0; saveSettings(); }, nullptr);
-    g_api->add_list(g_ctx, g_behaviour, "Formation Spacing", "How wide the formation is.", kSpacingNames, 4, g_spacing,
-                    [](void*, int32_t v) { g_spacing = std::max(0, std::min(int(v), 3)); saveSettings(); }, nullptr);
+    g_api->add_list(g_ctx, g_behaviour, "Formation Spacing",
+                    "How wide the formation is (follow slots and spawn positions). Extra Wide spreads guards up to ~14 m to the sides.",
+                    kSpacingNames, kSpacingCount, g_spacing,
+                    [](void*, int32_t v) { g_spacing = std::max(0, std::min(int(v), kSpacingCount - 1)); saveSettings(); }, nullptr);
 
     g_api->add_toggle(g_ctx, g_targets, "Auto-attack Hostiles", "Add peds hostile to you to the foe list automatically.",
                       g_espAssault ? 1 : 0, [](void*, int32_t v) { g_espAssault = v != 0; saveSettings(); }, nullptr);
@@ -3791,7 +3796,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.13");
+    snprintf(out->version, sizeof out->version, "0.1.14");
     return KEROSENE_OK;
 }
 
@@ -3817,7 +3822,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.13",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.14",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

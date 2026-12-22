@@ -3,6 +3,15 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.14] - 2026-12-22
+
+### Added
+
+- **Extra Wide formation spacing.** The Behaviour page's Formation Spacing setting has a fifth level, Extra Wide
+  (4.0x, appended after Wide 2.4x), spreading the 7-guard squad's outer slots to about +/-13.6 m to the sides for both
+  spawn positions and follow slots. Default (Normal), the existing four levels and every saved `spacing=` value keep
+  their meaning.
+
 ## [0.1.13] - 2026-12-22
 
 ### Fixed
