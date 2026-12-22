@@ -91,7 +91,7 @@ jobs:
           $expected = @('kerosene_addon_info', 'kerosene_addon_init', 'kerosene_addon_shutdown')
           $optional = @('kerosene_addon_manifest')  # optional Kerosene Workshop manifest export
           foreach ($n in $names) {
-            if (($expected -notcontains $n) -and ($optional -notcontains $n)) { throw "Unexpected export in $asi: $n" }
+            if (($expected -notcontains $n) -and ($optional -notcontains $n)) { throw "Unexpected export in ${asi}: $n" }
           }
           foreach ($e in $expected) {
             if ($names -notcontains $e) { throw "Missing export: $e" }
