@@ -13,6 +13,8 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Changed
 
+- Compatibility re-vendor for Kerosene v0.14.5-alpha (upstream `b7c8893`; fork `feature/world-api-0.14.5` @ `4f592a6`): the vendored `kerosene_addon.h` is byte-identical to the 0.14.2-alpha rebase above (same SHA256, ABI 1.12, minor 12), so there is no code change - Ped War is compatible with Kerosene v0.14.5-alpha / fork World API 1.12 (stock 0.14.5-alpha ABI stays 1.3, loader unchanged, `abi_minor = 1` and `KEROSENE_API_HAS` gating untouched); only `include/VENDORED.md` provenance was re-pinned.
+
 - Merged 0.5.13-dev: combines the two 0.5.12-dev feature lines (both kept in full below) on one branch, built
   against the merged Kerosene World API 1.12 core (`feature/world-api-merged-0142` @ `c13820a`, World API 1.12,
   minor 12: 1.9 world-ped cap + 1.10 model-catalog body copy + 1.11 `wanted_state_get` + 1.12

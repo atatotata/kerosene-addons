@@ -239,6 +239,9 @@ wanted score, red heat stars and their flags, World API 1.11) and `spawn_vehicle
 Copied byte-for-byte from that branch. The pinned commit is in `include\VENDORED.md` and the release workflow builds the bundled Kerosene from
 that exact commit.
 
+Re-vendor check for Kerosene v0.14.5-alpha (`feature/world-api-0.14.5` @ `4f592a6`, upstream `b7c8893`): the header is byte-identical
+to the rebase above (fork World API 1.12, stock ABI still 1.3, no code change), so Ped War stays compatible with 0.14.5-alpha hosts.
+
 Ped War is compiled against this header (rebuild required whenever the header changes, because the World API
 offsets after the stock 1.3 fields shift), still declares `abi_minor = 1`, and gates every World API call with
 `KEROSENE_API_HAS`; it does not check `sizeof(KeroseneApiV1)`. On stock Kerosene 0.14.2-alpha (ABI 1.3 table)
