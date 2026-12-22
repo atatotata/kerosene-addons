@@ -62,7 +62,7 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
     vs Police the gang partners assist against wanted cops while the law war faction stays outside the backup.
     Role rules unchanged (Watching all partners, Join faction A faction A only, Target none). In Target (no
     partner can be assisted) no wanted cops are adopted and no window opens: one
-    `backup: no partner factions can assist in this role; wanted cops not adopted` line per war. While a backup
+    `backup: no partner can assist in this role (Target); wanted cops not adopted` line per war. While a backup
     window is active, `recruitPass` leaves ambient law peds for the wanted cops (`recruit scan: N law peds left
     for wanted backup` once per war); otherwise law recruitment is unchanged.
   - **Keep wanted down tooltip (M4)**: says it is paused while Wanted backup is armed for the war and resumes
@@ -78,6 +78,30 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   - **Crew gender comment/tooltip (L4)**: Factions gender help no longer says category crews are never
     gender-controlled; it reflects 0.5.12+ (crew-model spawns for Female-only/Male-only factions, category
     fallback otherwise).
+- 0.5.13-dev live-feedback pass (build-validated only, not verified in-game):
+  - **Empty-hand repairs keep the tier (A)**: the no-weapon fallback always gave the T0 give loadout, so an
+    Escalation war whose armed fighters read as empty-handed (holstered / not yet in hand) was walked down to
+    T0 guns. Every repair route (arm, recheck, resupply, arm-set recheck) now gives the war's current escalation
+    tier, or the Heavy-equivalent T3 loadout when Escalation is off with Finite Ammo and `ped_give_weapon`; the
+    bat stays the last resort and the log names the loadout given. The gun hash given to each finite-ammo
+    fighter is remembered and `ped_ammo_get` is asked by that hash first, so a holstered gun still counts as
+    armed with its remaining rounds and a repair is not a free refill. (Kerosene's `ped_ammo_set/get` accept
+    weapon 0 only for the gun in hand; an explicit hash is tracked even while holstered.)
+  - **Ped-slot reserve for wanted cops (B)**: while Wanted backup is armed and a partner can assist in the
+    current role, `reserveSplit` keeps `min(2 - wantedCopsAlive(), cap / 2 - truce part)` slots free on top of
+    the truce reserve (together never more than half the cap); applied at every spawn room check and in
+    `slotUsageText` (`reserved for wanted cops`) and the war-start `ped reserves:` line. The wanted-cop pass
+    ignores its own part. Recruit scans now check room per adoption (a pass could adopt past the cap - seen
+    live: 49/48 owned) and log `budget-full N` in the recruit scan line.
+  - **Boat fallback (C)**: a boat pick that finds no water or no shore near the zone is remembered for that
+    zone (cleared when the zone moves materially or a new war starts), boats are skipped by `pickTransport`
+    there, and the wave tries one other enabled, eligible transport for the same faction (car only with Car
+    waves on, drops/plane under their tier gates, within ped room and the 12-vehicle cap), or logs one line.
+  - **Upgrade re-arm pacing (D, precaution)**: tier-rise re-arms are queued once per fighter (later rises
+    coalesce), sent in batches of 3 with a 0.5 s gap, dropped for dead/gone fighters, and always behind new
+    spawns, resupply and empty-hand repairs in the arm queue. A precaution against many weapon handouts at
+    once after a large tier jump - not a fix for any confirmed crash. New spawns, resupply and repairs keep
+    their existing priority path.
 
 ## [Unreleased] - 0.5.12-dev (wanted-all line)
 

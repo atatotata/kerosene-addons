@@ -22,8 +22,10 @@ transport-places rescan throttle - and a toggle-combination pass: Escalation
 off with Finite Ammo arms a Heavy-equivalent give loadout, aircraft and
 anti-air run only when the war's Max tier is 3 or more, the Police truce
 reserves ped slots for its police, Wanted backup works in any formation with
-a partner (never adopting in the Target role), and tier upgrades do not
-refill finite ammo), all under
+a partner (never adopting in the Target role), tier upgrades do not
+refill finite ammo and are paced, empty-hand repairs give the current
+tier's weapons, wanted cops get a small slot reserve, and a failed boat
+pick falls back to one other enabled transport), all under
 Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 

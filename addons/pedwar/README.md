@@ -21,6 +21,7 @@ aircraft and boats.
 - [Vehicle waves](#vehicle-waves) and [Transport reinforcements](#transport-reinforcements)
 - [Escalation](#escalation), [Finite ammo](#finite-ammo), [Police truce](#police-truce),
   [Moving war](#moving-war) and [Wanted backup](#wanted-backup)
+- [Toggle combinations](#toggle-combinations) (0.5.13-dev)
 - [World-ped cap](#world-ped-cap) and [Logging](#logging)
 - [Known limits / World API gaps](#known-limits--world-api-gaps)
 - [FAQ](#faq)
@@ -686,7 +687,15 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   stays marked unarmed (not counted again). When Empty Melee, Retreat and Resupply keep working exactly as
   before. **Escalation upgrade + Finite Ammo (0.5.13-dev):** a tier rise is not a refill - the upgrade skips
   fighters walking back to their anchor (Retreat/Resupply), and a finite-ammo fighter whose in-hand gun is still
-  tracked by `ped_ammo_get` keeps that gun and whatever rounds remain (no re-give, no re-cap).
+  tracked by `ped_ammo_get` keeps that gun and whatever rounds remain (no re-give, no re-cap). Upgrade re-arms
+  are queued per fighter at most once per tier rise (later rises coalesce into the same pending item, which
+  gives the tier current when the worker runs it), sent in small batches with a short gap between them as a
+  precaution against many weapon handouts at once, and new spawns, resupply and no-weapon repairs go first.
+  **No-weapon repairs (0.5.13-dev):** a fighter that reads as empty-handed is given the loadout for the war's
+  current tier (with Escalation off and Finite Ammo, the Heavy-equivalent T3 give loadout); the bat stays the
+  last resort. The gun hash Ped War gave each finite-ammo fighter is remembered and asked `ped_ammo_get` by
+  hash first, so a gun that is merely holstered or not yet in hand still reads as armed with its tracked
+  rounds, and a repair never turns into a free refill.
 
 ## Police truce
 
@@ -726,8 +735,11 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
   living adopted truce cops). The reservation shrinks by itself while the truce holds at least `need` live truce
   police and is zero once that is reached, so an active truce with enough police no longer holds slots back;
   adopted truce police still count as owned peds. It is clamped to half the effective cap so a very small Max
-  total peds cannot deadlock spawning, and `slotUsageText` shows it as `reserved for truce`. The war-start log
-  adds `reserving up to K ped slots for truce police`.
+  total peds cannot deadlock spawning, and `slotUsageText` shows it as `reserved for truce police` (plus
+  `reserved for wanted cops` when Wanted backup holds its own small reserve; see
+  [Toggle combinations](#toggle-combinations)). The war-start log adds `reserving up to K ped slots for truce
+  police`. Each ambient recruit adoption also checks the same room, so a recruit scan can no longer push owned
+  peds past the cap.
 - **Gangs vs Police**: during a truce the partner gangs hold fire against each other, not against police: a law
   war faction counts as police, so partner mains and holdouts keep fighting it (and the adopted truce police),
   while the law war faction and the truce police stay neutral to each other. In the same formation ambient
@@ -910,8 +922,8 @@ Eligibility (0.5.13-dev): any formation with **at least one partner faction** (a
 partner rule as the Police truce), plus `ped_adopt`/`ped_release` and `wanted_get` in the World API. A law war
 faction is not a partner: in Gangs vs Police the gang partners assist against wanted cops while the law war
 faction simply stays outside the backup. The role still decides who is ordered: **Target** has no partner that
-can be ordered, so in that role no wanted cops are adopted at all and the log says `backup: no partner factions
-can assist in this role; wanted cops not adopted` once (no backup window opens). While a backup window is active
+can be ordered, so in that role no wanted cops are adopted at all and the log says `backup: no partner can
+assist in this role (Target); wanted cops not adopted` once (no backup window opens). While a backup window is active
 and a law war faction exists, ambient law peds are left to the backup: `recruitPass` skips law recruits (one
 `recruit scan: N law peds left for wanted backup` line per war) so law recruitment does not take the peds or
 slots the wanted cops need; with no backup window active, or no law war faction, law recruitment works as
@@ -996,19 +1008,36 @@ matters:
 
 - **Police truce with gangs vs police**: the truce pauses partner gangs against each other, never against a law
   war faction (or the adopted truce police). From 0.5.13 a truce-armed war also **reserves ped slots** for the
-  truce police: every owned-ped spawn room check (foot waves, car, air and transport waves, moving-war
-  skirmishes, recruits, wanted cops) leaves `min(need - trucePoliceAlive(), cap / 2)` slots free while the truce
-  is armed, so `ped_adopt` does not run into the world-ped cap exactly when the last spawn filled it. The
-  reservation is clamped to half the effective cap (never deadlocking small wars), is zero once the active truce
-  holds at least `need` live truce police, and is included in `slotUsageText` as `reserved for truce`. The war
-  log shows `police truce on (need N, holdouts P%, reserving up to K ped slots for truce police)`.
+  truce police, and while Wanted backup is armed and a partner can assist in the current role, a smaller
+  reserve for wanted cops: every owned-ped room check (foot waves, car, air and transport waves, moving-war
+  skirmishes, recruits, wanted cops, relocate pass) leaves both reserves free. The truce part is
+  `min(need - trucePoliceAlive(), cap / 2)`; the wanted-cop part is `min(2 - wantedCopsAlive(), cap / 2 - truce
+  part)`, so together they never exceed half the effective cap (no deadlock at small caps) and each shrinks as
+  its own cops are adopted. The wanted-cop adoption pass ignores its own part (it is what fills it); truce
+  adoption is not blocked either. The reserves only stop new spawns, never despawn living fighters, and are
+  zero once the active truce holds at least `need` live truce police (wanted part: two wanted cops, target
+  role or no partner). `slotUsageText` lists `reserved for truce police` and `reserved for wanted cops`; the
+  war log shows `police truce on (need N, holdouts P%, reserving up to K ped slots for truce police)` and one
+  `ped reserves: A slot(s) for truce police + B slot(s) for wanted cops = C of cap D (...)` line.
+- **Ambient recruits respect the cap per adoption (0.5.13-dev)**: a recruit scan used to adopt every eligible
+  ped in one pass, which could push owned peds past the cap (seen live: 49/48 owned); each adoption now checks
+  the same room as a spawn and the scan stops when it is full.
 - **Aircraft needs Max tier 3+**: with **Escalation** off or **Max tier** below 3 the air-wave timer and
   anti-air are skipped entirely (no periodic "air wave skipped" lines); the war log says
   `aircraft skipped: needs Escalation max tier 3+ (...)` once. The Aircraft and Anti-air menu tooltips say so.
 - **Escalation off + Finite Ammo**: arms with the Heavy-equivalent give loadout instead of the Heavy
   collection; see [Finite ammo](#finite-ammo).
 - **Escalation upgrade + Finite Ammo**: tier upgrades do not refill tracked guns and skip fighters walking back
-  to their anchor; see [Finite ammo](#finite-ammo).
+  to their anchor; see [Finite ammo](#finite-ammo). Upgrade re-arms are paced (small batches with a short gap)
+  as a precaution against handing out many weapons at once after a big tier jump.
+- **No-weapon repairs keep the tier (0.5.13-dev)**: when a fighter reads as empty-handed, the repair gives the
+  war's current tier loadout (T3 Heavy-equivalent when Escalation is off with Finite Ammo and `ped_give_weapon`),
+  never a silent drop to T0; the bat stays the last resort. Known rounds are kept per gun, so a repair does not
+  refill ammo; see [Finite ammo](#finite-ammo).
+- **Boat fallback (0.5.13-dev)**: when a boat pick finds no water or no shore near the zone, the wave tries one
+  other enabled, eligible transport for the same faction (car only if Car waves is on, drops/plane under their
+  usual tier gates, within the ped room and 12-vehicle cap). If none qualifies one line says so, and boats are
+  not picked again for that zone until it moves materially or a new war starts.
 - **Wanted backup with any partner**: needs at least one gang/local partner faction, not only gang-vs-gang; in
   **Target** role no wanted cops are adopted; see [Wanted backup](#wanted-backup).
 
@@ -1060,7 +1089,8 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   `car N: arrival d m to goal` line every 5 s while driving, `car N: arrived|gave up after s (re-issues r, best d m)`
   and `car N: unloaded n/c`.
 - Escalation (0.3.0): `pedwar: escalation tier N (weapons X, vehicles Y)` on each tier change, plus
-  `pedwar: escalation upgrade: re-arming N fighters for tier T` when existing fighters are upgraded.
+  `pedwar: escalation upgrade: queued N fighters for tier T (re-arming N at a time, 0.5 s apart; new spawns,
+  resupply and no-weapon repairs go first)` when existing fighters are upgraded (0.5.13-dev: paced, coalesced).
 - Aircraft (0.3.0): one line per spawn (`pedwar: air N (<model>, faction f) spawned at d m, alt a m`), a
   `pedwar: air N lost (...)` line when one is removed (0.5.3: one line per aircraft; `lost (shot down)` when AA
   gunners were assigned and it was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately),
@@ -1114,13 +1144,18 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   armed or `wanted_state_get` is unavailable, `heat` prints `look` while the records are being looked for);
   `wanted_state_get` is not called at all while Wanted backup is not armed for the war. The war-end summary adds
   `wanted backup: starts S, active T s, cops adopted A, killed K, released R, buster orders N` when the war
-  started with it armed. 0.5.13: `backup: no partner factions can assist in this role; wanted cops not adopted`
-  once when the role leaves no partner to assist (Target), and one `recruit scan: N law peds left for wanted
-  backup` per war while a backup window holds law recruits back for the wanted cops.
+  started with it armed. 0.5.13: `backup: no partner can assist in this role (Target); wanted cops not adopted`
+  once when the role leaves no partner to assist, and one `recruit scan: N law peds left for wanted backup`
+  per war while a backup window holds law recruits back for the wanted cops.
 - Toggle combinations (0.5.13-dev): `aircraft skipped: needs Escalation max tier 3+ (...)` once at war start
   when Aircraft is on but the war's Max tier is below 3; `police truce on (need N, holdouts P%, reserving up to K
-  ped slots for truce police)` at war start and `reserved for truce` in `slotUsageText`. The trains-disabled
-  warning now reads `pedwar: trains are disabled (unsafe in this game build)` (single prefix).
+  ped slots for truce police)` and `ped reserves: A slot(s) for truce police + B slot(s) for wanted cops = C of
+  cap D (...)` at war start, `reserved for truce police` / `reserved for wanted cops` in `slotUsageText`. The
+  trains-disabled warning reads `pedwar: trains are disabled (unsafe in this game build)` (single prefix).
+  Boat fallback: `transport fallback: boat failed near the zone; car wave pick for faction F, tier T` (or the
+  plane pick), or one `transport fallback: boat failed near the zone and no other transport is enabled and
+  eligible for faction F (...)` line; boats are not picked again for that zone until it moves or a new war
+  starts. No-weapon repair logs name the loadout given (`trying the T3 give loadout`, `heavy-equivalent (T3)`).
 - Crew models (0.5.12-dev): a rate-limited `pedwar: crew: faction F is <gender> but its model pool has no usable
   crew model; the crew keeps the category model` warning when a gender-restricted faction has no crew model for
   its pool and falls back to the category call; and a rate-limited `pedwar: crew: faction F crew model could not be
