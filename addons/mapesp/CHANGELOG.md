@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (Kerosene 0.14.5 rebuild) - 2026-12-22
 
 - Rebased onto Kerosene **v0.14.5-alpha**: re-vendored `include/kerosene_addon.h`
   byte-for-byte from the Kerosene World API fork (`feature/world-api-0.14.5`,

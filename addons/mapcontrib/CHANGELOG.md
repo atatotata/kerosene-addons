@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (Kerosene 0.14.5 rebuild) - 2026-12-22
 
 - Re-vendored for upstream Kerosene **v0.14.5-alpha** (`b7c8893`), no
   behaviour change:

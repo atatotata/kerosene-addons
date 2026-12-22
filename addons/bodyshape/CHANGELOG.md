@@ -4,27 +4,6 @@ All notable changes to BodyShapeTakeover are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own (`0.1.0` is the first).
 
-## [Unreleased]
-
-### Changed
-
-- **Re-vendored for Kerosene 0.14.5-alpha; same 0.1.0 addon, no source or
-  behaviour changes.** `third_party/vicehook/` is now the ViceHook 0.29.2 SDK
-  shipped with Kerosene 0.14.5-alpha (`VERSION`, `ViceHook.def`, `inc/main.h`,
-  `inc/natives.h`; the 0.28.1 → 0.29.2 change is additive, the addon still
-  exports only `kerosene_addon_info` / `kerosene_addon_init` /
-  `kerosene_addon_shutdown` and reports `abi_major = 1, abi_minor = 0`).
-- Re-vendor check: the Kerosene World-API fork rebased onto 0.14.5-alpha kept
-  `include/kerosene_addon.h` byte-identical (ABI 1.12), so the vendored header
-  is unchanged. Upstream 0.14.5 did not touch core `src/bodyshape.cpp` and the
-  stock addon header is still ABI 1.3.
-- Compatibility notes (README, README.txt, INSTALL.txt, THIRD-PARTY.md): on
-  stock Kerosene 0.14.5-alpha the addon loads but stays inert for the
-  World-API-only features (Body Shape, Takeover, exact body copy, Copy Body
-  from Model); the World-API fork (ABI minor 12) enables Body Shape, Takeover
-  and copy. Clean `/W4` build against the 0.14.5-alpha ViceHook SDK and a clean
-  compile against the stock 0.14.5-alpha addon header.
-
 ## [0.1.0] - 2026-12-22
 
 ### Added
@@ -73,3 +52,22 @@ addon's own (`0.1.0` is the first).
   `.sha256`), vendored ViceHook 0.28.1 SDK, CI/release workflows, MIT LICENSE.
 - Not yet played in game by the author; on stock hosts without the World API the
   addon is inert and only reports the requirement.
+
+### Rebuild for Kerosene 0.14.5-alpha
+
+- **Re-vendored for Kerosene 0.14.5-alpha; same 0.1.0 addon, no source or
+  behaviour changes.** `third_party/vicehook/` is now the ViceHook 0.29.2 SDK
+  shipped with Kerosene 0.14.5-alpha (`VERSION`, `ViceHook.def`, `inc/main.h`,
+  `inc/natives.h`; the 0.28.1 → 0.29.2 change is additive, the addon still
+  exports only `kerosene_addon_info` / `kerosene_addon_init` /
+  `kerosene_addon_shutdown` and reports `abi_major = 1, abi_minor = 0`).
+- Re-vendor check: the Kerosene World-API fork rebased onto 0.14.5-alpha kept
+  `include/kerosene_addon.h` byte-identical (ABI 1.12), so the vendored header
+  is unchanged. Upstream 0.14.5 did not touch core `src/bodyshape.cpp` and the
+  stock addon header is still ABI 1.3.
+- Compatibility notes (README, README.txt, INSTALL.txt, THIRD-PARTY.md): on
+  stock Kerosene 0.14.5-alpha the addon loads but stays inert for the
+  World-API-only features (Body Shape, Takeover, exact body copy, Copy Body
+  from Model); the World-API fork (ABI minor 12) enables Body Shape, Takeover
+  and copy. Clean `/W4` build against the 0.14.5-alpha ViceHook SDK and a clean
+  compile against the stock 0.14.5-alpha addon header.

@@ -4,20 +4,6 @@ All notable changes to Stat Editor are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own (`0.1.0` is the first).
 
-## [Unreleased]
-
-### Changed
-
-- Rebuilt for Kerosene `v0.14.5-alpha` (0.14.5-alpha or later recommended; still
-  stats-only, no World API calls). Re-vendored `include/kerosene_addon.h`
-  byte-for-byte from the World-API fork `feature/world-api-0.14.5` (`4f592a6`,
-  header last changed in `4966583`; fork ABI 1.12, stock ABI 1.3 prefix
-  unchanged) and the ViceHook SDK from upstream `v0.14.5-alpha` (ViceHook
-  0.29.2, additive-only). The addon still reports addon ABI 1.0
-  (`abi_minor = 0`) and gates newer fields with `KEROSENE_API_HAS`, so stock
-  Kerosene 0.12/0.13/0.14.2/0.14.5 load it unchanged; stats, saved `values.ini`
-  labels, Locks and auto-apply are untouched. Version stays 0.3.0.
-
 ## [0.3.0] - 2026-12-22
 
 ### Changed
@@ -42,6 +28,18 @@ addon's own (`0.1.0` is the first).
   longer needs the fork or its World API. It still compiles against the stock 0.14.2-alpha header, reports
   `abi_major=1, abi_minor=0`, exports the same three functions, and is fully functional on stock Kerosene.
 - Version bumped to 0.3.0; release asset `dist\kerosene-statedit-v0.3.0.zip`.
+
+### Rebuild for Kerosene 0.14.5-alpha
+
+- Rebuilt for Kerosene `v0.14.5-alpha` (0.14.5-alpha or later recommended; still
+  stats-only, no World API calls). Re-vendored `include/kerosene_addon.h`
+  byte-for-byte from the World-API fork `feature/world-api-0.14.5` (`4f592a6`,
+  header last changed in `4966583`; fork ABI 1.12, stock ABI 1.3 prefix
+  unchanged) and the ViceHook SDK from upstream `v0.14.5-alpha` (ViceHook
+  0.29.2, additive-only). The addon still reports addon ABI 1.0
+  (`abi_minor = 0`) and gates newer fields with `KEROSENE_API_HAS`, so stock
+  Kerosene 0.12/0.13/0.14.2/0.14.5 load it unchanged; stats, saved `values.ini`
+  labels, Locks and auto-apply are untouched. Version stays 0.3.0.
 
 ## [0.2.3] - 2026-12-21
 

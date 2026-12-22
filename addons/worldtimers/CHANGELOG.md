@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 - 2026-12-22
 
 - First scaffold of **World Timers** as a standalone Kerosene addon (v0.1.0,
   addon ABI 1.1, pre-release, not functional yet). A `World Timers` page under
