@@ -308,7 +308,9 @@ Addons > Ped War
     Truce area                         Warzone only | 100 m | 200 m | 300 m around the
                                        zone centre where police count for the truce and
                                        truce police are kept; never smaller than the
-                                       warzone (default 200 m; takes effect next war)
+                                       warzone (default 200 m; takes effect next war; needs
+                                       World API 1.13 for areas beyond your own nearby list,
+                                       otherwise best effort from it)
     Moving war                         follow mode only: while you drive, rival cars and
                                        crews clash on the road ahead; foot, car and
                                        transport waves pause while rolling (default off;
@@ -735,6 +737,13 @@ takes effect next war):
   `max(live warzone radius, Truce area)`, so it is never smaller than the warzone and a warzone radius change
   mid-war applies at once; **Warzone only** keeps the old warzone-radius detection. Tradeoff: with Police needed
   at 1, a wide area means truces start more often and last longer.
+  Detection beyond the player's own nearby list needs a Kerosene with `peds_near_wide` (World API 1.13); on an
+  older host the truce falls back to `peds_near`, which is best effort from the player's own short list, and logs
+  `truce: this Kerosene has no peds_near_wide; the truce area is limited to the player's own nearby list (keep
+  Truce area small)` once per war. Live truce police are capped at `max(need, 8)`, never above half the ped cap
+  and nearest to the zone first; cops beyond the limit stay ambient (still counted in the diagnostic) and are
+  adopted later if slots free up. Detection itself is best effort: a dense crowd can still keep distant law peds
+  out of the scan.
 
 Saved setting note (0.5.10-dev): `values.ini` stores the list index, and adding "1 police" at index 0 shifted the
 other choices up one. A **Police needed** index saved by 0.5.9-dev or earlier now picks the next-lower count
@@ -858,7 +867,12 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
 - **Fighting in the truce area (0.5.13-dev)**: while a truce is active, the catch-up pass and the relocation
   pass follow the truce area (the reclaim line is never inside the truce area + 50 m), so gang fighters sent
   after truce police outside the warzone are not pulled back to the zone centre or reclaimed and respawned
-  mid-fight. Engage range, pursuit caps and the warzone radius itself are unchanged.
+  mid-fight. For 15 s after a truce ends the wider reclaim line is kept so distant fighters can walk back, and
+  ambient recruits are not released inside truce area + 50 m while the truce runs. Engage range, pursuit caps
+  and the warzone radius itself are unchanged. Precaution: during a truce, a partner fighter on foot with no
+  target gets one walk-to-its-own-position order per truce (never repeated each tick; not for gunners, ammo
+  walkers, holdouts, animals, crews in vehicles or cops) so a combat task still aimed at another gang is
+  dropped; this is a precaution and is not proven to be the cause of gang deaths during truces.
 - **Scan diagnostics (0.5.9-dev)**: while a truce-armed war is running, the 1 Hz scan keeps the count of
   unadopted ambient law peds in the truce area (on foot + in vehicles, whether or not a truce is active) and logs at
   most once per 10 s `truce: ambient law N (F on foot, V in vehicles) unadopted, P truce police live, need K,

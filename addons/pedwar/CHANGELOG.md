@@ -3,13 +3,31 @@
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own `addon_info.version`, not a SemVer promise. Ped War is built against
-the custom Kerosene World API fork (fork addon ABI 1.12, minor 12, rebased on
+the custom Kerosene World API fork (fork addon ABI 1.13, minor 13, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
 unavailable, (before World API 1.9) the world-ped cap falls back to the compiled 48, (before 1.11) Wanted back
 uses `wanted_get` stars only, and (before 1.12) vehicle, aircraft and boat crews keep the category models; on
 stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
 
 ## [Unreleased] - 0.5.13-dev
+
+### Fixed
+
+- **Police truce outside the warzone (0.5.13-dev, build-validated only, not verified in-game)** - `Truce area`
+  setting (Warzone only / 100 / 200 / 300 m, default 200 m, snapshotted at war start; effective radius
+  `max(live warzone radius, setting)`) with keep/release hysteresis (adopt inside the area, release only beyond
+  area + 50 m for 3 consecutive 1 Hz passes; a cop missing from the scan is judged by its `ped_info` position;
+  handle gone / `ped_info` fail counts as a miss with `left the truce area (handle gone | position unknown)`).
+  Detection and adoption use `peds_near_wide` (vendored header, World API fork ABI 1.13, Kerosene commit
+  `cc6c03d`; the host walk is cached and stepped per frame, the truce pass reads `ped_info` at most 128 times at
+  1 Hz and the scan is kept separate from the shared nearby snapshot) when `KEROSENE_API_HAS` finds it, else
+  fall back to `peds_near` and log once per war that the truce area is limited. Live truce police capped at
+  `max(need, 8)`, never above half the ped cap, nearest to the zone first; cops beyond stay ambient. After a
+  truce ends the wider reclaim line is kept 15 s; during a truce `releaseRecruitsBeyond` uses at least truce
+  area + 50 m. Precaution: during a truce a partner fighter on foot with no target gets one own-position
+  `ped_go_to` per truce (not proven to be the cause of gang deaths during truces). Tradeoff: with need 1, a
+  wide area means truces start more often and last longer; detection is best effort. Holdout and relation rules
+  unchanged.
 
 ### Changed
 

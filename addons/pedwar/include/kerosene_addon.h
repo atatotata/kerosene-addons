@@ -17,7 +17,7 @@
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
  * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
  * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
- * after wanted_state_get). Check KEROSENE_API_HAS(api, field)
+ * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -32,7 +32,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 12u
+#define KEROSENE_ADDON_ABI_MINOR 13u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1554,6 +1554,15 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* spawn_boat_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
                                                   uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
                                                   uint32_t peds_cap);
+
+    /* peds_near_wide (fork ABI 1.13, minor 13): appended after spawn_boat_crew_model. UI fiber only, like peds_near.
+     * Same arguments and rules as peds_near (an all-zero pos means the player, entries are within `radius` of pos,
+     * nearest first, at most `cap`), but it is not limited to the player's own short nearby list: a cached walk
+     * starts from that list, expands the nearby lists of the peds found (farthest from the player first) and adds
+     * the occupants of nearby vehicles, a couple of lists per frame while callers keep asking. Best effort: the
+     * walk covers a bounded number of lists per cycle, results are reused for a short time and filtered again on
+     * every call, so a crowd can keep distant peds out. Returns the number of handles written. */
+    uint32_t(KEROSENE_CALL* peds_near_wide)(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
