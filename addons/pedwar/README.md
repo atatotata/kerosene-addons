@@ -1353,10 +1353,10 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   wanted state cleared (...); role relations restored`), a player ped change is logged, and each war logs the start
   line or `alliance: player not wanted at war start`. With World API 1.14 `ped_targets_player` the probe logs at
   most one line per 10 s: `pedwar: hostile: faction F role R targets the player at D m; ...` with how it was handled
-  (`normal target`, `hold order`, or `not re-tasked (in a vehicle|aa gunner|ammo walk-back|pending arm/resupply)`),
+  (`normal target`, `hold order`, or `side and player relation re-applied, not re-tasked (in a vehicle|aa gunner|ammo walk-back|pending arm/resupply)`, logged on its own 10 s throttle),
   the wanted text, side against expected side, age and spawn kind, alliance and truce flags, and `correction did not
   hold` on a repeat detection; police (law factions, truce police, wanted cops) and animals are never probed or
-  re-tasked, and a probe never cancels a run-back, resupply or launcher arm. Summary line: `pedwar:
+  re-tasked, a busy fighter keeps his side and player relation re-applied without a task change, and a probe never cancels a run-back, resupply or launcher arm. New wave/relocate fighters get their army side (or truce holdout side) right after spawn on the worker, so they never wait in the game's default group for a UI tick. Summary line: `pedwar:
   player alliance: on N, off N; hostile to player: detected N (Watching N, Join faction A N, Target N), corrected N,
   hold orders N, not corrected (vehicle/aa/ammo busy) N, correction did not hold N`. The telemetry line carries
   `ally 0/1 hostile D/C`.

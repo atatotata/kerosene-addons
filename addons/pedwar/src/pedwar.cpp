@@ -333,6 +333,7 @@ struct Fighter {
     bool truceCop = false;
     int zoneMiss = 0;         // 0.5.9 M1: consecutive 1 Hz zone scans that did not find this truce cop
     bool holdout = false;
+    bool holdoutRolled = false;  // 0.5.13 review 1: spawnOne already rolled the truce holdout and set the side
     // 0.5.8 wanted backup: wantedCop = adopted ambient law ped that came for the wanted player (never despawned);
     // buster = this gang fighter was rolled as a vehicle buster (anti-vehicle launcher), busterArmed = queued.
     bool wantedCop = false;
@@ -613,6 +614,7 @@ int g_hostileByRole[3] = {0, 0, 0};
 int g_hostileSkipped = 0;  // detections not re-tasked (vehicle, AA gunner, ammo walk-back, pending arm/resupply)
 int g_hostileRecur = 0;    // corrections that did not hold: detected again after a correction
 double g_hostileLogAt = -1e9;
+double g_hostileBusyLogAt = -1e9;  // 0.5.13 review 4: separate throttle for the busy (relation-only) hostile lines
 size_t g_hostileCursor = 0;
 struct BusterArmCtx {
     unsigned epoch = 0;
@@ -3580,6 +3582,24 @@ void noteModelBlacklisted(const char* name) {
     }
 }
 
+// 0.5.13 review 1: side snapshot for worker spawns. The UI fiber fills it when the job is posted (fighterSideFor
+// incl. the holdout side while a truce runs), so the worker never reads UI-owned side state; the epoch guard and the
+// cancel flag are checked before the set, so a stale war or removed side is never written.
+struct SpawnSide {
+    uint32_t base = 0;     // faction side (g_sides[faction] at post time)
+    uint32_t holdout = 0;  // holdout side while a truce holdout applies, else 0
+    int holdoutPct = 0;    // truce holdout percentage at post time (0 = never roll)
+};
+SpawnSide spawnSideFor(int faction) {
+    SpawnSide s;
+    s.base = fighterSideFor(faction, false);
+    if (g_truceActive && g_warPoliceTruce && isPartnerFaction(faction) && g_holdoutSides[faction]) {
+        s.holdout = fighterSideFor(faction, true);
+        s.holdoutPct = clampInt(g_warTruceHoldoutPct, 0, 100);
+    }
+    return s;
+}
+
 // Spawns one fighter on the worker fiber. Returns a KEROSENE_* code: KEROSENE_LIMIT is the world-ped cap,
 // which callers must treat as "stop this wave", not "retry".
 // allowCover = false for wave/relocate spawns: PREFER_COVER collects six candidates and spends placement probes,
@@ -3589,7 +3609,7 @@ void noteModelBlacklisted(const char* name) {
 // whose every model is blacklisted returns KEROSENE_ERROR and the caller stops the wave (logged once there).
 int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& anchor, float minRadius,
                  float maxRadius, const KeroVec3 anchors[kMaxFactions], unsigned epoch, bool allowCover,
-                 std::vector<Fighter>& out) {
+                 const SpawnSide& ss, std::vector<Fighter>& out) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
     (void)epoch;  // seed now comes from the monotonic query serial instead
     const int count = plan.modelCount;
@@ -3627,6 +3647,12 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
             noteModelBlacklisted(name);
             continue;
         }
+        // 0.5.13 review 1: the ped gets its army side right after spawn, so it never sits in the game's default
+        // group until configureFighter (up to one UI tick). Snapshot side from the job context; epoch/cancel guarded.
+        const bool holdoutRoll = ss.holdoutPct > 0 && ss.holdout != 0 && int(rnd() % 100u) < ss.holdoutPct;
+        const uint32_t earlySide = holdoutRoll ? ss.holdout : ss.base;
+        if (earlySide && g_api && !g_cancelSpawn && epoch == g_warEpoch.load())
+            g_api->ped_set_side(g_api->context, h, earlySide);
         // Spawned: fall through to the fighter setup below with `name`, `q` and `h` in scope.
         // 0.5.12: arm verdict (WPN_*): WPN_MELEE = nothing in hand was found and the melee bat fallback was given;
         // WPN_UNARMED = nothing in hand and the bat give failed too (walk-to-target orders in retargetAll instead
@@ -3639,6 +3665,8 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         f.h = h;
         f.faction = faction;
         f.type = plan.type;
+        f.holdout = holdoutRoll;         // 0.5.13 review 1: rolled on the worker so the early side matches
+        f.holdoutRolled = ss.holdoutPct > 0;  // drainPending must not roll a second time
         f.animal = plan.type == FT_ANIMAL;
         f.meleeFallback = armStatus == WPN_MELEE;
         f.unarmed = armStatus == WPN_UNARMED;
@@ -3798,6 +3826,7 @@ struct StartCtx {
     int reserve = 0;      // 0.5.13 review M1: peds this job still has to spawn (counted as in flight in the room maths)
     KeroVec3 centre;
     KeroVec3 anchors[kMaxFactions];
+    SpawnSide sides[kMaxFactions];  // 0.5.13 review 1: early side per faction, snapshotted at post time
     float minRadius;
     float maxRadius;
 };
@@ -3819,7 +3848,7 @@ void startJob(void* user) {
                 continue;
             }
             const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], float(g_spawnMin),
-                                        float(g_spawnMax), ctx->anchors, epoch, true, batch);
+                                        float(g_spawnMax), ctx->anchors, epoch, true, ctx->sides[ctx->fi], batch);
             ++ctx->k;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -3832,7 +3861,8 @@ void startJob(void* user) {
             }
         } else if (ctx->animalsDone < ctx->animals) {
             const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
-                                        ctx->minRadius, ctx->maxRadius, ctx->anchors, epoch, false, batch);
+                                        ctx->minRadius, ctx->maxRadius, ctx->anchors, epoch, false, SpawnSide{},
+                                        batch);
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -3880,6 +3910,7 @@ struct WaveCtx {
     KeroVec3 centre;   // one zone snapshot per wave, shared by the spawn anchors and the log
     KeroVec3 anchors[kMaxFactions];
     unsigned epoch;
+    SpawnSide side;  // 0.5.13 review 1: side snapshot taken on the UI fiber when this wave was posted
     int reserve = 0;  // 0.5.13 review M1: peds this wave/relocate job still has to spawn (counted in flight)
 };
 
@@ -3893,7 +3924,8 @@ void waveJob(void* user) {
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
         const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor,
-                                    float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, false, batch);
+                                    float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, false, ctx->side,
+                                    batch);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
@@ -4016,6 +4048,7 @@ void relocatePass() {
         ctx->plan = g_plans[faction];
         ctx->anchor = anchors[faction];
         ctx->centre = g_zoneCentre;
+        ctx->side = spawnSideFor(faction);
         for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
         ctx->epoch = g_warEpoch.load();
         ctx->reserve = count;
@@ -4151,7 +4184,8 @@ void drainPending() {
     g_spawnedTotal += int(arrived.size());
     for (Fighter& f : arrived) {
         // 0.5.6 police truce: a partner spawn arriving during a truce rolls the holdout chance before its side is set.
-        if (g_truceActive && g_warPoliceTruce && !f.holdout && isPartnerFaction(f.faction)) f.holdout = truceRollHoldout();
+        if (!f.holdoutRolled && g_truceActive && g_warPoliceTruce && !f.holdout && isPartnerFaction(f.faction))
+            f.holdout = truceRollHoldout();
         f.buster = rollingBusterFor(f.faction);  // 0.5.8: vehicle-buster roll, once at Fighter creation
         configureFighter(f);
         if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: armed with a finite budget
@@ -8544,6 +8578,7 @@ void startWar() {
     ctx->animals = g_animalCount;
     ctx->centre = g_spawnCentre;
     for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = g_anchor[i];
+    for (int i = 0; i < kMaxFactions; ++i) ctx->sides[i] = spawnSideFor(i);
     ctx->minRadius = g_spawnMin;
     ctx->maxRadius = g_spawnMax;
     ctx->reserve = ctx->animals;  // 0.5.13 review M1: every ped this deployment still has to spawn is in flight
@@ -9135,13 +9170,20 @@ void hostilePlayerPass() {
         else if (ammoWalkingBack(f) || f.ammoEmptyAction != -1) busy = "ammo walk-back";
         else if (f.ammoMeleePending || f.ammoResupplyPending || f.ammoResupplyCounting || f.launcherEquipPending)
             busy = "pending arm/resupply";
+        const uint32_t side = expectedSide;
+        const bool holdoutNow = f.holdout && g_truceActive && g_warPoliceTruce;
+        // 0.5.13 review 4: a busy fighter still gets its side and the player relation re-applied (no task change), so
+        // a stray fight is at least backed by the right relationship while he runs back, resupplies or crew-arms.
+        if (side) g_api->ped_set_side(g_api->context, f.h, side);
+        applyPlayerRelationToSide(holdoutNow ? kHoldoutBase + f.faction : f.faction);
         if (busy) {
             ++g_hostileSkipped;
-            if (g_elapsed - g_hostileLogAt >= 10.0) {
-                g_hostileLogAt = g_elapsed;
+            if (g_elapsed - g_hostileBusyLogAt >= 10.0) {  // own throttle for the busy lines
+                g_hostileBusyLogAt = g_elapsed;
                 logf(KEROSENE_LOG_INFO,
-                     "hostile: faction %d role %s targets the player at %.0f m; not re-tasked (%s)%s; wanted %s; side "
-                     "%08X expected %08X; age %.0f s (%s); alliance %d truce %d; fix #%d",
+                     "hostile: faction %d role %s targets the player at %.0f m; side and player relation re-applied, "
+                     "not re-tasked (%s)%s; wanted %s; side %08X expected %08X; age %.0f s (%s); alliance %d truce %d; "
+                     "fix #%d",
                      f.faction, roleName(), double(d), busy, recur ? "; correction did not hold" : "",
                      wantedStateText(state, sizeof state), unsigned(actualSide), unsigned(expectedSide),
                      g_elapsed - f.spawnAt, spawnKindName(f.spawnKind), g_wantedAllyActive ? 1 : 0,
@@ -9149,10 +9191,6 @@ void hostilePlayerPass() {
             }
             continue;
         }
-        const uint32_t side = expectedSide;
-        if (side) g_api->ped_set_side(g_api->context, f.h, side);
-        const bool holdoutNow = f.holdout && g_truceActive && g_warPoliceTruce;
-        applyPlayerRelationToSide(holdoutNow ? kHoldoutBase + f.faction : f.faction);
         const KeroHandle target = chooseTarget(f, g_havePlayer);
         const char* how = "hold order";
         if (handleValid(target)) {
@@ -9776,6 +9814,7 @@ void updateWaves(double dt) {
     ctx->plan = g_plans[faction];
     ctx->anchor = anchors[faction];
     ctx->centre = centre;
+    ctx->side = spawnSideFor(faction);
     for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
     ctx->epoch = g_warEpoch.load();
     ctx->reserve = count;
@@ -10413,7 +10452,7 @@ void stopTruce(const char* why) {
     }
     resetPursuitState();
     applyRelations();  // g_truceActive is false: normal matrix
-    applyPlayerRelations();  // 0.5.13 review f: player relations stay current across truce changes
+    if (g_warActive) applyPlayerRelations();  // 0.5.13: not after resetPlayerRelations during stopWar (g_warActive false)
 }
 
 // 1 Hz pass on the UI fiber. Counts living ambient law peds inside the war zone (g_zoneCentre, g_radius: the
@@ -10667,9 +10706,9 @@ int releaseAllWantedCops(const char* why, bool erase) {
 bool rollingBusterFor(int faction) {
     if (!g_warWantedBackup || g_warBustersPct <= 0) return false;
     if (!isPartnerFaction(faction) || faction < 0 || faction >= kMaxFactions) return false;
-    // 0.5.8 review L4: only partner-faction gang fighters roll as busters (Watching: every gang; Join faction A:
-    // faction A only; Target: none) - matches the README wording.
-    if (!wantedAssistFaction(faction)) return false;
+    // 0.5.8 review L4: only partner-faction gang fighters roll as busters. 0.5.13: the role is no longer consulted
+    // here (the arm and order loops check wantedAssistFaction, so a Target / Join A war can still use busters once
+    // the wanted alliance makes partners eligible); Watching count is unchanged.
     ++g_backupBusterCounter[faction];
     const int every = g_warBustersPct >= 50 ? 2 : 4;
     return (g_backupBusterCounter[faction] % every) == 0;
