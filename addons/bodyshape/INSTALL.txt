@@ -1,0 +1,112 @@
+BodyShapeTakeover v0.1.0 - install guide
+========================================
+
+BodyShapeTakeover is a standalone Kerosene addon: one root menu page, "Body
+Shape & Takeover", with the Body Shape editor for non-story Model Changer
+models, exact NPC body copy onto Jason / Lucia, the Copy Body from Model
+catalog picker and the Remembered Takeover section (remember / auto-resume a
+model with its exact outfit). It is not part of core Kerosene, modifies no
+Kerosene files, and does not need Stat Editor (Stat Editor 0.3.0 is stats-only;
+the Body Shape/Takeover features moved here).
+
+WHAT YOU NEED
+-------------
+- Grand Theft Auto VI (PC) with Kerosene (https://kerosene.gg) installed;
+  Kerosene 0.14.5-alpha or later recommended.
+- Kerosene World API 1.7 for Body Shape and Remembered Takeover, World API 1.8
+  for exact NPC body copy, World API 1.10 for the Copy Body from Model catalog
+  picker (the feature/world-api-0.14.2 or merged World-API fork, or newer; the
+  fork rebased on 0.14.5 is ABI minor 12).
+  Stock Kerosene 0.12/0.13/0.14.2/0.14.5 still loads the addon - stock
+  0.14.5-alpha included, it ships no World API - so the addon is inert for
+  World-API features there; the page opens, shows
+  "Needs Kerosene World API 1.7/1.8/1.10" on the affected rows and the actions
+  only notify. The World-API fork enables Body Shape, Takeover and copy.
+- The release zip: kerosene-bodyshape-takeover-v0.1.0.zip
+
+INSTALL
+-------
+1. Close the game.
+2. Open the zip. Copy mods\BodyShapeTakeover.asi into the addon folder under
+   your GTA VI install, next to Kerosene's own files:
+
+       mods\Kerosene\addons\io.github.atatotata.bodyshape\BodyShapeTakeover.asi
+
+   Create the io.github.atatotata.bodyshape folder if it does not exist.
+3. Start the game and open the Kerosene menu.
+4. Go to Addons -> BodyShapeTakeover. The root page is "Body Shape & Takeover".
+
+The README.txt and THIRD-PARTY.md in the zip are documentation only.
+
+FIRST USE
+---------
+- Body Shape: become a non-story human model with Model Changer > Become Them.
+  "Current Model" shows the model; the six group links (Chest, Belly & Waist,
+  Hips & Butt, Legs, Arms & Shoulders, Back & Neck) open sliders for the
+  controls that model has; values are saved per model by core Kerosene in
+  bodyshape.ini. Jason / Lucia use the built-in Wardrobe > Body Shape instead.
+  "Reset Current Model" and "Reset All Models" clear the saved model profile(s).
+- Exact NPC Copy (World API 1.8): "NPC Copy Radius" (1..50 m, default 15, saved)
+  sets how far "Copy Body from Nearest NPC" looks for a living human ped whose
+  exact body is copied onto the story character (Jason / Lucia, only while
+  playing them untransformed). "Clear Copied Body" drops the copy. The "Exact
+  NPC Copy" row shows the stored copy and its source.
+- Copy from Model (World API 1.10): "Choose a Model" opens "Copy Body from
+  Model". Type a "Filter" (saved), browse with "Page" 0..25 (100 models per
+  page), pick a model in "Model List", then "Copy Body from Model" copies the
+  exact body of the nearest live NPC of that model within the NPC Copy Radius
+  onto Jason / Lucia (untransformed only; no NPC is spawned, so it fails
+  politely when none of that model is nearby). "Clear Selection" forgets the
+  picked model.
+- Remembered Takeover (World API 1.7): "Remember This Model Takeover" captures
+  the model you are in now and its exact outfit (runs on Kerosene's worker
+  fiber and can take a few seconds), "Forget Remembered Takeover" clears it,
+  "Resume Takeover Now" switches at once. "Auto-resume Takeover on Load" is
+  persisted by core Kerosene in takeover.ini (not in this addon's values.ini)
+  and applies from the next load. Core auto-resume fires once after about 4 s
+  of settled play when no mission, phone call, fade or other job is active;
+  Model Changer > Restore Original Character clears the remembered takeover.
+- Performance: the Body Shape world sync, Exact NPC Copy poll (at most once a
+  second) and catalog recount only run while the Body Shape UI is active
+  (Kerosene menu open, or within 15 s of the last Body Shape / picker action).
+  The catalog is recounted on first use, on Filter/Page changes, on menu open
+  and at most every 30 s while active; the picker page is rebuilt only on a
+  real change.
+
+UPGRADING
+---------
+Close the game and replace BodyShapeTakeover.asi with the new one. Your saved
+Filter and NPC Copy Radius live in values.ini in the addon folder (managed by
+Kerosene) and are kept. Body Shape profiles (bodyshape.ini) and the remembered
+takeover (takeover.ini) belong to core Kerosene and are untouched by upgrading
+or removing the addon.
+
+UNINSTALL
+---------
+Close the game and delete the folder
+
+    mods\Kerosene\addons\io.github.atatotata.bodyshape\
+
+Nothing else was changed by the addon.
+
+TROUBLESHOOTING
+---------------
+- No BodyShapeTakeover entry: look in ViceHook.log for "bodyshape:" or
+  "addon io.github.atatotata.bodyshape". "bodyshape: BodyShapeTakeover 0.1.0
+  ready (...)" means it loaded. A rejected-ABI line means Kerosene is older
+  than addon API 1.0.
+- "Needs Kerosene World API 1.7 (Body Shape/Takeover)" / "1.8 (exact body
+  copy)" / "1.10 (copy from model)": the running Kerosene does not have that
+  World API version; the affected rows and actions are inert and the addon
+  keeps running.
+- "Copy to Jason / Lucia only while playing them untransformed": exact copy and
+  catalog copy only work when you are actually playing Jason or Lucia, not in
+  another model.
+- "No live NPC of that model within the NPC Copy Radius": no NPC of the chosen
+  model is nearby; the addon never spawns one.
+
+LICENCES
+--------
+MIT. See LICENSE and THIRD-PARTY.md. Not affiliated with Rockstar Games,
+Take-Two, the VIctory authors, ScriptHook VI, ViceHook, or the Kerosene
+authors.
