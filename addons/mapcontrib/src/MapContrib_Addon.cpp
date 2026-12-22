@@ -1254,7 +1254,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     std::memset(out, 0, sizeof(*out));
     out->size = sizeof(KeroseneAddonInfoV1);
     // Stock ABI 1.1, the one this addon uses, as explicit literals: the vendored header is the
-    // fork's ABI 1.6 (minor 6), and reporting its KEROSENE_ADDON_ABI_MINOR would claim the
+    // fork's ABI 1.12 (minor 12), and reporting its KEROSENE_ADDON_ABI_MINOR would claim the
     // World API tail. Stock 0.10.0+ and fork hosts both accept 1.1.
     out->abi_major = 1u;
     out->abi_minor = 1u;

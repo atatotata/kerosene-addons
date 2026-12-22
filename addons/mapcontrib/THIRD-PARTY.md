@@ -10,28 +10,28 @@ whole repository.
 - Copyright (c) 2026 ACDevkit and the Kerosene contributors.
 - Licence: MIT. The full notice is also appended to `LICENSE`.
 - Used material:
-  - `include/kerosene_addon.h` is the Kerosene v0.14.2-alpha addon API header
-    from the atatotata fork (`feature/world-api-0.14.2`, commit `212cf01`):
+  - `include/kerosene_addon.h` is the Kerosene v0.14.5-alpha addon API header
+    from the atatotata fork (`feature/world-api-0.14.5`, commit `4966583`):
     the stock ABI 1.3 table (Kerosene 0.13.5 and later), by NaVAWU
     (https://github.com/NaVAWU, pull request #30) with ABI 1.2 spawn calls by
     Kyuhl (https://github.com/Kyuhl, pull request #102), plus the fork's
-    World API tail (fork ABI 1.6, minor 6). See `include/VENDORED.md` for the
+    World API tail (fork ABI 1.12, minor 12). See `include/VENDORED.md` for the
     exact commits and hash. The addon reports and calls only stock ABI 1.1.
   - The addon API (menus, items, ticks, jobs, log, notify) is called only
     through this public header.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
-- Re-vendored for Kerosene **v0.14.2-alpha** from upstream tag
-  `v0.14.2-alpha` (commit `0d799f4`), `sdk/vicehook` at **ViceHook 0.28.1**
-  (the official release, https://github.com/0x000NULL/vicehook/releases/tag/v0.28.1);
+- Re-vendored for Kerosene **v0.14.5-alpha** from upstream tag
+  `v0.14.5-alpha` (commit `b7c8893`), `sdk/vicehook` at **ViceHook 0.29.2**
+  (the official release, https://github.com/0x000NULL/vicehook/releases/tag/v0.29.2);
   no longer the `larp-support` branch.
 - Licence: MIT for ViceHook's own code, copyright (c) 2026 Ethan Aldrich.
   The full licence is in `third_party/vicehook/LICENSE`.
 - Vendored files: `third_party/vicehook/LICENSE`, `NOTICE.md`, `VERSION`,
   `ViceHook.def`, `inc/main.h`, `inc/nativecaller.h`, `inc/natives.h`,
   `inc/types.h`, and the import library `lib/ViceHook.lib` generated from that
-  `.def` with `lib.exe` (265 exports).
+  `.def` with `lib.exe` (306 exports).
 - Only `nativeInit`, `nativePush64` and `nativeCall` are used, to read the
   player ped and its coordinates. Their `main.h` signatures are unchanged
   (`void nativeInit(uint64_t id)`, `void nativePush64(uint64_t cell)`,
