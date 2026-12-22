@@ -3,6 +3,37 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Re-vendored for Kerosene **v0.14.5-alpha** (upstream `b7c8893`; no version
+  bump, still 0.1.15) - Kerosene 0.14.5-alpha+ compatible (ABI 1.2 declared;
+  loads on stock 0.14.5 and the 1.12 fork):
+  - `include/kerosene_addon.h` from the World-API fork lane `ker-merged`
+    (commit `4f592a6`, SHA-256 `487F08EC...BE7A`): stock ABI 1.3 fields first
+    (byte-identical stock 0.14.5 prefix), then the fork's World API tail; fork
+    ABI minor 12. The fork header is semantically unchanged by the 0.14.5
+    rebase, and the 0.14.2 -> 0.14.5 fork header change is additive only.
+    All fork-only fields stay behind `KEROSENE_API_HAS` and
+    `#ifdef KEROSENE_HANDLE_NONE`, so they compile out against the stock
+    header.
+  - `third_party/vicehook/` from upstream tag `v0.14.5-alpha` `sdk/vicehook/`
+    (ViceHook 0.29.2; `ViceHook.lib` is regenerated from `ViceHook.def` by
+    `build.bat`).
+- `kerosene_addon_info` reports the lowest ABI minor the addon actually needs,
+  **1.2** (`kRequiredAbiMinor`, stock `spawn_ped` / `delete_spawned`), instead
+  of the vendored header's fork minor (12), so stock Kerosene 0.14.5 (ABI 1.3)
+  and the 1.12 fork both load it. Init keeps its field-offset `KEROSENE_API_HAS`
+  checks only and never size-checks `KeroseneApiV1`. Fork-only item gives
+  (`ped_give_weapon`) and gang labels (`ped_info`) are behind
+  `#ifdef KEROSENE_HANDLE_NONE` so a build against the stock header compiles
+  to the collection-only / hate-check fallbacks. No behaviour change on the
+  fork.
+- Docs: compatibility lines now Kerosene 0.14.5-alpha+ (ABI 1.2 declared; loads
+  on stock 0.14.5 and the 1.12 fork); game build lock is unchanged
+  (1794606036 / 1.0.2.1).
+
 ## [0.1.15] - 2026-12-22
 
 ### Fixed

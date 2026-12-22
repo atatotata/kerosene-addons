@@ -2,21 +2,26 @@
 Bodyguards+ v0.1.15 - UNTESTED PRE-RELEASE
 ===========================================
 
-A standalone bodyguard squad addon for stock Kerosene 0.13.1-alpha (addon ABI 1.2).
+A standalone bodyguard squad addon for stock Kerosene 0.14.5-alpha (addon ABI 1.2
+declared; optional World-API fields feature-detected). Kerosene 0.14.5-alpha+
+compatible: loads on stock 0.14.5 and the 1.12 fork.
 
 WARNING: This pre-release has not been tested in game. Back up your setup,
 keep mods\ViceHook.log open, and expect to use the Diagnostics kill switch.
 
 Requirements
 ------------
-- Kerosene 0.13.1 or later recommended. Init requires the full-size API table,
-  so ViceHook spawnPed is only a defensive fallback for a table without spawn_ped.
+- Kerosene 0.14.5-alpha or later recommended (ABI 1.2 declared; loads on
+  stock 0.14.5 and the 1.12 fork). Init requires only the stock ABI 1.2 fields
+  it calls unconditionally, not the fork's full API table, so both stock
+  Kerosene and the 1.12 World-API fork work; ViceHook spawnPed is only a
+  defensive fallback for a table without spawn_ped.
 - ViceHook (ships with Kerosene).
 - GTA VI Xbox Series build 1.0.2.1 (PE timestamp 1794606036) under VIctory, offline.
 
 Install
 -------
-1. Make sure Kerosene 0.13.1 or later is installed and working.
+1. Make sure Kerosene 0.14.5-alpha or later is installed and working.
 2. Unzip this archive into the game folder so that the file lands as:
        mods\BodyguardsPlus.asi
 3. Start the game. The addon creates its data folder on first run:
@@ -25,8 +30,9 @@ Install
 
 Coexistence
 -----------
-Bodyguards+ is a separate squad manager from Kerosene's built-in Bodyguards.
-Use one at a time; running both will fight over the same followers.
+Bodyguards+ is a separate squad manager from Kerosene's built-in Bodyguards
+(upstream 0.14.0-alpha merged the PR #90 bodyguard work into the built-in
+feature). Use one at a time; running both will fight over the same followers.
 
 Uninstall
 ---------
