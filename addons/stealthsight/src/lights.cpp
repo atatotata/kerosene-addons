@@ -34,12 +34,13 @@ constexpr uint64_t kShooting = 0x32F80E5ECB9E97D7ull;  // IS_PED_SHOOTING(ped) -
 
 // ---- tuning constants: named guesses, none measured in the game yet ----
 constexpr double kLampScanEvery     = 2.0;    // s between object-pool snapshots
-constexpr int    kObjBufCap         = 512;    // object handles held per snapshot; a larger pool is logged once
-constexpr int    kObjPerFrame       = 40;     // pool objects classified per frame at most
+constexpr int    kObjBufCap         = 4096;   // object handles held per snapshot; a larger pool is logged once
+constexpr int    kObjPerFrame       = 256;    // pool objects classified per frame at most
 constexpr double kObjMsCap          = 0.3;    // ms per frame the lamp classification may take (QPC)
 constexpr float  kLampKeepRange     = 150.f;  // m from the player: lamps farther away are not kept
-constexpr int    kLampMax           = 256;    // lamps kept at once
-constexpr int    kNoLampMax         = 512;    // remembered "not a lamp" handles
+constexpr int    kLampMax           = 512;    // lamps kept at once
+constexpr int    kNoLampSlots       = 8192;   // "not a lamp" memory, one handle per hash slot (power of two)
+constexpr double kWorldRetry        = 5.0;    // s before asking again when ViceHook says it can not list the pools (yet)
 constexpr double kNoLampTtl         = 10.0;   // s a "not a lamp" memory is trusted before it is checked again
 constexpr float  kLampSameLevel     = 12.f;   // m: a lamp this far above or below pos does not light pos
 constexpr float  kLampFullFrac      = 0.4f;   // full brightness inside this fraction of a lamp's radius
@@ -104,6 +105,7 @@ bool forwardH(H h, KeroVec3& out) {
 
 // ---- worldGetAll: ViceHook pool reader, checked once and guarded by SEH ----
 bool worldOff_ = false;       // unavailable or faulted: lamps and headlights stay off for the session (logged once)
+bool worldWaitLogged_ = false; // "worldGetAll not available (yet)" has been logged once
 bool objPoolLogged_ = false;  // "object pool larger than the buffer" has been logged once
 bool vehPoolLogged_ = false;  // "vehicle pool larger than the buffer" has been logged once
 
@@ -117,15 +119,18 @@ int worldAllSeh(int kind, Entity* out, int cap) {
         return -11;
     }
 }
-// >= 0: pool size (OUT holds min(n, cap) handles); -1: worldGetAll is off now, error already logged once.
+// >= 0: pool size (OUT holds min(n, cap) handles); -1: no answer now (worldOff_: none this session), logged once.
 int worldAll(int kind, Entity* out, int cap) {
     if (worldOff_) return -1;
     const int n = worldAllSeh(kind, out, cap);
     if (n >= 0) return n;
+    if (n == -10) {   // ViceHook answers 0 until it has searched the game, so ask again later
+        if (!worldWaitLogged_) logf("stealthsight: lights: worldGetAll not available (yet); no lamps or headlights until it is");
+        worldWaitLogged_ = true;
+        return -1;
+    }
     worldOff_ = true;
-    if (n == -10)
-        logf("stealthsight: lights: worldGetAll not available in this ViceHook/game build; lamps and headlights stay off");
-    else if (n == -11)
+    if (n == -11)
         logf("stealthsight: lights: worldGetAll faulted; lamps and headlights off for the session");
     else
         logf("stealthsight: lights: worldGetAll(%d) reported no support; lamps and headlights off", kind);
@@ -155,16 +160,13 @@ struct LampLit {
 LampLit  lamps_[kLampMax];
 int      lampN_ = 0;
 
-// Objects whose model is not a lamp: the pool is not re-read for them on every pass. Forgetting them when a
-// pass does not see the handle, and re-checking each after kNoLampTtl (exists + model), guards against the
-// game handing the same handle bits to a new entity.
+// Objects whose model is not a lamp, so a pass does not ask the game about them again. One handle per hash slot (a
+// clash just asks again), trusted for kNoLampTtl in case the game hands the same handle bits to a new object.
 struct NoLamp {
     H        h{};
     double   checkedAt = -1e9;  // last exists + model answer
-    uint32_t seenSeq = 0;
 };
-NoLamp   noLamps_[kNoLampMax];
-int      noLampN_ = 0;
+NoLamp   noLamps_[kNoLampSlots];
 
 Entity   objSnap_[kObjBufCap];
 int      objSnapN_ = 0, objPool_ = 0, objCursor_ = 0;
@@ -217,7 +219,7 @@ long long dbgTicks_ = 0, dbgObjsWin_ = 0, dbgHitsWin_ = 0;
 
 void clearState() {
     lampN_ = 0;
-    noLampN_ = 0;
+    for (NoLamp& e : noLamps_) e = NoLamp{};
     objSnapN_ = 0; objPool_ = 0; objCursor_ = 0; objPassOpen_ = false; objNextAt_ = 0.0;
     carN_ = 0; carRefCursor_ = 0;
     vehSnapN_ = 0; vehPool_ = 0; vehCursor_ = 0; vehPassOpen_ = false; vehNextAt_ = 0.0;
@@ -236,7 +238,7 @@ void clearState() {
 }
 
 void dropWorldLists() {
-    lampN_ = 0; noLampN_ = 0;
+    lampN_ = 0;
     objSnapN_ = 0; objPool_ = 0; objCursor_ = 0; objPassOpen_ = false;
     carN_ = 0; carRefCursor_ = 0;
     vehSnapN_ = 0; vehPool_ = 0; vehCursor_ = 0; vehPassOpen_ = false;
@@ -248,38 +250,18 @@ LampLit* findLampLit(H h) {
         if (sight::same(lamps_[i].h, h)) return &lamps_[i];
     return nullptr;
 }
-NoLamp* findNoLamp(H h) {
-    for (int i = 0; i < noLampN_; ++i)
-        if (sight::same(noLamps_[i].h, h)) return &noLamps_[i];
-    return nullptr;
-}
-void removeNoLamp(NoLamp* e) {
-    const int i = int(e - noLamps_);
-    noLamps_[i] = noLamps_[--noLampN_];
+NoLamp& noLampSlot(H h) {
+    uint64_t x = (uint64_t(h.a) ^ (uint64_t(h.b) << 1)) * 0x9E3779B97F4A7C15ull;
+    return noLamps_[(x >> 40) & uint64_t(kNoLampSlots - 1)];
 }
 void removeLamp(LampLit* e) {
     const int i = int(e - lamps_);
     lamps_[i] = lamps_[--lampN_];
 }
-void addNoLamp(H h, double at, uint32_t seq) {
-    if (noLampN_ >= kNoLampMax) {   // bounded: forget the entry longest without a fresh answer
-        int old = 0;
-        for (int i = 1; i < noLampN_; ++i) if (noLamps_[i].checkedAt < noLamps_[old].checkedAt) old = i;
-        noLamps_[old] = noLamps_[--noLampN_];
-    }
-    NoLamp& e = noLamps_[noLampN_++];
-    e.h = h; e.checkedAt = at; e.seenSeq = seq;
-}
-
-// A pool pass finished: anything it did not see this pass is forgotten (lamp gone, lamp changed model,
-// out of range, or a "not a lamp" handle that left the pool, so a reused handle starts clean).
+// A pool pass finished: any lamp it did not see is forgotten (gone, changed model or out of range).
 void finishObjPass() {
     for (int i = 0; i < lampN_;) {
         if (lamps_[i].seenSeq != objSeq_) lamps_[i] = lamps_[--lampN_];
-        else ++i;
-    }
-    for (int i = 0; i < noLampN_;) {
-        if (noLamps_[i].seenSeq != objSeq_) noLamps_[i] = noLamps_[--noLampN_];
         else ++i;
     }
 }
@@ -288,7 +270,7 @@ void lampsStep(double now) {
     if (worldOff_) return;
     if (!objPassOpen_ && now >= objNextAt_) {
         const int n = worldAll(VH_WORLD_OBJECTS, objSnap_, kObjBufCap);
-        if (n < 0) { dropWorldLists(); return; }
+        if (n < 0) { dropWorldLists(); objNextAt_ = now + kWorldRetry; return; }
         objPool_ = n;
         objSnapN_ = n > kObjBufCap ? kObjBufCap : n;
         objCursor_ = 0;
@@ -317,15 +299,13 @@ void lampsStep(double now) {
         ++done;
         if (!sight::valid(h)) continue;
 
-        NoLamp* c = findNoLamp(h);
-        if (c && (now - c->checkedAt) < kNoLampTtl) {
-            c->seenSeq = objSeq_;     // still there, still not a lamp: no natives this pass
+        NoLamp& c = noLampSlot(h);
+        if (sight::same(c.h, h) && (now - c.checkedAt) < kNoLampTtl) {   // known not to be a lamp: no natives
             ++dbgHitsWin_;
             continue;
         }
         ++dbgObjsWin_;                // classified: exists -> model -> findLamp -> (lamp) coords -> broken
         if (!existsH(h)) {
-            if (c) removeNoLamp(c);   // gone: forget its cache entry and any lamp it used to be, now
             if (LampLit* old = findLampLit(h)) removeLamp(old);
             continue;
         }
@@ -333,14 +313,12 @@ void lampsStep(double now) {
         if (!nat::call<uint64_t>(kModel, "GET_ENTITY_MODEL", &key, toEntity(h))) continue;   // no answer: retry next pass
         const Lamp* lm = findLamp(key);
         if (!lm) {
-            if (c) { c->checkedAt = now; c->seenSeq = objSeq_; }
-            else addNoLamp(h, now, objSeq_);
+            c.h = h; c.checkedAt = now;
             if (LampLit* old = findLampLit(h)) removeLamp(old);   // was a lamp; this handle is not one now
             continue;
         }
         KeroVec3 foot;
         if (!coordsH(h, foot)) continue;
-        if (c) removeNoLamp(c);       // it is a lamp after all
         if (!havePlayer_ || dist3(foot, playerPos_) > kLampKeepRange) continue;   // unseen: dropped at pass end
         BOOL broken = FALSE;          // p1 = "also count detached": untested guess FALSE (only broken counts)
         const bool answered = nat::call<BOOL>(kBroken, "HAS_OBJECT_BEEN_BROKEN", &broken, toEntity(h), BOOL(FALSE));
@@ -384,7 +362,7 @@ void carsStep(double now) {
     if (worldOff_) return;
     if (!vehPassOpen_ && now >= vehNextAt_) {
         const int n = worldAll(VH_WORLD_VEHICLES, vehSnap_, kCarBufCap);
-        if (n < 0) { dropWorldLists(); return; }
+        if (n < 0) { dropWorldLists(); vehNextAt_ = now + kWorldRetry; return; }
         vehPool_ = n;
         vehSnapN_ = n > kCarBufCap ? kCarBufCap : n;
         vehCursor_ = 0;
@@ -585,9 +563,9 @@ void debugStep(double now, double tickMs) {
     else std::snprintf(pbuf, sizeof pbuf, "%.2f (%s)", double(lastPlayerLit_), srcName(lastPlayerSrc_));
     const double avg = dbgTicks_ > 0 ? dbgTickSum_ / double(dbgTicks_) : 0.0;
     logf("stealthsight: lights: obj pool %d snap %d/%d, veh pool %d snap %d/%d, objs %lld cached %lld, "
-         "lamps %d on of %d, cars %d, notlamp %d, recent %d, tick avg %.3f ms worst %.3f ms (%lld), player lit %s",
+         "lamps %d on of %d, cars %d, recent %d, tick avg %.3f ms worst %.3f ms (%lld), player lit %s",
          objPool_, objSnapN_, kObjBufCap, vehPool_, vehSnapN_, kCarBufCap, dbgObjsWin_, dbgHitsWin_,
-         on, lampN_, carN_, noLampN_, recentN_, avg, dbgTickMax_, dbgTicks_, pbuf);
+         on, lampN_, carN_, recentN_, avg, dbgTickMax_, dbgTicks_, pbuf);
 
     dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;
 }
