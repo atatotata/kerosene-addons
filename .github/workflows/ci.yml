@@ -47,10 +47,20 @@ jobs:
             dir: addons/statedit
             asi: build/StatEditor.asi
             package: ./package.ps1
+          - addon: bodyshape
+            name: Body Shape Takeover
+            dir: addons/bodyshape
+            asi: build/BodyShapeTakeover.asi
+            package: ./package.ps1
           - addon: worldtimers
             name: World Timers
             dir: addons/worldtimers
             asi: build/WorldTimers.asi
+            package: ./package.ps1
+          - addon: stealthsight
+            name: Stealth Sight
+            dir: addons/stealthsight
+            asi: build/StealthSight.asi
             package: ./package.ps1
 
     steps:

@@ -7,7 +7,9 @@ name: Release
 #   lootesp-v*        -> addons/lootesp
 #   mapcontrib-v*     -> addons/mapcontrib
 #   statedit-v*       -> addons/statedit
+#   bodyshape-v*      -> addons/bodyshape
 #   worldtimers-v*    -> addons/worldtimers
+#   stealthsight-v*   -> addons/stealthsight
 on:
   push:
     tags:
@@ -17,7 +19,9 @@ on:
       - 'lootesp-v*'
       - 'mapcontrib-v*'
       - 'statedit-v*'
+      - 'bodyshape-v*'
       - 'worldtimers-v*'
+      - 'stealthsight-v*'
 
 permissions:
   contents: write
@@ -40,7 +44,9 @@ jobs:
             'lootesp'        = 'lootesp'
             'mapcontrib'     = 'mapcontrib'
             'statedit'       = 'statedit'
+            'bodyshape'      = 'bodyshape'
             'worldtimers'    = 'worldtimers'
+            'stealthsight'   = 'stealthsight'
           }
           $asiByDir = @{
             'pedwar'          = 'PedWar.asi'
@@ -49,13 +55,15 @@ jobs:
             'lootesp'         = 'build/LootEsp.asi'
             'mapcontrib'      = 'build/MapContrib.asi'
             'statedit'        = 'build/StatEditor.asi'
+            'bodyshape'       = 'build/BodyShapeTakeover.asi'
             'worldtimers'     = 'build/WorldTimers.asi'
+            'stealthsight'    = 'build/StealthSight.asi'
           }
           $dir = $null
           foreach ($prefix in $prefixes.Keys) {
             if ($tag -like "${prefix}-v*") { $dir = $prefixes[$prefix]; break }
           }
-          if (-not $dir) { throw "Tag '$tag' does not start with a known addon release prefix (pedwar-v*, bodyguardsplus-v*, mapesp-v*, lootesp-v*, mapcontrib-v*, statedit-v*, worldtimers-v*)" }
+          if (-not $dir) { throw "Tag '$tag' does not start with a known addon release prefix (pedwar-v*, bodyguardsplus-v*, mapesp-v*, lootesp-v*, mapcontrib-v*, statedit-v*, bodyshape-v*, worldtimers-v*, stealthsight-v*)" }
           "dir=$dir" >> $env:GITHUB_OUTPUT
           "asi=$($asiByDir[$dir])" >> $env:GITHUB_OUTPUT
           Write-Host "Tag $tag -> addons/$dir"

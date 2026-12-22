@@ -9,10 +9,12 @@ Standalone addons for the [Kerosene](https://kerosene.gg) trainer for **GTA VI**
 | **[Ped War](addons/pedwar/README.md)** | Starts faction fights between NPCs — gangs, police, locals or animals — around you, from small skirmishes to escalating wars with vehicles. | Needs the Kerosene **World API fork**. |
 | **[Bodyguards+](addons/bodyguards-plus/README.md)** | Hires, tasks and keeps a squad of bodyguards. | Works on normal (stock) Kerosene. |
 | **[Map ESP](addons/mapesp/README.md)** | Shows nearby loot, collectibles, weapons and activities on screen and on the map, and can auto-collect collectibles. | Auto-Collect needs the World API fork; the rest works on stock Kerosene. |
-| **[Loot ESP](addons/lootesp/README.md)** | Shows loot around you as an on-screen overlay. | — |
+| **[Loot ESP](addons/lootesp/README.md)** | Shows loot around you as an on-screen overlay. | — (discontinued; no new releases) |
 | **[MapContrib](addons/mapcontrib/README.md)** | Keeps Kerosene's map marker data up to date and lets you report missing or wrong markers. | — |
 | **[Stat Editor](addons/statedit/README.md)** | Edits your Health, Stamina and Focus, with a lock toggle for each stat. | — |
+| **[Body Shape Takeover](addons/bodyshape/README.md)** | Changes your character's body shape, copies a body from an NPC, and can remember a takeover between loads. | Needs the Kerosene **World API fork**. |
 | **[World Timers](addons/worldtimers/README.md)** | Adds a page for resetting open-world cooldown timers (gang hideouts, vehicle fence, vendors). | Reset actions need the World API fork; the backend is not working yet (see its README). |
+| **[Stealth Sight](addons/stealthsight/README.md)** | Makes peds aim worse when they cannot see you (or each other) well, and can make a ped that loses sight of you search for you instead (experimental). | Needs the Kerosene **World API fork**. |
 
 ## How to install
 
@@ -20,7 +22,7 @@ Standalone addons for the [Kerosene](https://kerosene.gg) trainer for **GTA VI**
 2. Unzip it into your GTA VI folder — the one that already contains `mods\` — so the `.asi` lands next to `Kerosene.asi`.
 3. Start the game and use the addon from Kerosene's menu.
 
-To check the install, look in `mods\` for a file such as `PedWar.asi`, `MapEsp.asi`, `BodyguardsPlus.asi`, `StatEditor.asi`, `MapContrib.asi`, `WorldTimers.asi` or `LootEsp.asi`. The zip's `README.txt` (or `README.md` and `INSTALL.txt` for some addons) has uninstall and troubleshooting steps.
+To check the install, look in `mods\` for a file such as `PedWar.asi`, `MapEsp.asi`, `BodyguardsPlus.asi`, `StatEditor.asi`, `BodyShapeTakeover.asi`, `MapContrib.asi`, `WorldTimers.asi`, `StealthSight.asi` or `LootEsp.asi`. The zip's `README.txt` (or `README.md` and `INSTALL.txt` for some addons) has uninstall and troubleshooting steps.
 
 ## What you need
 
