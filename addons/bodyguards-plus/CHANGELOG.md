@@ -3,12 +3,45 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.1.16] - 2026-12-22
+
+### Fixed
+
+- **Auto-pursuit never found gang targets: the nearby snapshot was capped before it was sorted.** Field session
+  (0.1.15, Radius 500 m, Gang Targets "by gang label", 7 guards, Pursue Gang Peds + Pursue Hostiles ON): ZERO
+  `pursues` lines all session while Ped ESP labelled gang NPCs at 12-97 m, status "0 hostile nearby, 0 pursuing".
+  `buildSnapshot` stopped accepting peds once `found.size() >= max` (64) and only then sorted by distance, but
+  `GET_PED_NEARBY_PEDS` returns peds in pool order, not distance order - at radius 500 the first 64 accepted could
+  be all ambient peds with every gang ped left out, and `collectCands` only scans that snapshot. The snapshot now
+  collects every accepted ped within radius (dedupe / isPed / not-player / distance checks unchanged), sorts by
+  distance, then truncates to `max`. `nearbyPeds()` had the same cap-before-sort pattern and is fixed the same way.
+  The ring fallback at `radius * 0.6` is unchanged.
+- **Guards carrying a spawn firearm were treated as unarmed.** Every 0.1.15 spawn logged `NO WEAPON after item gives
+  (set melee)` / the prior batch `firearms none removed, 1-2 still carried (no body object yet?)`: guards carry
+  default-inventory firearms outside `kSetWeapons` (e.g. Moreland 850, Duke 556, Pistol Story Version, already in
+  `kKnownGuns`), and `heldWeapon` reads 0 until one is equipped. `hasWeaponForFight` only checked `heldWeapon`,
+  `meleeHeld` and `gunsHeld` over `kSetWeapons`, so such a guard logged `has no weapon for pursuit: arming` and
+  never pursued. `hasWeaponForFight` now also accepts any carried firearm from the existing `kSetWeapons` +
+  `kKnownGuns` probe list (`carriedFirearmHash`), and `armNow` equips it with `SET_CURRENT_PED_WEAPON` when the
+  guard carries one but has nothing in hand. The Melee loadout is excluded from the carried-firearm fallback so a
+  not-yet-stripped gun cannot mask a missing melee item; the 0.1.15 confirmed-melee-give logic is untouched and
+  item gives still count only after `HAS_PED_GOT_WEAPON` confirms them.
+- **Gang Targets "Threatening only" (mode 1) could never pursue.** `collectCands` set `gang = false` for every ped
+  in mode 1, so with hostile pursuit off it produced no candidates at all. In mode 1 a threatening, hated ped now
+  also counts as a gang target, and is pursued as gang when hostile pursuit is off and gang pursuit is on (both on:
+  still hostile, as before). Modes 0 and 2 are unchanged.
+
+### Added
+
+- **Pursuit candidate diagnostics.** `collectCands` now logs, when the candidate count changes or at most once per
+  10 s, `pursuit: candidates hostile=<n> gang=<n> (snapshot <n>, scanned <n>)` - plus `ped_info gang=<n> other=<n>
+  err=<n>` in By-gang-label mode (counts of `ped_info` calls this scan). A failing `ped_info` logs
+  `pursuit: ped_info failed rc=<rc> (falling back to hate check)` at most once per 10 s and keeps the hate-check
+  fallback. `pursuit:` log lines are new; the `pursuit paused:` gate lines are unchanged.
 
 ### Changed
 
-- Re-vendored for Kerosene **v0.14.5-alpha** (upstream `b7c8893`; no version
-  bump, still 0.1.15) - Kerosene 0.14.5-alpha+ compatible (ABI 1.2 declared;
+- Re-vendored for Kerosene **v0.14.5-alpha** (upstream `b7c8893`; released as 0.1.16) - Kerosene 0.14.5-alpha+ compatible (ABI 1.2 declared;
   loads on stock 0.14.5 and the 1.12 fork):
   - `include/kerosene_addon.h` from the World-API fork lane `ker-merged`
     (commit `4f592a6`, SHA-256 `487F08EC...BE7A`): stock ABI 1.3 fields first

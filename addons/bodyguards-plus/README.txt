@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.15 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.16 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.14.5-alpha (addon ABI 1.2
@@ -43,6 +43,10 @@ Notes
 -----
 - "When You Go Inside" (station) and "Climb & Vault" are experimental and
   default OFF.
+- 0.1.16: auto-pursuit fixed - the nearby snapshot is sorted by distance before it is truncated to 64 (was capped
+  in pool order, so at Radius 500 gang peds could be left out), guards carrying a default-inventory firearm now
+  count as armed and it is equipped, and Gang Targets "Threatening only" can pursue with hostile pursuit off.
+  New throttled log line `pursuit: candidates hostile=<n> gang=<n> (snapshot <n>, scanned <n>)`.
 - 0.1.15: a critical-hp bleed-out latch no longer clears after 4.5 s stable (only death or a full heal clears it);
   ragdoll-only re-latch has a 10 s cooldown unless hp drops. Melee gives are counted only once
   `HAS_PED_GOT_WEAPON` confirms them, and `still unarmed after re-arm` now shows the held hash and meleeHeld count.
@@ -66,6 +70,6 @@ Notes
   The addon does not heal it, and a reclaim from state.ini adopts a down guard without healing it. 0.1.8 removed
   the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.15 ready (...)".
+  "Bodyguards+ 0.1.16 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.

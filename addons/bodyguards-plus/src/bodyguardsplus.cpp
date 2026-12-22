@@ -534,6 +534,13 @@ bool g_stealthHeurLogged = false;
 // 0.1.12: throttled "pursuit paused: ..." gate logs in collectCands(), one per 10 s per reason
 constexpr double kPauseLogGap = 10.0;
 double g_pauseLogHoldAt = -1e9, g_pauseLogStationAt = -1e9, g_pauseLogStealthAt = -1e9;
+// 0.1.16: pursuit candidate diagnostics (collectCands), logged when the candidate count changes or at
+// most once per 10 s; ped_info result counters for the current scan and the ped_info error log throttle.
+double g_candLogAt = -1e9;
+int g_candLogSig = -1;
+int g_pedInfoGang = 0, g_pedInfoOther = 0, g_pedInfoErr = 0;
+double g_pedInfoErrLogAt = -1e9;
+constexpr double kPedInfoErrGap = 10.0;
 bool g_gangPursue = false;     // new option: off
 bool g_hostilePursue = false;  // new option: off
 int g_gangTargets = 0, g_gangPoint = kMax;  // 0 hated gang, 1 threatening, 2 by gang label
@@ -717,13 +724,7 @@ bool meleeFighter(const Entity& p) {
     const uint32_t h = heldWeapon(p);
     return isMeleeHash(h) || (h == 0 && meleeHeld(p) > 0);
 }
-bool hasWeaponForFight(const Entity& p) {
-    if (heldWeapon(p)) return true;
-    if (meleeHeld(p) > 0) return true;
-    for (int s = 0; s < kSetCount; ++s)
-        if (gunsHeld(p, s) > 0) return true;
-    return false;
-}
+// 0.1.16: hasWeaponForFight moved below kKnownGuns (it needs the known default guns too).
 
 // Melee only: get a firearm out of the guard's hands, so the game's combat weapon pick has nothing to
 // fall back to but the melee. A fresh guard of the security presets carries a firearm in its default
@@ -777,6 +778,34 @@ int knownGunClass(uint32_t h) {
 int weaponSet();  // defined just below the helpers; the strip runs only for the Melee setting
 bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equip);  // defined below
 bool guardStandDown(const Entity& p);  // defined below; armItemsViaKerosene's settle wait re-checks it
+
+// 0.1.16: the first carried firearm we can name: the kSetWeapons tables, then kKnownGuns (which holds
+// the fresh security guards' default-inventory guns: Moreland 850, Duke 556, Pistol Story Version) plus
+// the set guns. Only hashes already in this addon's tables are probed - no invented hashes.
+// Field 0.1.15: spawn-carried firearms sit outside kSetWeapons and heldWeapon() reads 0 until one is
+// equipped, so the old gunsHeld()-only check called an armed guard unarmed ("has no weapon for pursuit:
+// arming" / "NO WEAPON after item gives") and it never pursued.
+uint32_t carriedFirearmHash(const Entity& p) {
+    for (int s = 0; s < kSetCount; ++s)
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t h = kSetWeapons[s][i];
+            if (h && hasWeapon(p, h)) return h;
+        }
+    for (int i = 0; i < kKnownGunCount; ++i)
+        if (hasWeapon(p, kKnownGuns[i].hash)) return kKnownGuns[i].hash;
+    return 0;
+}
+bool hasWeaponForFight(const Entity& p) {
+    if (heldWeapon(p)) return true;
+    if (meleeHeld(p) > 0) return true;
+    // Melee loadout: firearms are stripped at spawn (removeFirearmsViaKerosene). A firearm probe that
+    // still hits on a Melee guard is a strip that has not landed yet (no body object) - it must not
+    // make the guard look fight-ready, or the melee item give/equip path would be skipped. A Melee guard
+    // whose items are confirmed already passed on meleeHeld() above. So the carried-firearm fallback is
+    // only for the gun sets and Own Weapons.
+    if (weaponSet() == kWeaponMelee) return false;
+    return carriedFirearmHash(p) != 0;
+}
 
 // Everything of interest on one guard right now: which probe hashes it holds. Kept deliberately cheap.
 struct CarriedProbe {
@@ -897,6 +926,10 @@ void armNow(Entity p) {
                    joaat("loadout"));
             const uint32_t pick = kSetWeapons[kDefaultWeaponSet][0];
             if (pick) setCurrentWeapon(p, pick);
+        } else if (heldWeapon(p) == 0) {
+            // 0.1.16: armed on paper (a carried firearm) but nothing in hand: equip what it carries.
+            const uint32_t pick = carriedFirearmHash(p);
+            if (pick) setCurrentWeapon(p, pick);
         }
         return;
     }
@@ -919,6 +952,15 @@ void armNow(Entity p) {
         setCurrentWeapon(p, kSetWeapons[set][0]);
         ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
+    } else if (heldWeapon(p) == 0) {
+        // 0.1.16: the collection gave nothing this guard can use, but it may carry a default-inventory
+        // firearm from spawn (kKnownGuns, e.g. Pistol Story Version). Equip that so it can fight.
+        const uint32_t pick = carriedFirearmHash(p);
+        if (pick) {
+            setCurrentWeapon(p, pick);
+            ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
+            ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
+        }
     }
 }
 
@@ -1428,7 +1470,10 @@ void nearbyPeds(float radius, int max, vector<Entity>& out) {
     if (!self.valid()) return;
     const Vector3 c = coords(self);
     auto accept = [&](const Entity& e) {
-        if (int(out.size()) >= max || same(e, self)) return;
+        // 0.1.16: no size cap here. GET_PED_NEARBY_PEDS returns peds in pool order, not by distance, so
+        // capping before the sort kept whichever peds came first in the pool and threw away the rest -
+        // at radius 500 the first `max` could exclude every gang ped. Collect all, sort, then truncate.
+        if (same(e, self)) return;
         for (const Entity& o : out)
             if (same(o, e)) return;
         if (!isPed(e) || ncall<bool>(N_IS_PLAYER, "IS_PED_A_PLAYER", e)) return;
@@ -1452,6 +1497,7 @@ void nearbyPeds(float radius, int max, vector<Entity>& out) {
     std::sort(out.begin(), out.end(), [&](const Entity& a, const Entity& b) {
         return dist(coords(a), c) < dist(coords(b), c);
     });
+    if (int(out.size()) > max) out.resize(size_t(max));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1502,7 +1548,18 @@ bool gangByLabel(const Entity& p, double now) {
     KeroPedInfoV1 info{};
     info.size = sizeof info;
     const KeroHandle h{p.a, p.b};
-    if (g_api->ped_info(g_ctx, h, &info) != KEROSENE_OK) return relationHatesPlayer(p);
+    const int32_t rc = g_api->ped_info(g_ctx, h, &info);
+    if (rc != KEROSENE_OK) {
+        // 0.1.16: keep the hate-check fallback, but say (once per 10 s) that ped_info is failing.
+        ++g_pedInfoErr;
+        if (now - g_pedInfoErrLogAt > kPedInfoErrGap) {
+            g_pedInfoErrLogAt = now;
+            klog(1, "pursuit: ped_info failed rc=%d (falling back to hate check)", int(rc));
+        }
+        return relationHatesPlayer(p);
+    }
+    if (info.category == KEROSENE_CATEGORY_GANG) ++g_pedInfoGang;
+    else ++g_pedInfoOther;
     GangCacheEntry& slot = g_gangCache[staleSlot >= 0 ? staleSlot : g_gangCacheNext];
     if (staleSlot < 0) g_gangCacheNext = (g_gangCacheNext + 1) % int(sizeof g_gangCache / sizeof g_gangCache[0]);
     slot.ped = p;
@@ -1715,7 +1772,11 @@ void buildSnapshot(Entity self, float radius, int max, const Vector3& c) {
     };
     vector<Found> found;
     auto accept = [&](const Entity& e) {
-        if (int(found.size()) >= max || same(e, self)) return;
+        // 0.1.16: no size cap before the sort (GET_PED_NEARBY_PEDS order is pool order, not distance, so a
+        // pre-sort cap could fill up with far ambient peds and leave out every gang ped). Collect all
+        // accepted peds within radius, sort by distance, then truncate to `max`. scanNearbyRaw rejects
+        // counts over 512, so `found` stays bounded.
+        if (same(e, self)) return;
         for (const Found& o : found)
             if (same(o.ped, e)) return;
         if (!cachedIsPed(e) || ncall<bool>(N_IS_PLAYER, "IS_PED_A_PLAYER", e)) return;
@@ -1737,11 +1798,12 @@ void buildSnapshot(Entity self, float radius, int max, const Vector3& c) {
         }
     }
     std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.d < b.d; });
-    g_snapPeds.reserve(found.size());
-    g_snapDists.reserve(found.size());
-    for (const Found& f : found) {
-        g_snapPeds.push_back(f.ped);
-        g_snapDists.push_back(f.d);
+    const size_t keep = found.size() < size_t(max > 0 ? max : 0) ? found.size() : size_t(max > 0 ? max : 0);
+    g_snapPeds.reserve(keep);
+    g_snapDists.reserve(keep);
+    for (size_t i = 0; i < keep; ++i) {
+        g_snapPeds.push_back(found[i].ped);
+        g_snapDists.push_back(found[i].d);
     }
 }
 
@@ -1902,6 +1964,7 @@ void collectCands(vector<Cand>& out, double now, bool hot) {
     }
     if (!scanDue(now, g_nextScanCands, kScanPhaseCands, hot)) return;  // not due: out is left untouched
     out.clear();
+    g_pedInfoGang = g_pedInfoOther = g_pedInfoErr = 0;  // 0.1.16: per-scan ped_info result counters
     const Entity me = playerPed();
     if (!me.valid()) return;
     // 0.1.12: the wanted-level gate is gone; candidates are collected at any wanted level.
@@ -1916,12 +1979,17 @@ void collectCands(vector<Cand>& out, double now, bool hot) {
         if (d > radius) return;
         const bool hostile = cachedHostile(p, me);
         bool gang = false;
-        if (!hostile) {
-            if (g_gangTargets == 0) gang = relationHatesPlayer(p);
-            else if (g_gangTargets == 2) gang = gangByLabel(p, g_now);
-        }
+        // 0.1.16: mode 1 ("Threatening only") was gang=false for every ped, so with hostile pursuit off it
+        // could never pursue anything. A threatening hated ped is hostile above; in mode 1 it also counts
+        // as a gang target, so gang pursuit alone can take it (see `kind` below). Modes 0 and 2 unchanged.
+        if (g_gangTargets == 0) gang = !hostile && relationHatesPlayer(p);
+        else if (g_gangTargets == 1) gang = hostile && relationHatesPlayer(p);
+        else if (g_gangTargets == 2) gang = !hostile && gangByLabel(p, g_now);
         if (!hostile && !gang) return;
-        const int kind = hostile ? kKindHostile : kKindGang;
+        // Mode 1 with both pursuit switches on stays hostile (as before); with hostile pursuit off and gang
+        // pursuit on, a threatening hated ped is pursued as a gang target instead of being dropped.
+        const bool gangOnlyMode1 = g_gangTargets == 1 && gang && !g_hostilePursue && g_gangPursue;
+        const int kind = hostile && !gangOnlyMode1 ? kKindHostile : kKindGang;
         if (kind == kKindGang && !g_gangPursue) return;
         if (kind == kKindHostile && !g_hostilePursue) return;
         for (Cand& o : out)
@@ -1943,6 +2011,21 @@ void collectCands(vector<Cand>& out, double now, bool hot) {
         if (a.kind != b.kind) return a.kind > b.kind;
         return a.d < b.d;
     });
+    // 0.1.16 diagnostics: collectCands failed silently in 0.1.15 (zero pursuit lines all session). Say
+    // what the scan saw - when the candidate count changes or at most once per 10 s.
+    int nHostile = 0, nGang = 0;
+    for (const Cand& cd : out) (cd.kind == kKindHostile ? nHostile : nGang)++;
+    const int sig = int(out.size());
+    if (sig != g_candLogSig || now - g_candLogAt >= kPauseLogGap) {
+        g_candLogSig = sig;
+        g_candLogAt = now;
+        if (g_gangTargets == 2)
+            klog(0, "pursuit: candidates hostile=%d gang=%d (snapshot %d, scanned %d) ped_info gang=%d other=%d err=%d",
+                 nHostile, nGang, int(g_snapPeds.size()), scanned, g_pedInfoGang, g_pedInfoOther, g_pedInfoErr);
+        else
+            klog(0, "pursuit: candidates hostile=%d gang=%d (snapshot %d, scanned %d)", nHostile, nGang,
+                 int(g_snapPeds.size()), scanned);
+    }
 }
 
 bool beginPursuit(Guard& g, const Cand& c, double now) {
@@ -3873,7 +3956,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.15");
+    snprintf(out->version, sizeof out->version, "0.1.16");
     return KEROSENE_OK;
 }
 
@@ -3901,7 +3984,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.15",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.16",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
