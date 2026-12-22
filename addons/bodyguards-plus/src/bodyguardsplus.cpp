@@ -1451,6 +1451,263 @@ bool hostileToUs(const Entity& p) {
     return false;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// shared scan state (0.1.10): one nearby snapshot and one small per-ped derived-data cache per think() cycle
+// ---------------------------------------------------------------------------------------------------------------
+// think() used to call nearbyPeds() up to three times per tick (scanFoes at kThreatRadius/64, collectCands at
+// g_gangRadius/64, markEspAssault at g_gangRadius/24), each re-reading coords/relationship/group/combat for the
+// same peds. Now one snapshot is built lazily (at most once per think) at the largest radius and cap the
+// features enabled this cycle need; the three scans filter that list by their own radius and cap (the snapshot
+// is sorted by distance from the player, so "first N within radius" is the same list each scan built for itself
+// before). Per-ped derived values are cached for the cycle only and dropped at the next beginScanCycle().
+
+constexpr int kScanCacheMax = 64;
+
+struct PedInfo {
+    Entity ped{};
+    bool hasCoords = false;
+    Vector3 pos{};
+    bool hasPed = false, pedOk = false;
+    bool hasAlive = false, aliveOk = false;
+    bool hasDown = false, downOk = false;
+    bool hasGroup = false, groupOk = false;
+    bool hasAttacks = false, attacksOk = false;
+    bool hasFights = false, fightsOk = false;
+    bool hasHostile = false, hostileOk = false;
+};
+vector<PedInfo> g_pedInfo;
+
+PedInfo* pedInfo(const Entity& e) {
+    if (!e.valid()) return nullptr;
+    for (PedInfo& pi : g_pedInfo)
+        if (same(pi.ped, e)) return &pi;
+    if (int(g_pedInfo.size()) >= kScanCacheMax) return nullptr;  // full: compute uncached for this ped
+    g_pedInfo.push_back(PedInfo{});
+    g_pedInfo.back().ped = e;
+    return &g_pedInfo.back();
+}
+
+bool cachedIsPed(const Entity& e) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasPed) {
+            pi->pedOk = isPed(e);
+            pi->hasPed = true;
+        }
+        return pi->pedOk;
+    }
+    return isPed(e);
+}
+bool cachedAlive(const Entity& e) {
+    const bool pedOk = cachedIsPed(e);
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasAlive) {
+            pi->aliveOk = pedOk && !ncall<bool>(N_IS_DEAD, "IS_ENTITY_DEAD", e);
+            pi->hasAlive = true;
+        }
+        return pi->aliveOk;
+    }
+    return pedOk && !ncall<bool>(N_IS_DEAD, "IS_ENTITY_DEAD", e);
+}
+Vector3 cachedCoords(const Entity& e) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasCoords) {
+            pi->pos = coords(e);
+            pi->hasCoords = true;
+        }
+        return pi->pos;
+    }
+    return coords(e);
+}
+// Same rule as isDown(): not alive, health <= 20, or ragdolled with health <= 100. Cached per cycle.
+bool cachedDown(const Entity& e) {
+    const bool live = cachedAlive(e);
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasDown) {
+            bool down = false;
+            if (!live) {
+                down = true;
+            } else {
+                const int hp = health(e);
+                if (hp <= 20)
+                    down = true;
+                else
+                    down = isRagdoll(e) && health(e) <= 100;
+            }
+            pi->downOk = down;
+            pi->hasDown = true;
+        }
+        return pi->downOk;
+    }
+    if (!live) return true;
+    const int hp = health(e);
+    if (hp <= 20) return true;
+    return isRagdoll(e) && health(e) <= 100;
+}
+bool cachedGroupMember(const Entity& e, const Entity& me) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasGroup) {
+            pi->groupOk = ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", e, me, 0);
+            pi->hasGroup = true;
+        }
+        return pi->groupOk;
+    }
+    return ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", e, me, 0);
+}
+bool cachedAttacksPlayer(const Entity& e, const Entity& me) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasAttacks) {
+            pi->attacksOk = inCombatWith(e, me);
+            pi->hasAttacks = true;
+        }
+        return pi->attacksOk;
+    }
+    return inCombatWith(e, me);
+}
+bool cachedFightsSquad(const Entity& e) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasFights) {
+            pi->fightsOk = inCombatWithSquad(e);
+            pi->hasFights = true;
+        }
+        return pi->fightsOk;
+    }
+    return inCombatWithSquad(e);
+}
+// hostileToUs() for the scans, cached for this think cycle (same rule, same short-circuit order).
+bool cachedHostile(const Entity& e, const Entity& me) {
+    if (PedInfo* pi = pedInfo(e))
+        if (pi->hasHostile) return pi->hostileOk;
+    bool v = false;
+    if (!e.valid() || same(e, me) || isGuard(e) || !cachedAlive(e))
+        v = false;
+    else
+        v = cachedAttacksPlayer(e, me) || cachedFightsSquad(e);
+    if (PedInfo* pi = pedInfo(e)) {
+        pi->hostileOk = v;
+        pi->hasHostile = true;
+    }
+    return v;
+}
+
+// Shared snapshot ------------------------------------------------------------
+
+bool g_snapBuilt = false;
+float g_cycleRadius = 0.f;
+int g_cycleMax = 0;
+vector<Entity> g_snapPeds;
+vector<float> g_snapDists;
+Vector3 g_snapCenter{};
+
+// Adaptive scan cadence state (see scanDue).
+double g_scanEpoch = 0;
+double g_nextScanFoes = 0, g_nextScanEsp = 0, g_nextScanCands = 0;
+bool g_scanInit = false, g_scanHotPrev = false;
+double g_lastPlayerShotAt = -1e9;
+constexpr double kScanActiveEvery = 0.25, kScanIdleEvery = 1.0;
+constexpr double kScanPhaseFoes = 0.0, kScanPhaseEsp = 0.33, kScanPhaseCands = 0.66;
+
+// Resets the cycle's snapshot and ped cache and works out the largest radius/cap any enabled feature needs
+// this cycle. The snapshot itself is only built when a due scan actually asks for it (ensureSnapshot).
+void beginScanCycle() {
+    g_snapBuilt = false;
+    g_snapPeds.clear();
+    g_snapDists.clear();
+    g_pedInfo.clear();
+    g_cycleRadius = 0.f;
+    g_cycleMax = 0;
+    const auto want = [&](float radius, int max) {
+        if (radius > g_cycleRadius) g_cycleRadius = radius;
+        if (max > g_cycleMax) g_cycleMax = max;
+    };
+    if (g_defend) want(kThreatRadius, 64);
+    if (g_gangPursue || g_hostilePursue) want(g_gangRadius, 64);
+    if (g_espAssault) want(g_gangRadius, 24);
+}
+
+// Mirrors nearbyPeds() (same accepts: not self, no duplicates, a ped, not a player, within radius; same ring
+// fallback when the game's list is unreadable) but records each distance once and seeds the per-cycle
+// coordinate cache, so the scans filter on cached values instead of calling coords/isPed again.
+void buildSnapshot(Entity self, float radius, int max, const Vector3& c) {
+    struct Found {
+        Entity ped;
+        float d;
+    };
+    vector<Found> found;
+    auto accept = [&](const Entity& e) {
+        if (int(found.size()) >= max || same(e, self)) return;
+        for (const Found& o : found)
+            if (same(o.ped, e)) return;
+        if (!cachedIsPed(e) || ncall<bool>(N_IS_PLAYER, "IS_PED_A_PLAYER", e)) return;
+        const float d = dist(cachedCoords(e), c);
+        if (d > radius) return;
+        found.push_back(Found{e, d});
+    };
+    bool managed = false;
+    if (!gd::off(N_NEARBY_PEDS)) managed = scanNearbyRaw(self, accept);
+    if (!managed && !gd::off(N_COORDS)) {
+        const float r = radius * 0.6f;
+        for (int i = 0; i < 8 && int(found.size()) < max; ++i) {
+            Vector3 p = c;
+            p.x += r * std::cos(i * 0.785398f);
+            p.y += r * std::sin(i * 0.785398f);
+            Entity closest{};
+            if (ncall<bool>(N_CLOSEST_PED, "GET_CLOSEST_PED", p, radius * 0.5f, 1, 1, reinterpret_cast<Any>(&closest), 0, 0, 0, 0))
+                accept(closest);
+        }
+    }
+    std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.d < b.d; });
+    g_snapPeds.reserve(found.size());
+    g_snapDists.reserve(found.size());
+    for (const Found& f : found) {
+        g_snapPeds.push_back(f.ped);
+        g_snapDists.push_back(f.d);
+    }
+}
+
+void ensureSnapshot() {
+    if (g_snapBuilt) return;
+    g_snapBuilt = true;
+    if (g_cycleRadius <= 0.f || g_cycleMax <= 0) return;
+    const Entity self = playerPed();
+    if (!self.valid()) return;
+    g_snapCenter = coords(self);
+    buildSnapshot(self, g_cycleRadius, g_cycleMax, g_snapCenter);
+}
+
+// Next staggered idle slot for a scan's phase (epoch + phase + k * 1 s, strictly after now).
+double nextIdleSlot(double now, double phase) {
+    const double k = std::floor((now - g_scanEpoch - phase) / kScanIdleEvery + 1e-6) + 1.0;
+    return g_scanEpoch + phase + k * kScanIdleEvery;
+}
+
+// Per-scan due gate. When the squad is hot (foes, pursuits, guard/player in combat, player just shot) a scan
+// runs on every 0.25 s think tick; when idle it runs once per second on its own offset phase. A scan that is
+// not due returns before touching its lists.
+bool scanDue(double now, double& next, double phase, bool hot) {
+    if (hot) {
+        next = now + kScanActiveEvery;
+        return true;
+    }
+    if (now + 1e-9 < next) return false;
+    next = nextIdleSlot(now, phase);
+    return true;
+}
+
+// "Active" for the scan cadence: any foe, any pursuit or guard target, a guard in combat with the player,
+// or the player shooting (or having shot within the last 2 s). Cheap reads only; everything else the scans
+// find becomes a foe/pursuit and keeps the cadence active from then on.
+bool scansActive(double now, const Entity& me) {
+    if (!g_foes.empty()) return true;
+    for (const Guard& g : g_guards) {
+        if (g.deadAt != 0) continue;
+        if (g.pursueActive || g.target.valid()) return true;
+        if (inCombatWith(g.ped, me)) return true;
+    }
+    if (isShooting(me)) g_lastPlayerShotAt = now;
+    if (now - g_lastPlayerShotAt < 2.0) return true;
+    return false;
+}
+
 bool isFoe(const Entity& e) {
     for (const Foe& f : g_foes)
         if (same(f.ped, e)) return true;
@@ -1550,23 +1807,23 @@ struct Cand {
     float d = 0;
     int kind = 0;
 };
-void collectCands(vector<Cand>& out) {
-    out.clear();
+void collectCands(vector<Cand>& out, double now, bool hot) {
     if (!(g_gangPursue || g_hostilePursue) || g_hold || g_stationed) return;
+    if (!scanDue(now, g_nextScanCands, kScanPhaseCands, hot)) return;  // not due: out is left untouched
+    out.clear();
     const Entity me = playerPed();
     if (!me.valid()) return;
     if (ncall<int>(N_WANTED, "GET_PLAYER_WANTED_LEVEL", 0) >= 3) return;
     const float radius = g_gangRadius;
-    const Vector3 c = coords(me);
-    vector<Entity> peds;
-    nearbyPeds(radius, 64, peds);  // a war is 48 fighters plus guards and ambient; 24 missed most of it
-    auto add = [&](const Entity& p) {
+    const Vector3 c = cachedCoords(me);
+    ensureSnapshot();  // shared list (same 64 cap, built at the largest radius needed this cycle)
+    auto add = [&](const Entity& p, bool haveD, float dIn) {
         if (int(out.size()) >= kMax) return;
-        if (!p.valid() || same(p, me) || isGuard(p) || !alive(p) || isDown(p)) return;
-        if (ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", p, me, 0)) return;
-        const float d = dist(coords(p), c);
+        if (!p.valid() || same(p, me) || isGuard(p) || !cachedAlive(p) || cachedDown(p)) return;
+        if (cachedGroupMember(p, me)) return;
+        const float d = haveD ? dIn : dist(cachedCoords(p), c);
         if (d > radius) return;
-        const bool hostile = hostileToUs(p);
+        const bool hostile = cachedHostile(p, me);
         bool gang = false;
         if (!hostile) {
             if (g_gangTargets == 0) gang = relationHatesPlayer(p);
@@ -1583,8 +1840,14 @@ void collectCands(vector<Cand>& out) {
             }
         out.push_back(Cand{p, d, kind});
     };
-    for (const Entity& p : peds) add(p);
-    for (const Foe& f : g_foes) add(f.ped);
+    // a war is 48 fighters plus guards and ambient; 24 missed most of it (the snapshot keeps the 64 cap)
+    int scanned = 0;
+    for (size_t i = 0; i < g_snapPeds.size(); ++i) {
+        if (g_snapDists[i] > radius || scanned >= 64) break;  // snapshot is sorted by distance from the player
+        ++scanned;
+        add(g_snapPeds[i], true, g_snapDists[i]);
+    }
+    for (const Foe& f : g_foes) add(f.ped, false, 0.f);
     std::sort(out.begin(), out.end(), [](const Cand& a, const Cand& b) {
         if (a.kind != b.kind) return a.kind > b.kind;
         return a.d < b.d;
@@ -2147,7 +2410,8 @@ Entity recentAimed(double maxAge) {
     return Entity{};
 }
 
-void scanFoes(double now) {
+void scanFoes(double now, bool hot) {
+    if (!scanDue(now, g_nextScanFoes, kScanPhaseFoes, hot)) return;  // not due: foes are left untouched
     const Entity me = playerPed();
     if (!me.valid()) return;
     if (g_assist) {
@@ -2158,24 +2422,28 @@ void scanFoes(double now) {
         }
     }
     if (g_defend) {
-        vector<Entity> nearby;
-        nearbyPeds(kThreatRadius, 64, nearby);
-        for (const Entity& p : nearby) {
-            if (same(p, me) || isGuard(p) || !alive(p)) continue;
-            if (ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", p, me, 0)) continue;
-            const bool attacks = inCombatWith(p, me);
-            const bool fightsUs = inCombatWithSquad(p);
+        ensureSnapshot();
+        int scanned = 0;
+        for (size_t i = 0; i < g_snapPeds.size(); ++i) {
+            if (g_snapDists[i] > kThreatRadius || scanned >= 64) break;  // snapshot is sorted by distance
+            ++scanned;
+            const Entity& p = g_snapPeds[i];
+            if (same(p, me) || isGuard(p) || !cachedAlive(p)) continue;
+            if (cachedGroupMember(p, me)) continue;
+            const bool attacks = cachedAttacksPlayer(p, me);
+            const bool fightsUs = cachedFightsSquad(p);
             if (!attacks && !fightsUs) continue;
             // Not currentTarget(p): GET_CURRENT_TARGET_FOR_PED crashed Kerosene on this game build (12/15),
             // and direct == attacks was all it ever decided. A ped shooting at someone else is not ours.
             markFoe(p, now, false, true, attacks);
         }
     }
-    // prune
+    // prune (runs on the foe-scan cadence: every 0.25 s tick when active, otherwise about once a second, so a
+    // gone/far/stale foe can linger up to ~1 s longer than before while the squad is idle)
     for (size_t i = 0; i < g_foes.size();) {
         Foe& f = g_foes[i];
-        const bool gone = !alive(f.ped) || isDown(f.ped);
-        const float d = gone ? 0.f : dist(coords(f.ped), coords(me));
+        const bool gone = !cachedAlive(f.ped) || cachedDown(f.ped);
+        const float d = gone ? 0.f : dist(cachedCoords(f.ped), cachedCoords(me));
         const bool tooFar = !gone && d > kThreatRadius * 1.5f && !foeNearStation(f.ped);
         const double age = now - f.seen;
         const bool stale = f.ordered ? (now - f.orderedAt > kOrderTimeout) : (age > kForget);
@@ -2187,14 +2455,20 @@ void scanFoes(double now) {
     }
 }
 
-void markEspAssault(double now) {
+void markEspAssault(double now, bool hot) {
     if (!g_espAssault) return;
-    vector<Entity> nearby;
-    nearbyPeds(g_gangRadius, 24, nearby);
+    if (!scanDue(now, g_nextScanEsp, kScanPhaseEsp, hot)) return;  // not due: foes are left untouched
+    const Entity me = playerPed();
+    if (!me.valid()) return;
+    ensureSnapshot();
     int added = 0;
-    for (const Entity& p : nearby) {
+    int scanned = 0;
+    for (size_t i = 0; i < g_snapPeds.size(); ++i) {
+        if (g_snapDists[i] > g_gangRadius || scanned >= 24) break;  // same 24-ped cap, own radius
+        ++scanned;
         if (added >= 12 || int(g_foes.size()) >= 24) break;
-        if (hostileToUs(p) && !isFoe(p)) {
+        const Entity& p = g_snapPeds[i];
+        if (cachedHostile(p, me) && !isFoe(p)) {
             markFoe(p, now, true, false, true);
             ++added;
         }
@@ -2330,13 +2604,31 @@ void think(double now) {
     const Entity veh = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", me, 0);
     const bool riding = veh.valid();
     const Vector3 here = coords(me);
+    // Adaptive scan cadence (0.1.10): think() stays at 4 Hz, the three nearby scans run every 0.25 s tick
+    // while anything is hot (scansActive) and once per second at staggered phases (foes 0.00 s, ESP assault
+    // marking 0.33 s, candidates 0.66 s after the epoch) while idle. A transition back to idle re-staggers
+    // the three so they do not all fire on the same tick.
+    const bool hot = scansActive(now, me);
+    if (!g_scanInit) {
+        g_scanInit = true;
+        g_scanEpoch = now;
+        g_nextScanFoes = now;
+        g_nextScanEsp = now + kScanPhaseEsp;
+        g_nextScanCands = now + kScanPhaseCands;
+    } else if (g_scanHotPrev && !hot) {
+        g_nextScanFoes = nextIdleSlot(now, kScanPhaseFoes);
+        g_nextScanEsp = nextIdleSlot(now, kScanPhaseEsp);
+        g_nextScanCands = nextIdleSlot(now, kScanPhaseCands);
+    }
+    g_scanHotPrev = hot;
+    beginScanCycle();
     stationThink(now);
     trackAim(now);
-    scanFoes(now);
-    markEspAssault(now);
+    scanFoes(now, hot);
+    markEspAssault(now, hot);
 
     vector<Cand> cands;
-    collectCands(cands);
+    collectCands(cands, now, hot);
     const float radius = g_gangRadius;
     const bool tell = now >= g_nextRegister;
     if (tell) g_nextRegister = now + 2.0;
@@ -3266,7 +3558,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.9");
+    snprintf(out->version, sizeof out->version, "0.1.10");
     return KEROSENE_OK;
 }
 
@@ -3292,7 +3584,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.9",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.10",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

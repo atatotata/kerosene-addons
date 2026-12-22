@@ -3,6 +3,30 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.10] - 2026-12-21
+
+### Changed
+
+- Performance: the three nearby scans in `think()` no longer each call `nearbyPeds()` on every 0.25 s tick.
+  - One shared nearby snapshot is built lazily at most once per think cycle, at the largest radius and cap the
+    enabled features need this cycle (threat 70 m / gang radius, cap 64; the ESP assault marking still keeps its
+    24-ped cap, 12 adds and 24-foe list cap). `scanFoes`, `collectCands` and `markEspAssault` filter that sorted
+    list by their own radius and cap, with the same filters, ordering and distance checks as before.
+  - Per-ped derived data (coords, exists/is-ped/alive/down, group membership, attacks-player/squad-combat and
+    hostile result) is cached for the cycle in a small vector keyed by ped handle (64 entries max, uncached
+    fallback when full) and dropped at the start of the next think cycle; the snapshot's distance sort uses the
+    cached coords instead of re-reading them in the comparator.
+  - Adaptive scan cadence: `think()` stays at 4 Hz for follow/tasks/health, but while the squad is idle each of
+    the three scans runs about once per second on its own staggered phase (foes at 0.00 s, ESP assault marking
+    at 0.33 s, candidates at 0.66 s). The normal every-tick 0.25 s cadence returns immediately when anything is
+    active: any foe present, any active pursuit or guard target, a guard in combat with the player, or the
+    player shooting (or having shot within the last 2 s). A scan that is not due returns without touching its
+    lists; stale-foe pruning runs on the foe-scan cadence, so while idle a gone/far/stale foe can linger up to
+    about 1 s longer than before. `markEspAssault` still early-outs when the option is off.
+  - Behaviour otherwise unchanged: pursuit memo/cooldown, the 0.1.9 vehicle exit/pursuit logic, orders,
+    station/climb, menus and settings are untouched, and no new natives are used (every call stays behind the
+    existing guarded `ncall`/`ncallv` and SEH helpers).
+
 ## [0.1.9] - 2026-12-21
 
 ### Fixed
