@@ -3,6 +3,261 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.17] - 2026-12-22
+
+### Fixed
+
+- **One guard's pursuit blocked the other six.** When a chasing guard got within 20 m,
+  `provokeTarget` marked the target as a squad-wide foe (`ordered`), so every other guard took it as a
+  direct fight (`fight`) and the pursuit-start gate (`!g.target.valid()`) then never opened for them;
+  a non-empty foe list also stopped follow/catch-up/harden for the whole squad. The provoked target is
+  now private to the chasing guard (`g.pursue`/`g.target` only - no `g_foes` entry), so the other
+  guards pursue their own candidates and follow normally. A ped that fights back against
+  only the guard(s) chasing it stays private too; attacking the player, or a guard that is not chasing it,
+  makes it a foe and everyone defends. Player-ordered Attack
+  is unchanged (still squad-wide, ordered/direct).
+- **Step-aside cancelled fights.** The line-of-fire step-aside used `taskFollow`, which cancels the
+  `TASK_COMBAT_PED` of a guard that was already fighting a foe. This may be why guards sometimes stood off
+  from hostiles without pursuing; not confirmed. Step-aside now only applies when the guard has no
+  target and no pursuit of its own.
+
+### Added
+
+- **Direct-fight logging.** `<guard> fights foe (ordered|direct|other, <dist> m)` when a guard starts
+  or changes a direct fight (the foe path was silent before), throttled to the existing re-task cadence.
+- **Idle-no-pursuit line.** When candidates exist but guards are not pursuing, one squad line every
+  10 s counts the reasons: busy/target, cap, no weapon, cooldown, vehicle, other.
+- **Slow-tick breakdown.** When a whole think tick exceeds 5 ms, one line at most every 10 s with the
+  section times (health, scan, candidates, guards), the slowest guard, and guard/foe/candidate counts.
+  Timing only - nothing was optimised on a guess.
+
+Untested in game; build-checked only.
+
+## [0.1.16] - 2026-12-22
+
+### Fixed
+
+- **Auto-pursuit never found gang targets: the nearby snapshot was capped before it was sorted.** Field session
+  (0.1.15, Radius 500 m, Gang Targets "by gang label", 7 guards, Pursue Gang Peds + Pursue Hostiles ON): ZERO
+  `pursues` lines all session while Ped ESP labelled gang NPCs at 12-97 m, status "0 hostile nearby, 0 pursuing".
+  `buildSnapshot` stopped accepting peds once `found.size() >= max` (64) and only then sorted by distance, but
+  `GET_PED_NEARBY_PEDS` returns peds in pool order, not distance order - at radius 500 the first 64 accepted could
+  be all ambient peds with every gang ped left out, and `collectCands` only scans that snapshot. The snapshot now
+  collects every accepted ped within radius (dedupe / isPed / not-player / distance checks unchanged), sorts by
+  distance, then truncates to `max`. `nearbyPeds()` had the same cap-before-sort pattern and is fixed the same way.
+  The ring fallback at `radius * 0.6` is unchanged.
+- **Guards carrying a spawn firearm were treated as unarmed.** Every 0.1.15 spawn logged `NO WEAPON after item gives
+  (set melee)` / the prior batch `firearms none removed, 1-2 still carried (no body object yet?)`: guards carry
+  default-inventory firearms outside `kSetWeapons` (e.g. Moreland 850, Duke 556, Pistol Story Version, already in
+  `kKnownGuns`), and `heldWeapon` reads 0 until one is equipped. `hasWeaponForFight` only checked `heldWeapon`,
+  `meleeHeld` and `gunsHeld` over `kSetWeapons`, so such a guard logged `has no weapon for pursuit: arming` and
+  never pursued. `hasWeaponForFight` now also accepts any carried firearm from the existing `kSetWeapons` +
+  `kKnownGuns` probe list (`carriedFirearmHash`), and `armNow` equips it with `SET_CURRENT_PED_WEAPON` when the
+  guard carries one but has nothing in hand. The Melee loadout is excluded from the carried-firearm fallback so a
+  not-yet-stripped gun cannot mask a missing melee item; the 0.1.15 confirmed-melee-give logic is untouched and
+  item gives still count only after `HAS_PED_GOT_WEAPON` confirms them.
+- **Gang Targets "Threatening only" (mode 1) could never pursue.** `collectCands` set `gang = false` for every ped
+  in mode 1, so with hostile pursuit off it produced no candidates at all. In mode 1 a threatening, hated ped now
+  also counts as a gang target, and is pursued as gang when hostile pursuit is off and gang pursuit is on (both on:
+  still hostile, as before). Modes 0 and 2 are unchanged.
+
+### Added
+
+- **Pursuit candidate diagnostics.** `collectCands` now logs, when the candidate count changes or at most once per
+  10 s, `pursuit: candidates hostile=<n> gang=<n> (snapshot <n>, scanned <n>)` - plus `ped_info gang=<n> other=<n>
+  err=<n>` in By-gang-label mode (counts of `ped_info` calls this scan). A failing `ped_info` logs
+  `pursuit: ped_info failed rc=<rc> (falling back to hate check)` at most once per 10 s and keeps the hate-check
+  fallback. `pursuit:` log lines are new; the `pursuit paused:` gate lines are unchanged.
+
+### Changed
+
+- Re-vendored for Kerosene **v0.14.5-alpha** (upstream `b7c8893`; released as 0.1.16) - Kerosene 0.14.5-alpha+ compatible (ABI 1.2 declared;
+  loads on stock 0.14.5 and the 1.12 fork):
+  - `include/kerosene_addon.h` from the World-API fork lane `ker-merged`
+    (commit `4f592a6`, SHA-256 `487F08EC...BE7A`): stock ABI 1.3 fields first
+    (byte-identical stock 0.14.5 prefix), then the fork's World API tail; fork
+    ABI minor 12. The fork header is semantically unchanged by the 0.14.5
+    rebase, and the 0.14.2 -> 0.14.5 fork header change is additive only.
+    All fork-only fields stay behind `KEROSENE_API_HAS` and
+    `#ifdef KEROSENE_HANDLE_NONE`, so they compile out against the stock
+    header.
+  - `third_party/vicehook/` from upstream tag `v0.14.5-alpha` `sdk/vicehook/`
+    (ViceHook 0.29.2; `ViceHook.lib` is regenerated from `ViceHook.def` by
+    `build.bat`).
+- `kerosene_addon_info` reports the lowest ABI minor the addon actually needs,
+  **1.2** (`kRequiredAbiMinor`, stock `spawn_ped` / `delete_spawned`), instead
+  of the vendored header's fork minor (12), so stock Kerosene 0.14.5 (ABI 1.3)
+  and the 1.12 fork both load it. Init keeps its field-offset `KEROSENE_API_HAS`
+  checks only and never size-checks `KeroseneApiV1`. Fork-only item gives
+  (`ped_give_weapon`) and gang labels (`ped_info`) are behind
+  `#ifdef KEROSENE_HANDLE_NONE` so a build against the stock header compiles
+  to the collection-only / hate-check fallbacks. No behaviour change on the
+  fork.
+- Docs: compatibility lines now Kerosene 0.14.5-alpha+ (ABI 1.2 declared; loads
+  on stock 0.14.5 and the 1.12 fork); game build lock is unchanged
+  (1794606036 / 1.0.2.1).
+
+## [0.1.15] - 2026-12-22
+
+### Fixed
+
+- **Bleed-out latch no longer clears itself at critical health.** Field log (Melee, `hire_health=0`): a guard
+  latched down at hp 1-10 cleared after 4.5 s with no new hp drop (`not bleeding out (hp N stable), standing down
+  cleared`), resumed tasks, got back up and was latched again seconds later. The latch now remembers its reason:
+  a critical-hp latch (hp at or below the down threshold at latch time, ragdolled or not) clears only on death or a
+  full-health heal; only a ragdoll-only latch at healthy hp stability-clears as before. After a ragdoll-only
+  stability clear, ragdoll alone re-latches only when hp drops below the cleared level or 10 s
+  (`kStandDownRagdollCooldown`) pass, so a knock-down fight cannot cycle latch -> clear -> resume.
+- **Melee item gives are counted only once they land.** `armItemsViaKerosene` now waits (up to 45 frames, the same
+  window the gun-strip wait uses) for `HAS_PED_GOT_WEAPON` to confirm each give before counting it, so
+  `armed (collection, N items via kerosene)` and `armed` re-arm logs reflect what is actually carried. The re-arm
+  verify re-reads `heldWeapon`/`meleeHeld`/`gunsHeld` directly and the failure line now reports them
+  (`still unarmed after re-arm: <name> (held <hash>, meleeHeld <n>)`); the 5 s watchdog's Melee empty-handed case
+  queues the re-arm job instead of the equip-only `armNow`.
+
+## [0.1.14] - 2026-12-22
+
+### Added
+
+- **Extra Wide formation spacing.** The Behaviour page's Formation Spacing setting has a fifth level, Extra Wide
+  (4.0x, appended after Wide 2.4x), spreading the 7-guard squad's outer slots to about +/-13.6 m to the sides for both
+  spawn positions and follow slots. Default (Normal), the existing four levels and every saved `spacing=` value keep
+  their meaning.
+
+## [0.1.13] - 2026-12-22
+
+### Fixed
+
+- **Weapon re-arm can no longer stay armed-on-paper.** Field log (Melee, `hire_weapon=100`): guards logged
+  `spawn N/7: armed (collection, 5 items via kerosene)` at hire, then seconds later repeated
+  `Female Security 3/4 has no weapon for pursuit: arming` with no success line, and `arm job could not be queued`
+  ~13 times in 4 s. Root cause: `armNow` only re-equipped an already-held melee weapon and never re-gave items,
+  so a guard that lost its weapon (or whose give never registered) could never be repaired by the 5 s regroup
+  watchdog, the pursuit gate, the Weapons menu change, or Diagnostics Arm Now/Rearm.
+  - The re-arm worker job (`armJob`) now repairs any guard that fails `hasWeaponForFight`: it re-gives every
+    missing melee item (Machete-first equip, unchanged strip behavior), gives gun sets the collection via
+    `armNow` first and then the missing guns via Kerosene's `ped_give_weapon` item fallback, and does the same
+    default-set item fallback for Own Weapons when the collection gave nothing. It then equips/sets style via
+    `armNow` and verifies, logging `re-armed <name> (<N> items given, now holding <hash>)` on success or
+    `still unarmed after re-arm: <name>` on failure (at most once per guard per 10 s).
+  - `armAllAsync` is single-flight (a job in flight is skipped) and backs off 2 s after a failed queue, with
+    `arm job could not be queued` logged at most once per 10 s globally, so tick-path callers stay quiet.
+  - Spawn verification: when a Melee hire gets 0 items from the item gives, spawn now logs
+    `spawn N/M: NO WEAPON after item gives (set melee)` at warning level instead of the misleading
+    `armed (collection)` line.
+  - Diagnostics Rearm description updated (melee items are given again).
+
+## [0.1.12] - 2026-12-22
+
+### Changed
+
+- **Wanted-level pursuit gate removed.** Pursuit candidates are now collected at any wanted level
+  (`collectCands` no longer returns on wanted level 3+), and an active pursuit is no longer ended for wanted
+  level alone (`updatePursuit` dropped its wanted >= 3 check). The `N_WANTED` enum id is kept in the native table
+  but is no longer called.
+- **Honest pursuit status line.** The Targets & Pursuit info row keeps its `"%d hostile nearby, %d pursuing"`
+  prefix; when hostiles are nearby and nobody is pursuing it appends the first matching reason:
+  ` (paused: mirroring stealth)`, ` (holding position)`, ` (stationed inside)`, ` (N cooling down)` (active pursuit
+  cooldown memos) or ` (no guards free to pursue)`. The row's menu description now states that "hostile nearby"
+  counts peds in combat with you or your guards (not gang targets).
+- **Gate-block logging (throttled).** When `collectCands` early-returns because of hold/station or stealth
+  mirroring, it logs `pursuit paused: holding position` / `pursuit paused: stationed` /
+  `pursuit paused: mirroring stealth`, at most once every 10 s per reason.
+- **Stationary-crouch stealth detection (fallback heuristic only).** When `GET_PED_CROUCH_MOVEMENT` is
+  unavailable, the move-blend fallback now also accepts a stationary player (speed <= 0.15 m/s) with a desired
+  move blend above a small idle epsilon (0.05) and below `kStealthBlendLow`, so crouching still counts as sneaking
+  even while not moving; a standing-still player reports blend 0 and still does not trigger. The 0.5 s sustained
+  enter and immediate exit are unchanged.
+
+## [0.1.11] - 2026-12-22
+
+### Added
+
+- **Mirror My Stealth** (Behaviour page, default **off**, ini key `stealthMirror`). While the player is detected
+  sneaking, following guards mirror what the SDK can actually force:
+  - **Detection** (called each think tick, only while the option is on): the player is stealthing when on foot,
+    alive and not ragdolled, moving below the walk threshold (2.2 m/s, the same threshold `followPacePhys` uses),
+    and `GET_PED_CROUCH_MOVEMENT(player, player)` (`0x294D59B6750719B8`, inferred id) answers `1` (answers `0`/`1`
+    are taken as the crouch flag). If that native faults (`gd::ncall` puts it on the session off-list and logs once)
+    or answers anything else, the fallback heuristic decides: moving slowly with a low
+    `GET_PED_DESIRED_MOVE_BLEND_RATIO(player)` (`0x357AEC127AE82B59`) reads as sneaking, logged once. Enter needs
+    0.5 s sustained; exit is immediate when speed or crouch goes away. Transitions log `stealth: on/off (...)`.
+  - **Follow pace**: `followPacePhys` returns pace 1 (walk) while stealthing; the `behind > spaced(7)` catch-up
+    +1 boost is skipped while stealthing (unchanged otherwise).
+  - **Move rate**: each eligible guard gets `SET_PED_MOVE_RATE_OVERRIDE(ped, 0.8)` (`0x5AF5C62EF7A407F0`) once on
+    entering stealth and `1.0` on exit, tracked per guard (`Guard::stealthRateApplied`) so a guard whose rate was
+    never set is never touched.
+  - **Action mode**: `IS_PED_USING_ACTION_MODE` (`0x2F7A08BAFF18CB97`) is read and `SET_PED_USING_ACTION_MODE`
+    (`0x1F04AC9828A5330A`, off) is called only when it reads as on. There is no sneak/crouch setter in the
+    VC SDK; the guard's crouched posture itself cannot be forced, the mirror is pace + move rate + holding fire.
+  - **No proactive combat**: while stealthing, `collectCands()` returns early (no new pursuit starts),
+    `markEspAssault()` returns early (no proactive foe marking), and the foe-fight picker only selects a ped
+    actually fighting the player or the squad (`IS_PED_IN_COMBAT`); a guard already fighting keeps its target so
+    the fight finishes naturally. Defend still works against real attackers; an active pursuit continues.
+  - Guards in vehicles, stationed, holding, dead/down (standing down) or banished are skipped: no stealth rate,
+    no re-tasking of seated guards (0.1.9 vehicle rules intact).
+  - New native ids used (all through the existing guarded `ncall`/`ncallv` SEH layer with the kill switch):
+    `0x294D59B6750719B8` GET_PED_CROUCH_MOVEMENT, `0x2F7A08BAFF18CB97` IS_PED_USING_ACTION_MODE,
+    `0x1F04AC9828A5330A` SET_PED_USING_ACTION_MODE, `0x5AF5C62EF7A407F0` SET_PED_MOVE_RATE_OVERRIDE,
+    `0x357AEC127AE82B59` GET_PED_DESIRED_MOVE_BLEND_RATIO. A fault disables only that native for the session.
+  - Untested in game: whether `GET_PED_CROUCH_MOVEMENT` actually reports crouching on this build (a constant
+    `0` would mean the crouch path never triggers) and whether the 0.8 move-rate override visibly slows guards.
+
+## [0.1.10] - 2026-12-21
+
+### Changed
+
+- Performance: the three nearby scans in `think()` no longer each call `nearbyPeds()` on every 0.25 s tick.
+  - One shared nearby snapshot is built lazily at most once per think cycle, at the largest radius and cap the
+    enabled features need this cycle (threat 70 m / gang radius, cap 64; the ESP assault marking still keeps its
+    24-ped cap, 12 adds and 24-foe list cap). `scanFoes`, `collectCands` and `markEspAssault` filter that sorted
+    list by their own radius and cap, with the same filters, ordering and distance checks as before.
+  - Per-ped derived data (coords, exists/is-ped/alive/down, group membership, attacks-player/squad-combat and
+    hostile result) is cached for the cycle in a small vector keyed by ped handle (64 entries max, uncached
+    fallback when full) and dropped at the start of the next think cycle; the snapshot's distance sort uses the
+    cached coords instead of re-reading them in the comparator.
+  - Adaptive scan cadence: `think()` stays at 4 Hz for follow/tasks/health, but while the squad is idle each of
+    the three scans runs about once per second on its own staggered phase (foes at 0.00 s, ESP assault marking
+    at 0.33 s, candidates at 0.66 s). The normal every-tick 0.25 s cadence returns immediately when anything is
+    active: any foe present, any active pursuit or guard target, a guard in combat with the player, or the
+    player shooting (or having shot within the last 2 s). A scan that is not due returns without touching its
+    lists; stale-foe pruning runs on the foe-scan cadence, so while idle a gone/far/stale foe can linger up to
+    about 1 s longer than before. `markEspAssault` still early-outs when the option is off.
+  - Behaviour otherwise unchanged: pursuit memo/cooldown, the 0.1.9 vehicle exit/pursuit logic, orders,
+    station/climb, menus and settings are untouched, and no new natives are used (every call stays behind the
+    existing guarded `ncall`/`ncallv` and SEH helpers).
+
+## [0.1.9] - 2026-12-21
+
+### Fixed
+
+- Fixed: guards who got into a car with the player never got out. The exit branch in `think()` tested
+  `!riding && !gv.valid() && same(g.ride, veh) && g.ride.valid()`: with the player on foot `veh` is empty, so
+  `same(g.ride, veh)` demanded `g.ride == 0` while `g.ride.valid()` demanded the opposite. The condition could
+  never be true, `TASK_LEAVE_ANY_VEHICLE` was dead code, and the 4 s `SET_ENTITY_COORDS` fallback inside it could
+  never run either. Now a guard that is seated (`GET_VEHICLE_PED_IS_USING` valid) while the player is not in its
+  remembered ride vehicle (player on foot, player switched cars, guard left behind) is asked to leave once
+  (`<name> leaving the vehicle (you are on foot | you changed vehicles)`); the 4 s fallback
+  (`<name> would not leave the vehicle: moved out`) stays, and once the guard is out the remembered ride is
+  cleared (`<name> left the vehicle`). A ride that was never taken (the player drove off first) is dropped after
+  3 s. Guards on foot are never told to leave. The exit does not depend on Ride With You (turning the setting off
+  while a guard sits in your car still gets it out); hold and station behave as before.
+- Fixed: auto-pursuit never engaged while the player was in a vehicle, and an active pursuit ended the moment
+  the player got into one. The pursuit start was gated on `!riding`, and `updatePursuit()` ended any pursuit with
+  `in a vehicle` when the player was riding or the guard sat in any vehicle. Now:
+  - on-foot guards start and continue pursuits on foot while you are in a vehicle
+    (`<name>: pursuit on foot while you are in a vehicle`);
+  - a guard seated in a vehicle does not fight from the seat (`TASK_COMBAT_PED`, step-aside, chase follow and
+    the fight scan are all skipped while it is in a vehicle). With a pursuit target, a foe, or a takeable
+    pursuit candidate it is asked to leave (`<name> leaving the vehicle (to fight on foot)`, one leave task and
+    the 4 s fallback); its pursuit stays active while it gets out (`<name> keeps pursuing from a vehicle: getting
+    out to fight on foot`, phase-1 stall clock held), and it fights on foot once out. While it is engaged it is
+    not seated again; once it has no target or foe, Ride With You seats it again as before;
+  - an active pursuit is no longer ended by the player driving; it still ends for target down, out of range,
+    timeout, stall, wanted level 3+, hold, station, preemption and the other existing reasons;
+  - the 0.25 s no-op/throttle/fight-let-go and cooldown memo behaviour is unchanged, and held/stationed guards
+    do not start pursuits.
+
 ## [0.1.8] - 2026-12-21
 
 ### Fixed

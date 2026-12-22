@@ -30,6 +30,12 @@ namespace {
 using std::string;
 using std::vector;
 
+// Lowest addon ABI minor this addon actually needs from its host: stock ABI 1.2, whose spawning calls
+// (spawn_ped, delete_spawned) are the newest stock fields it calls. Everything the World-API fork appends
+// after the stock 1.3 table (ped_give_weapon, ped_info) is optional and behind KEROSENE_API_HAS. Never report
+// the vendored header's fork minor (12) here: Kerosene refuses an addon that asks for more than the host has.
+constexpr uint32_t kRequiredAbiMinor = 2u;
+
 const KeroseneApiV1* g_api = nullptr;
 void* g_ctx = nullptr;
 string g_dir;  // addon data folder, ends with a backslash
@@ -260,6 +266,13 @@ enum : uint64_t {
     N_SET_VISIBLE = 0x37B27ED0E86B4B03ull,
     N_CAN_CLIMB = 0xF706C3B3DB512D59ull,
     N_CAN_VAULT = 0x057706287F9B98BBull,
+    // 0.1.11 stealth mirroring (ViceHook SDK natives.h, game build 1794606036). Inferred/unverified ids: every
+    // call is fault-guarded, a fault puts only that native on the session off-list.
+    N_CROUCH_MOVE = 0x294D59B6750719B8ull,      // GET_PED_CROUCH_MOVEMENT(p0, p1) int
+    N_ACTION_MODE_GET = 0x2F7A08BAFF18CB97ull,  // IS_PED_USING_ACTION_MODE(ped) BOOL
+    N_ACTION_MODE_SET = 0x1F04AC9828A5330Aull,  // SET_PED_USING_ACTION_MODE(ped, BOOL, int)
+    N_MOVE_RATE = 0x5AF5C62EF7A407F0ull,        // SET_PED_MOVE_RATE_OVERRIDE(ped, float)
+    N_DESIRED_BLEND = 0x357AEC127AE82B59ull,    // GET_PED_DESIRED_MOVE_BLEND_RATIO(ped) float
 };
 
 namespace gd {
@@ -513,6 +526,34 @@ int g_count = 2;
 int g_spacing = 1;
 bool g_defend = true, g_assist = true, g_ride = true, g_keep = true, g_hold = false;
 bool g_espAssault = false;     // new option: off
+bool g_stealthMirror = false;  // new option: off (0.1.11)
+// Stealth mirroring runtime state (0.1.11), set each think() by updatePlayerStealth().
+bool g_playerStealth = false;
+double g_stealthSince = 0, g_stealthLogAt = -1e9;
+bool g_stealthHeurLogged = false;
+// 0.1.12: throttled "pursuit paused: ..." gate logs in collectCands(), one per 10 s per reason
+constexpr double kPauseLogGap = 10.0;
+double g_pauseLogHoldAt = -1e9, g_pauseLogStationAt = -1e9, g_pauseLogStealthAt = -1e9;
+// 0.1.17: slow-tick section timing (think()) and the idle-no-pursuit aggregate, both throttled below.
+double g_noPursueLogAt = -1e9, g_slowTickLogAt = -1e9;
+// 0.1.17: QueryPerformanceCounter clock for the slow-tick breakdown. qpcMs() returns -1 when QPC is
+// unavailable (sections then report 0). Two counter reads per section boundary: negligible next to natives.
+inline double qpcMs() {
+    static LARGE_INTEGER freq{};
+    static bool ok = QueryPerformanceFrequency(&freq) != 0 && freq.QuadPart > 0;
+    if (!ok) return -1;
+    LARGE_INTEGER n{};
+    QueryPerformanceCounter(&n);
+    return double(n.QuadPart) * 1000.0 / double(freq.QuadPart);
+}
+inline double secMs(double a, double b) { return a < 0 || b < 0 ? 0.0 : b - a; }
+// 0.1.16: pursuit candidate diagnostics (collectCands), logged when the candidate count changes or at
+// most once per 10 s; ped_info result counters for the current scan and the ped_info error log throttle.
+double g_candLogAt = -1e9;
+int g_candLogSig = -1;
+int g_pedInfoGang = 0, g_pedInfoOther = 0, g_pedInfoErr = 0;
+double g_pedInfoErrLogAt = -1e9;
+constexpr double kPedInfoErrGap = 10.0;
 bool g_gangPursue = false;     // new option: off
 bool g_hostilePursue = false;  // new option: off
 int g_gangTargets = 0, g_gangPoint = kMax;  // 0 hated gang, 1 threatening, 2 by gang label
@@ -524,9 +565,12 @@ int g_climb = 0;  // off
 int g_drop = 0, g_avoidWater = 1, g_climbGiveup = 4;
 
 const char* const kHealthNames[] = {"Normal", "Tough (2x)", "Tank (4x)", "Invincible"};
-const char* const kSpacingNames[] = {"Tight", "Normal", "Loose", "Wide"};
-const float kSpacingScales[] = {0.6f, 1.f, 1.6f, 2.4f};
-float spacingScale() { return kSpacingScales[g_spacing < 0 ? 0 : g_spacing > 3 ? 3 : g_spacing]; }
+const char* const kSpacingNames[] = {"Tight", "Normal", "Loose", "Wide", "Extra Wide"};
+const float kSpacingScales[] = {0.6f, 1.f, 1.6f, 2.4f, 4.0f};
+constexpr int kSpacingCount = int(sizeof(kSpacingScales) / sizeof(kSpacingScales[0]));
+float spacingScale() {
+    return kSpacingScales[g_spacing < 0 ? 0 : g_spacing >= kSpacingCount ? kSpacingCount - 1 : g_spacing];
+}
 float spaced(float d) { return d * spacingScale(); }
 
 const float kSlots[kMax][2] = {{-1.4f, -1.2f}, {1.4f, -1.2f}, {-2.4f, -2.6f}, {2.4f, -2.6f},
@@ -693,13 +737,7 @@ bool meleeFighter(const Entity& p) {
     const uint32_t h = heldWeapon(p);
     return isMeleeHash(h) || (h == 0 && meleeHeld(p) > 0);
 }
-bool hasWeaponForFight(const Entity& p) {
-    if (heldWeapon(p)) return true;
-    if (meleeHeld(p) > 0) return true;
-    for (int s = 0; s < kSetCount; ++s)
-        if (gunsHeld(p, s) > 0) return true;
-    return false;
-}
+// 0.1.16: hasWeaponForFight moved below kKnownGuns (it needs the known default guns too).
 
 // Melee only: get a firearm out of the guard's hands, so the game's combat weapon pick has nothing to
 // fall back to but the melee. A fresh guard of the security presets carries a firearm in its default
@@ -752,6 +790,35 @@ int knownGunClass(uint32_t h) {
 
 int weaponSet();  // defined just below the helpers; the strip runs only for the Melee setting
 bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equip);  // defined below
+bool guardStandDown(const Entity& p);  // defined below; armItemsViaKerosene's settle wait re-checks it
+
+// 0.1.16: the first carried firearm we can name: the kSetWeapons tables, then kKnownGuns (which holds
+// the fresh security guards' default-inventory guns: Moreland 850, Duke 556, Pistol Story Version) plus
+// the set guns. Only hashes already in this addon's tables are probed - no invented hashes.
+// Field 0.1.15: spawn-carried firearms sit outside kSetWeapons and heldWeapon() reads 0 until one is
+// equipped, so the old gunsHeld()-only check called an armed guard unarmed ("has no weapon for pursuit:
+// arming" / "NO WEAPON after item gives") and it never pursued.
+uint32_t carriedFirearmHash(const Entity& p) {
+    for (int s = 0; s < kSetCount; ++s)
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t h = kSetWeapons[s][i];
+            if (h && hasWeapon(p, h)) return h;
+        }
+    for (int i = 0; i < kKnownGunCount; ++i)
+        if (hasWeapon(p, kKnownGuns[i].hash)) return kKnownGuns[i].hash;
+    return 0;
+}
+bool hasWeaponForFight(const Entity& p) {
+    if (heldWeapon(p)) return true;
+    if (meleeHeld(p) > 0) return true;
+    // Melee loadout: firearms are stripped at spawn (removeFirearmsViaKerosene). A firearm probe that
+    // still hits on a Melee guard is a strip that has not landed yet (no body object) - it must not
+    // make the guard look fight-ready, or the melee item give/equip path would be skipped. A Melee guard
+    // whose items are confirmed already passed on meleeHeld() above. So the carried-firearm fallback is
+    // only for the gun sets and Own Weapons.
+    if (weaponSet() == kWeaponMelee) return false;
+    return carriedFirearmHash(p) != 0;
+}
 
 // Everything of interest on one guard right now: which probe hashes it holds. Kept deliberately cheap.
 struct CarriedProbe {
@@ -830,6 +897,9 @@ bool g_itemsRefused = false;  // a BAD_HANDLE told us this Kerosene will not giv
 // On KEROSENE_BAD_HANDLE it latches g_itemsRefused and logs once, so every later guard takes the collection
 // path without a call; on stock Kerosene (no ped_give_weapon field) it returns false without trying.
 bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equip) {
+    // KEROSENE_HANDLE_NONE marks the fork World-API header; stock Kerosene 0.14.5-alpha's header has no
+    // ped_give_weapon or KeroHandle, so a build against the stock header compiles this to the collection-only path.
+#ifdef KEROSENE_HANDLE_NONE
     if (g_itemsRefused || !g_api || !KEROSENE_API_HAS(g_api, ped_give_weapon) || !hash || !p.valid()) return false;
     const KeroHandle h{p.a, p.b};
     const int32_t rc = g_api->ped_give_weapon(g_ctx, h, hash, ammo > 0 ? ammo : 1, equip ? 1 : 0);
@@ -841,6 +911,15 @@ bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equi
         klog(1, "items: give %08X rc=%d", unsigned(hash), int(rc));
     }
     return false;
+#else
+    (void)p; (void)hash; (void)ammo; (void)equip;
+    static bool logged = false;  // once: say the build's header has no ped_give_weapon, so "no items" is visible
+    if (!logged) {
+        logged = true;
+        klog(1, "items: this Kerosene header has no ped_give_weapon (World API); item gives are collection-only");
+    }
+    return false;
+#endif
 }
 
 int weaponSet() {
@@ -859,6 +938,10 @@ void armNow(Entity p) {
             ncallv(N_GIVE_COLLECTION, "GIVE_WEAPON_COLLECTION", p, joaat(kSetCollections[kDefaultWeaponSet]),
                    joaat("loadout"));
             const uint32_t pick = kSetWeapons[kDefaultWeaponSet][0];
+            if (pick) setCurrentWeapon(p, pick);
+        } else if (heldWeapon(p) == 0) {
+            // 0.1.16: armed on paper (a carried firearm) but nothing in hand: equip what it carries.
+            const uint32_t pick = carriedFirearmHash(p);
             if (pick) setCurrentWeapon(p, pick);
         }
         return;
@@ -882,16 +965,28 @@ void armNow(Entity p) {
         setCurrentWeapon(p, kSetWeapons[set][0]);
         ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
+    } else if (heldWeapon(p) == 0) {
+        // 0.1.16: the collection gave nothing this guard can use, but it may carry a default-inventory
+        // firearm from spawn (kKnownGuns, e.g. Pistol Story Version). Equip that so it can fight.
+        const uint32_t pick = carriedFirearmHash(p);
+        if (pick) {
+            setCurrentWeapon(p, pick);
+            ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
+            ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
+        }
     }
 }
 
-// The item half of arming, worker fiber only (spawnJob): the melee items for the Melee setting (the first
-// one equipped), or the kSetWeapons a collection give left missing for a gun set, through Kerosene's
-// ped_give_weapon. Returns how many gives landed. Each give waits, so this runs inside spawnJob's per-guard
-// step; g_api is re-checked before every call (a WAIT inside a give can land after shutdown cleared it).
-int armItemsViaKerosene(const Entity& p) {
+// The item half of arming, worker fiber only (spawnJob, and the re-arm job in armJob): the melee items for
+// the Melee setting (all missing ones, the first equipped), or the kSetWeapons a collection give left missing
+// for a gun set, through Kerosene's ped_give_weapon. setOverride >= 0 forces the set (the re-arm job uses
+// kDefaultWeaponSet for Own Weapons when the default collection gave nothing); -1 = weaponSet(). Returns how
+// many gives landed. Each give waits, so this runs inside a worker job; g_api is re-checked before every call
+// (a WAIT inside a give can land after shutdown cleared it).
+int armItemsViaKerosene(const Entity& p, int setOverride = -1) {
+#ifdef KEROSENE_HANDLE_NONE
     if (g_itemsRefused || !g_api || !KEROSENE_API_HAS(g_api, ped_give_weapon) || !alive(p)) return 0;
-    const int set = weaponSet();
+    const int set = setOverride >= 0 ? setOverride : weaponSet();
     int given = 0;
     if (set == kWeaponMelee) {
         bool equipped = false;
@@ -900,12 +995,24 @@ int armItemsViaKerosene(const Entity& p) {
             const uint32_t hash = kMelee[i].hash;
             if (!hash || hasWeapon(p, hash)) continue;
             if (giveItemViaKerosene(p, hash, 1, i == 0)) {
-                ++given;
-                if (i == 0) equipped = true;
+                // 0.1.15: the give is async (Kerosene waits on the game's task, the item still needs to land in
+                // the inventory). Do not count it until HAS_PED_GOT_WEAPON confirms it; poll during the same
+                // 45-frame window the gun-strip wait uses, re-checking g_api/alive/standDown every frame.
+                bool landed = false;
+                for (int f = 0; f < 45 && !landed; ++f) {
+                    WAIT(0);
+                    if (!g_api || !alive(p) || guardStandDown(p)) break;
+                    if (hasWeapon(p, hash)) landed = true;
+                }
+                if (landed) {
+                    ++given;
+                    if (i == 0) equipped = true;
+                }
+                if (!g_api || !alive(p) || guardStandDown(p)) break;
             }
             if (g_itemsRefused) break;
         }
-        if (!equipped && g_api && alive(p)) {  // first item was held or its give failed: equip the first held one
+        if (!equipped && g_api && alive(p)) {  // first item was held or its give failed: equip the first confirmed held one
             for (int i = 0; i < kMeleeCount; ++i)
                 if (hasWeapon(p, kMelee[i].hash)) {
                     setCurrentWeapon(p, kMelee[i].hash);
@@ -923,6 +1030,10 @@ int armItemsViaKerosene(const Entity& p) {
         if (g_itemsRefused) break;
     }
     return given;
+#else
+    (void)p; (void)setOverride;
+    return 0;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -934,6 +1045,10 @@ struct Guard {
     string name;
     Entity target, pursue, post, wp, ride;
     double deadAt = 0, seatSince = 0, exitSince = 0, taskedAt = 0, stuckSince = 0, leashAt = 0;
+    // Ride tracking (0.1.9): rideAt is the last time the guard was seen inside g.ride or was seated into it;
+    // a remembered ride that has not been real for a few seconds is dropped (see think()). The two log
+    // times throttle the vehicle leave / fight-on-foot pursuit lines.
+    double rideAt = 0, rideLogAt = 0, ridePursueLogAt = 0;
     float lastDist = 0;
     bool regrouping = false, stepping = false, banished = false;
     float stepOff = 0;
@@ -943,6 +1058,7 @@ struct Guard {
     vector<double> turns;
     bool firingAtYou = false;
     int afterYou = 0;
+    bool stealthRateApplied = false;  // 0.1.11: SET_PED_MOVE_RATE_OVERRIDE(kStealthMoveRate) is set on this ped
     bool pursueActive = false;
     int pursueKind = 0, pursuePhase = 0;
     double pursueAt = 0, pursueProgressAt = 0, pursueLogAt = 0, pursueFightAt = 0;
@@ -956,15 +1072,18 @@ struct Guard {
     double wpAt = 0, stationAt = 0, stationLogAt = 0;
     double climbAt = 0, climbEpisodeAt = 0, climbLogAt = 0, climbApplyAt = 0;
     double armAt = 0, unarmedLogAt = 0;
+    double rearmFailLogAt = -1e9;  // 0.1.13: last "still unarmed after re-arm" log for this guard (10 s throttle, worker job)
     bool meleeLogged = false;
     double meleeHoldAt = 0;
     uint32_t meleeHoldLoggedFor = 0;
     // Down state (0.1.8). Latched while the guard looks down; no tasking/regroup/arm/health work until it
     // dies or the latch clears (recovery rule in think()'s guard health loop).
     bool standDown = false;
+    bool standDownCritical = false;  // 0.1.15: latched at hp <= guardDownHp(): never stability-clears
     int standDownHp = 0;          // health last seen while latched (a drop restarts the stability timer)
     double standDownDropAt = 0;   // last time health dropped while latched
-    int standDownClearedHp = 0;   // hp at which a stable latch was cleared: low health alone re-latches only below it
+    int standDownClearedHp = 0;   // hp at which a ragdoll-only latch was cleared: ragdoll re-latches only below it
+    double standDownRagdollClearAt = -1e9;  // 0.1.15: time of last ragdoll-only stability clear (10 s re-latch cooldown)
     double stripAt = 0;            // last on-demand strip queued for this guard (throttle)
     bool stripInFlight = false;    // one strip job at a time per guard
     uint32_t stripFailsHash = 0;   // a hash whose class took nothing twice: stop trying it for this guard
@@ -1000,6 +1119,13 @@ vector<Memo> g_memo;
 double g_now = 0;
 bool g_loaded = false;
 double g_nextThink = 0, g_nextRegroup = 0, g_nextRegister = 0;
+// 0.1.13: single-flight + backoff for the re-arm job (armAllAsync/armJob), the same pattern as the
+// per-guard stripInFlight/g_stripParam pair: armAllAsync sets g_armInFlight before post_job and armJob
+// clears it on every exit (RAII); a failed post clears it and backs off 2 s. The queue-failure line is
+// throttled to once per 10 s globally. Only tick-side code touches g_armNextAt/g_armFailLogAt.
+bool g_armInFlight = false;
+double g_armNextAt = 0;
+double g_armFailLogAt = -1e9;
 Entity g_player{};
 Entity g_aimed{};
 double g_aimedAt = 0;
@@ -1051,9 +1177,13 @@ bool guardStandDown(const Entity& p) {
     const Guard* g = guardOf(p);
     return (g && g->standDown) || guardDownNow(p);
 }
-// A latched guard whose health has not dropped for this long, and that is not ragdolled, is not bleeding
-// out: the latch clears (think(), guard health loop) and normal work resumes.
+// A ragdoll-only latch (healthy hp, see Guard::standDownCritical) whose health has not dropped for this
+// long, and that is not ragdolled, is not bleeding out: the latch clears (think(), guard health loop) and
+// normal work resumes. A critical-hp latch never clears this way (0.1.15).
 constexpr double kStandDownStable = 4.5;
+// A ragdoll-only latch that stability-cleared will not re-latch on ragdoll alone for this long (unless hp
+// dropped below the cleared level): stops the latch -> 4.5 s clear -> resume -> latch cycle in a fight.
+constexpr double kStandDownRagdollCooldown = 10.0;
 
 // -----------------------------------------------------------------------------------------------------------
 // on-demand melee strip (worker fiber): a Melee guard still holding a firearm H in play loses it here.
@@ -1353,7 +1483,10 @@ void nearbyPeds(float radius, int max, vector<Entity>& out) {
     if (!self.valid()) return;
     const Vector3 c = coords(self);
     auto accept = [&](const Entity& e) {
-        if (int(out.size()) >= max || same(e, self)) return;
+        // 0.1.16: no size cap here. GET_PED_NEARBY_PEDS returns peds in pool order, not by distance, so
+        // capping before the sort kept whichever peds came first in the pool and threw away the rest -
+        // at radius 500 the first `max` could exclude every gang ped. Collect all, sort, then truncate.
+        if (same(e, self)) return;
         for (const Entity& o : out)
             if (same(o, e)) return;
         if (!isPed(e) || ncall<bool>(N_IS_PLAYER, "IS_PED_A_PLAYER", e)) return;
@@ -1377,6 +1510,7 @@ void nearbyPeds(float radius, int max, vector<Entity>& out) {
     std::sort(out.begin(), out.end(), [&](const Entity& a, const Entity& b) {
         return dist(coords(a), c) < dist(coords(b), c);
     });
+    if (int(out.size()) > max) out.resize(size_t(max));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1394,6 +1528,7 @@ bool inCombatWithSquad(const Entity& p) {
 // is from-anywhere, so the tick may use it. Cost stays bounded: the category is cached per ped handle
 // for at least 2 s and collectCands scans at most the existing 24 nearby peds. Without ped_info (stock
 // Kerosene) this falls back to the hate check and logs once.
+#ifdef KEROSENE_HANDLE_NONE
 struct GangCacheEntry {
     Entity ped;
     uint32_t category = KEROSENE_CATEGORY_OTHER;
@@ -1402,9 +1537,11 @@ struct GangCacheEntry {
 GangCacheEntry g_gangCache[64];
 int g_gangCacheNext = 0;
 bool g_gangLabelMissLogged = false;
+#endif
 
 bool relationHatesPlayer(const Entity& p);  // defined just below; gangByLabel falls back to it
 
+#ifdef KEROSENE_HANDLE_NONE
 bool gangByLabel(const Entity& p, double now) {
     if (!g_api || !KEROSENE_API_HAS(g_api, ped_info)) {
         if (!g_gangLabelMissLogged) {
@@ -1424,7 +1561,18 @@ bool gangByLabel(const Entity& p, double now) {
     KeroPedInfoV1 info{};
     info.size = sizeof info;
     const KeroHandle h{p.a, p.b};
-    if (g_api->ped_info(g_ctx, h, &info) != KEROSENE_OK) return relationHatesPlayer(p);
+    const int32_t rc = g_api->ped_info(g_ctx, h, &info);
+    if (rc != KEROSENE_OK) {
+        // 0.1.16: keep the hate-check fallback, but say (once per 10 s) that ped_info is failing.
+        ++g_pedInfoErr;
+        if (now - g_pedInfoErrLogAt > kPedInfoErrGap) {
+            g_pedInfoErrLogAt = now;
+            klog(1, "pursuit: ped_info failed rc=%d (falling back to hate check)", int(rc));
+        }
+        return relationHatesPlayer(p);
+    }
+    if (info.category == KEROSENE_CATEGORY_GANG) ++g_pedInfoGang;
+    else ++g_pedInfoOther;
     GangCacheEntry& slot = g_gangCache[staleSlot >= 0 ? staleSlot : g_gangCacheNext];
     if (staleSlot < 0) g_gangCacheNext = (g_gangCacheNext + 1) % int(sizeof g_gangCache / sizeof g_gangCache[0]);
     slot.ped = p;
@@ -1432,6 +1580,13 @@ bool gangByLabel(const Entity& p, double now) {
     slot.at = now;
     return info.category == KEROSENE_CATEGORY_GANG;
 }
+#else
+// Stock addon header: no ped_info / KeroPedInfoV1, so gang labels always fall back to the hate check.
+bool gangByLabel(const Entity& p, double now) {
+    (void)now;
+    return relationHatesPlayer(p);
+}
+#endif
 
 bool relationHatesPlayer(const Entity& p) {
     const Entity me = playerPed();
@@ -1444,6 +1599,282 @@ bool hostileToUs(const Entity& p) {
     // Fighting the player or a guard. NOT isShooting: in a war every fighter fires at someone, and
     // calling that "hostile to us" marked the whole 48-ped war as our foe every tick (0.1.6 field log).
     if (inCombatWith(p, me) || inCombatWithSquad(p)) return true;
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// shared scan state (0.1.10): one nearby snapshot and one small per-ped derived-data cache per think() cycle
+// ---------------------------------------------------------------------------------------------------------------
+// think() used to call nearbyPeds() up to three times per tick (scanFoes at kThreatRadius/64, collectCands at
+// g_gangRadius/64, markEspAssault at g_gangRadius/24), each re-reading coords/relationship/group/combat for the
+// same peds. Now one snapshot is built lazily (at most once per think) at the largest radius and cap the
+// features enabled this cycle need; the three scans filter that list by their own radius and cap (the snapshot
+// is sorted by distance from the player, so "first N within radius" is the same list each scan built for itself
+// before). Per-ped derived values are cached for the cycle only and dropped at the next beginScanCycle().
+
+constexpr int kScanCacheMax = 64;
+
+struct PedInfo {
+    Entity ped{};
+    bool hasCoords = false;
+    Vector3 pos{};
+    bool hasPed = false, pedOk = false;
+    bool hasAlive = false, aliveOk = false;
+    bool hasDown = false, downOk = false;
+    bool hasGroup = false, groupOk = false;
+    bool hasAttacks = false, attacksOk = false;
+    bool hasFights = false, fightsOk = false;
+    bool hasHostile = false, hostileOk = false;
+};
+vector<PedInfo> g_pedInfo;
+
+PedInfo* pedInfo(const Entity& e) {
+    if (!e.valid()) return nullptr;
+    for (PedInfo& pi : g_pedInfo)
+        if (same(pi.ped, e)) return &pi;
+    if (int(g_pedInfo.size()) >= kScanCacheMax) return nullptr;  // full: compute uncached for this ped
+    g_pedInfo.push_back(PedInfo{});
+    g_pedInfo.back().ped = e;
+    return &g_pedInfo.back();
+}
+
+bool cachedIsPed(const Entity& e) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasPed) {
+            pi->pedOk = isPed(e);
+            pi->hasPed = true;
+        }
+        return pi->pedOk;
+    }
+    return isPed(e);
+}
+bool cachedAlive(const Entity& e) {
+    const bool pedOk = cachedIsPed(e);
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasAlive) {
+            pi->aliveOk = pedOk && !ncall<bool>(N_IS_DEAD, "IS_ENTITY_DEAD", e);
+            pi->hasAlive = true;
+        }
+        return pi->aliveOk;
+    }
+    return pedOk && !ncall<bool>(N_IS_DEAD, "IS_ENTITY_DEAD", e);
+}
+Vector3 cachedCoords(const Entity& e) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasCoords) {
+            pi->pos = coords(e);
+            pi->hasCoords = true;
+        }
+        return pi->pos;
+    }
+    return coords(e);
+}
+// Same rule as isDown(): not alive, health <= 20, or ragdolled with health <= 100. Cached per cycle.
+bool cachedDown(const Entity& e) {
+    const bool live = cachedAlive(e);
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasDown) {
+            bool down = false;
+            if (!live) {
+                down = true;
+            } else {
+                const int hp = health(e);
+                if (hp <= 20)
+                    down = true;
+                else
+                    down = isRagdoll(e) && health(e) <= 100;
+            }
+            pi->downOk = down;
+            pi->hasDown = true;
+        }
+        return pi->downOk;
+    }
+    if (!live) return true;
+    const int hp = health(e);
+    if (hp <= 20) return true;
+    return isRagdoll(e) && health(e) <= 100;
+}
+bool cachedGroupMember(const Entity& e, const Entity& me) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasGroup) {
+            pi->groupOk = ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", e, me, 0);
+            pi->hasGroup = true;
+        }
+        return pi->groupOk;
+    }
+    return ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", e, me, 0);
+}
+bool cachedAttacksPlayer(const Entity& e, const Entity& me) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasAttacks) {
+            pi->attacksOk = inCombatWith(e, me);
+            pi->hasAttacks = true;
+        }
+        return pi->attacksOk;
+    }
+    return inCombatWith(e, me);
+}
+bool cachedFightsSquad(const Entity& e) {
+    if (PedInfo* pi = pedInfo(e)) {
+        if (!pi->hasFights) {
+            pi->fightsOk = inCombatWithSquad(e);
+            pi->hasFights = true;
+        }
+        return pi->fightsOk;
+    }
+    return inCombatWithSquad(e);
+}
+// 0.1.17: a ped fighting only the guard(s) chasing it is that chase, not an attack on the squad. provokeTarget()
+// makes it fight its guard, so without this the next scan would put it in g_foes and stop everyone else's
+// pursuit and follow again. Attacking you, or a guard that is not chasing it, still makes it a foe.
+bool privateChase(const Entity& e, const Entity& me) {
+    bool chased = false;
+    for (const Guard& g : g_guards)
+        if (g.pursueActive && same(g.pursue, e)) chased = true;
+    if (!chased || cachedAttacksPlayer(e, me)) return false;
+    for (const Guard& g : g_guards) {
+        if (g.pursueActive && same(g.pursue, e)) continue;
+        if (g.deadAt == 0 && alive(g.ped) && inCombatWith(e, g.ped)) return false;
+    }
+    return true;
+}
+// hostileToUs() for the scans, cached for this think cycle (same rule, same short-circuit order).
+bool cachedHostile(const Entity& e, const Entity& me) {
+    if (PedInfo* pi = pedInfo(e))
+        if (pi->hasHostile) return pi->hostileOk;
+    bool v = false;
+    if (!e.valid() || same(e, me) || isGuard(e) || !cachedAlive(e))
+        v = false;
+    else
+        v = cachedAttacksPlayer(e, me) || cachedFightsSquad(e);
+    if (PedInfo* pi = pedInfo(e)) {
+        pi->hostileOk = v;
+        pi->hasHostile = true;
+    }
+    return v;
+}
+
+// Shared snapshot ------------------------------------------------------------
+
+bool g_snapBuilt = false;
+float g_cycleRadius = 0.f;
+int g_cycleMax = 0;
+vector<Entity> g_snapPeds;
+vector<float> g_snapDists;
+Vector3 g_snapCenter{};
+
+// Adaptive scan cadence state (see scanDue).
+double g_scanEpoch = 0;
+double g_nextScanFoes = 0, g_nextScanEsp = 0, g_nextScanCands = 0;
+bool g_scanInit = false, g_scanHotPrev = false;
+double g_lastPlayerShotAt = -1e9;
+constexpr double kScanActiveEvery = 0.25, kScanIdleEvery = 1.0;
+constexpr double kScanPhaseFoes = 0.0, kScanPhaseEsp = 0.33, kScanPhaseCands = 0.66;
+
+// Resets the cycle's snapshot and ped cache and works out the largest radius/cap any enabled feature needs
+// this cycle. The snapshot itself is only built when a due scan actually asks for it (ensureSnapshot).
+void beginScanCycle() {
+    g_snapBuilt = false;
+    g_snapPeds.clear();
+    g_snapDists.clear();
+    g_pedInfo.clear();
+    g_cycleRadius = 0.f;
+    g_cycleMax = 0;
+    const auto want = [&](float radius, int max) {
+        if (radius > g_cycleRadius) g_cycleRadius = radius;
+        if (max > g_cycleMax) g_cycleMax = max;
+    };
+    if (g_defend) want(kThreatRadius, 64);
+    if (g_gangPursue || g_hostilePursue) want(g_gangRadius, 64);
+    if (g_espAssault) want(g_gangRadius, 24);
+}
+
+// Mirrors nearbyPeds() (same accepts: not self, no duplicates, a ped, not a player, within radius; same ring
+// fallback when the game's list is unreadable) but records each distance once and seeds the per-cycle
+// coordinate cache, so the scans filter on cached values instead of calling coords/isPed again.
+void buildSnapshot(Entity self, float radius, int max, const Vector3& c) {
+    struct Found {
+        Entity ped;
+        float d;
+    };
+    vector<Found> found;
+    auto accept = [&](const Entity& e) {
+        // 0.1.16: no size cap before the sort (GET_PED_NEARBY_PEDS order is pool order, not distance, so a
+        // pre-sort cap could fill up with far ambient peds and leave out every gang ped). Collect all
+        // accepted peds within radius, sort by distance, then truncate to `max`. scanNearbyRaw rejects
+        // counts over 512, so `found` stays bounded.
+        if (same(e, self)) return;
+        for (const Found& o : found)
+            if (same(o.ped, e)) return;
+        if (!cachedIsPed(e) || ncall<bool>(N_IS_PLAYER, "IS_PED_A_PLAYER", e)) return;
+        const float d = dist(cachedCoords(e), c);
+        if (d > radius) return;
+        found.push_back(Found{e, d});
+    };
+    bool managed = false;
+    if (!gd::off(N_NEARBY_PEDS)) managed = scanNearbyRaw(self, accept);
+    if (!managed && !gd::off(N_COORDS)) {
+        const float r = radius * 0.6f;
+        for (int i = 0; i < 8 && int(found.size()) < max; ++i) {
+            Vector3 p = c;
+            p.x += r * std::cos(i * 0.785398f);
+            p.y += r * std::sin(i * 0.785398f);
+            Entity closest{};
+            if (ncall<bool>(N_CLOSEST_PED, "GET_CLOSEST_PED", p, radius * 0.5f, 1, 1, reinterpret_cast<Any>(&closest), 0, 0, 0, 0))
+                accept(closest);
+        }
+    }
+    std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.d < b.d; });
+    const size_t keep = found.size() < size_t(max > 0 ? max : 0) ? found.size() : size_t(max > 0 ? max : 0);
+    g_snapPeds.reserve(keep);
+    g_snapDists.reserve(keep);
+    for (size_t i = 0; i < keep; ++i) {
+        g_snapPeds.push_back(found[i].ped);
+        g_snapDists.push_back(found[i].d);
+    }
+}
+
+void ensureSnapshot() {
+    if (g_snapBuilt) return;
+    g_snapBuilt = true;
+    if (g_cycleRadius <= 0.f || g_cycleMax <= 0) return;
+    const Entity self = playerPed();
+    if (!self.valid()) return;
+    g_snapCenter = coords(self);
+    buildSnapshot(self, g_cycleRadius, g_cycleMax, g_snapCenter);
+}
+
+// Next staggered idle slot for a scan's phase (epoch + phase + k * 1 s, strictly after now).
+double nextIdleSlot(double now, double phase) {
+    const double k = std::floor((now - g_scanEpoch - phase) / kScanIdleEvery + 1e-6) + 1.0;
+    return g_scanEpoch + phase + k * kScanIdleEvery;
+}
+
+// Per-scan due gate. When the squad is hot (foes, pursuits, guard/player in combat, player just shot) a scan
+// runs on every 0.25 s think tick; when idle it runs once per second on its own offset phase. A scan that is
+// not due returns before touching its lists.
+bool scanDue(double now, double& next, double phase, bool hot) {
+    if (hot) {
+        next = now + kScanActiveEvery;
+        return true;
+    }
+    if (now + 1e-9 < next) return false;
+    next = nextIdleSlot(now, phase);
+    return true;
+}
+
+// "Active" for the scan cadence: any foe, any pursuit or guard target, a guard in combat with the player,
+// or the player shooting (or having shot within the last 2 s). Cheap reads only; everything else the scans
+// find becomes a foe/pursuit and keeps the cadence active from then on.
+bool scansActive(double now, const Entity& me) {
+    if (!g_foes.empty()) return true;
+    for (const Guard& g : g_guards) {
+        if (g.deadAt != 0) continue;
+        if (g.pursueActive || g.target.valid()) return true;
+        if (inCombatWith(g.ped, me)) return true;
+    }
+    if (isShooting(me)) g_lastPlayerShotAt = now;
+    if (now - g_lastPlayerShotAt < 2.0) return true;
     return false;
 }
 
@@ -1518,7 +1949,7 @@ void endPursuit(Guard& g, const char* reason, double now, bool keepTarget = fals
         klog(0, "%s stops pursuing (%s)", g.name.c_str(), reason);
         g.pursueLogAt = now;
     }
-    // Only chase failures go on cooldown. Everything else (ended, target down, in a vehicle, guard down,
+    // Only chase failures go on cooldown. Everything else (ended, target down, guard down,
     // station, ...) is not a failure of this target and must not create or extend a memo: in a war the
     // old always-remember rule put every target on a squad 30-90 s cooldown the moment it fired a shot
     // (0.1.6 field log: 51 "(ended)" stops, 6 "cooling down (89 s left)" lines).
@@ -1546,30 +1977,46 @@ struct Cand {
     float d = 0;
     int kind = 0;
 };
-void collectCands(vector<Cand>& out) {
+void collectCands(vector<Cand>& out, double now, bool hot) {
+    if (!(g_gangPursue || g_hostilePursue)) return;
+    if (g_hold || g_stationed || g_playerStealth) {
+        // 0.1.12: say why no new pursuit starts, at most once per 10 s per reason
+        const char* why = g_hold ? "holding position" : g_stationed ? "stationed" : "mirroring stealth";
+        double& at = g_hold ? g_pauseLogHoldAt : g_stationed ? g_pauseLogStationAt : g_pauseLogStealthAt;
+        if (now - at > kPauseLogGap) {
+            at = now;
+            klog(0, "pursuit paused: %s", why);
+        }
+        return;
+    }
+    if (!scanDue(now, g_nextScanCands, kScanPhaseCands, hot)) return;  // not due: out is left untouched
     out.clear();
-    if (!(g_gangPursue || g_hostilePursue) || g_hold || g_stationed) return;
+    g_pedInfoGang = g_pedInfoOther = g_pedInfoErr = 0;  // 0.1.16: per-scan ped_info result counters
     const Entity me = playerPed();
     if (!me.valid()) return;
-    if (ncall<int>(N_WANTED, "GET_PLAYER_WANTED_LEVEL", 0) >= 3) return;
+    // 0.1.12: the wanted-level gate is gone; candidates are collected at any wanted level.
     const float radius = g_gangRadius;
-    const Vector3 c = coords(me);
-    vector<Entity> peds;
-    nearbyPeds(radius, 64, peds);  // a war is 48 fighters plus guards and ambient; 24 missed most of it
-    auto add = [&](const Entity& p) {
+    const Vector3 c = cachedCoords(me);
+    ensureSnapshot();  // shared list (same 64 cap, built at the largest radius needed this cycle)
+    auto add = [&](const Entity& p, bool haveD, float dIn) {
         if (int(out.size()) >= kMax) return;
-        if (!p.valid() || same(p, me) || isGuard(p) || !alive(p) || isDown(p)) return;
-        if (ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", p, me, 0)) return;
-        const float d = dist(coords(p), c);
+        if (!p.valid() || same(p, me) || isGuard(p) || !cachedAlive(p) || cachedDown(p)) return;
+        if (cachedGroupMember(p, me)) return;
+        const float d = haveD ? dIn : dist(cachedCoords(p), c);
         if (d > radius) return;
-        const bool hostile = hostileToUs(p);
+        const bool hostile = cachedHostile(p, me);
         bool gang = false;
-        if (!hostile) {
-            if (g_gangTargets == 0) gang = relationHatesPlayer(p);
-            else if (g_gangTargets == 2) gang = gangByLabel(p, g_now);
-        }
+        // 0.1.16: mode 1 ("Threatening only") was gang=false for every ped, so with hostile pursuit off it
+        // could never pursue anything. A threatening hated ped is hostile above; in mode 1 it also counts
+        // as a gang target, so gang pursuit alone can take it (see `kind` below). Modes 0 and 2 unchanged.
+        if (g_gangTargets == 0) gang = !hostile && relationHatesPlayer(p);
+        else if (g_gangTargets == 1) gang = hostile && relationHatesPlayer(p);
+        else if (g_gangTargets == 2) gang = !hostile && gangByLabel(p, g_now);
         if (!hostile && !gang) return;
-        const int kind = hostile ? kKindHostile : kKindGang;
+        // Mode 1 with both pursuit switches on stays hostile (as before); with hostile pursuit off and gang
+        // pursuit on, a threatening hated ped is pursued as a gang target instead of being dropped.
+        const bool gangOnlyMode1 = g_gangTargets == 1 && gang && !g_hostilePursue && g_gangPursue;
+        const int kind = hostile && !gangOnlyMode1 ? kKindHostile : kKindGang;
         if (kind == kKindGang && !g_gangPursue) return;
         if (kind == kKindHostile && !g_hostilePursue) return;
         for (Cand& o : out)
@@ -1579,12 +2026,33 @@ void collectCands(vector<Cand>& out) {
             }
         out.push_back(Cand{p, d, kind});
     };
-    for (const Entity& p : peds) add(p);
-    for (const Foe& f : g_foes) add(f.ped);
+    // a war is 48 fighters plus guards and ambient; 24 missed most of it (the snapshot keeps the 64 cap)
+    int scanned = 0;
+    for (size_t i = 0; i < g_snapPeds.size(); ++i) {
+        if (g_snapDists[i] > radius || scanned >= 64) break;  // snapshot is sorted by distance from the player
+        ++scanned;
+        add(g_snapPeds[i], true, g_snapDists[i]);
+    }
+    for (const Foe& f : g_foes) add(f.ped, false, 0.f);
     std::sort(out.begin(), out.end(), [](const Cand& a, const Cand& b) {
         if (a.kind != b.kind) return a.kind > b.kind;
         return a.d < b.d;
     });
+    // 0.1.16 diagnostics: collectCands failed silently in 0.1.15 (zero pursuit lines all session). Say
+    // what the scan saw - when the candidate count changes or at most once per 10 s.
+    int nHostile = 0, nGang = 0;
+    for (const Cand& cd : out) (cd.kind == kKindHostile ? nHostile : nGang)++;
+    const int sig = int(out.size());
+    if (sig != g_candLogSig || now - g_candLogAt >= kPauseLogGap) {
+        g_candLogSig = sig;
+        g_candLogAt = now;
+        if (g_gangTargets == 2)
+            klog(0, "pursuit: candidates hostile=%d gang=%d (snapshot %d, scanned %d) ped_info gang=%d other=%d err=%d",
+                 nHostile, nGang, int(g_snapPeds.size()), scanned, g_pedInfoGang, g_pedInfoOther, g_pedInfoErr);
+        else
+            klog(0, "pursuit: candidates hostile=%d gang=%d (snapshot %d, scanned %d)", nHostile, nGang,
+                 int(g_snapPeds.size()), scanned);
+    }
 }
 
 bool beginPursuit(Guard& g, const Cand& c, double now) {
@@ -1612,21 +2080,23 @@ bool beginPursuit(Guard& g, const Cand& c, double now) {
     return true;
 }
 
-void provokeTarget(const Entity& p, const Entity& guard, double now) {
+void provokeTarget(const Entity& p, const Entity& guard, double) {
     registerTarget(guard, p);
     taskFight(p, guard);
-    // Not direct: a pursued target must never count as preempting its own pursuit (see think()).
-    markFoe(p, now, true, true, false);
+    // 0.1.17: no markFoe here. This chase target belongs to this guard alone (g.pursue/g.target); putting
+    // it in the squad-wide g_foes made every other guard take it as a direct fight and blocked their own
+    // pursuits/follow (06:41 session: 7 guards parked ~50 m away, only the provoking guard pursued). If the
+    // ped attacks the player or a guard not chasing it, scanFoes() makes it a foe (see privateChase()).
 }
 
 void timelineFollow(Guard& g, const Entity& target, float behind, double now);
 
-void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, bool riding, Entity gv) {
+void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, Entity gv) {
     if (!g.pursueActive) return;
     Entity p = g.pursue;
+    // 0.1.12: the wanted-level end is gone; a pursuit is no longer ended for wanted level alone.
     if (!(g_gangPursue || g_hostilePursue) || g_hold || (g.station != 0) || preempting ||
-        ncall<int>(N_WANTED, "GET_PLAYER_WANTED_LEVEL", 0) >= 3 || !alive(p) || isDown(p) ||
-        same(p, playerPed()) || isGuard(p)) {
+        !alive(p) || isDown(p) || same(p, playerPed()) || isGuard(p)) {
         endPursuit(g, !alive(p) || isDown(p) ? "target down" : "ended", now);
         return;
     }
@@ -1637,8 +2107,16 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
         endPursuit(g, "out of range", now);
         return;
     }
-    if (riding || gv.valid()) {
-        endPursuit(g, "in a vehicle", now);
+    // 0.1.9: the player getting into a car no longer ends an active pursuit. A guard on foot keeps
+    // pursuing on foot; a guard sitting in a vehicle does not fight from the seat: think() asks it to
+    // leave (it is seated with a pursuit target, so it is a leave candidate there) and the phase-1
+    // progress clock is held while it climbs out so the leave delay is not read as a stall.
+    if (gv.valid()) {
+        g.pursueProgressAt = now;
+        if (now - g.ridePursueLogAt > kPursueLogGap) {
+            klog(0, "%s keeps pursuing from a vehicle: getting out to fight on foot", g.name.c_str());
+            g.ridePursueLogAt = now;
+        }
         return;
     }
     const int hp = health(p);
@@ -1996,6 +2474,7 @@ void seat(Guard& g, const Entity& v) {
     ncallv(N_INTO_VEH, "SET_PED_INTO_VEHICLE", g.ped, v, s);
     g.ride = v;
     g.seatSince = 0;
+    g.rideAt = g_now;
 }
 
 int pursuingCount() {
@@ -2061,7 +2540,11 @@ void regroup() {
             if (set != kWeaponNone) {
                 const int held = meleeFighter(g.ped) ? meleeHeld(g.ped) : gunsHeld(g.ped, set);
                 if (held == 0) {
-                    armNow(g.ped);
+                    // 0.1.15: Melee with nothing held: the tick-side armNow can only re-equip an item that is
+                    // already there, so it can never repair missing items. Queue the worker re-arm job (which
+                    // re-gives through Kerosene) instead. Gun sets keep the collection give on the tick.
+                    if (set == kWeaponMelee) armAllAsync("watchdog");
+                    else armNow(g.ped);
                     g.armAt = g_now;
                 }
             }
@@ -2134,7 +2617,8 @@ Entity recentAimed(double maxAge) {
     return Entity{};
 }
 
-void scanFoes(double now) {
+void scanFoes(double now, bool hot) {
+    if (!scanDue(now, g_nextScanFoes, kScanPhaseFoes, hot)) return;  // not due: foes are left untouched
     const Entity me = playerPed();
     if (!me.valid()) return;
     if (g_assist) {
@@ -2145,24 +2629,29 @@ void scanFoes(double now) {
         }
     }
     if (g_defend) {
-        vector<Entity> nearby;
-        nearbyPeds(kThreatRadius, 64, nearby);
-        for (const Entity& p : nearby) {
-            if (same(p, me) || isGuard(p) || !alive(p)) continue;
-            if (ncall<bool>(N_GROUP_MEMBER, "IS_PED_GROUP_MEMBER", p, me, 0)) continue;
-            const bool attacks = inCombatWith(p, me);
-            const bool fightsUs = inCombatWithSquad(p);
+        ensureSnapshot();
+        int scanned = 0;
+        for (size_t i = 0; i < g_snapPeds.size(); ++i) {
+            if (g_snapDists[i] > kThreatRadius || scanned >= 64) break;  // snapshot is sorted by distance
+            ++scanned;
+            const Entity& p = g_snapPeds[i];
+            if (same(p, me) || isGuard(p) || !cachedAlive(p)) continue;
+            if (cachedGroupMember(p, me)) continue;
+            const bool attacks = cachedAttacksPlayer(p, me);
+            const bool fightsUs = cachedFightsSquad(p);
             if (!attacks && !fightsUs) continue;
+            if (!attacks && privateChase(p, me)) continue;
             // Not currentTarget(p): GET_CURRENT_TARGET_FOR_PED crashed Kerosene on this game build (12/15),
             // and direct == attacks was all it ever decided. A ped shooting at someone else is not ours.
             markFoe(p, now, false, true, attacks);
         }
     }
-    // prune
+    // prune (runs on the foe-scan cadence: every 0.25 s tick when active, otherwise about once a second, so a
+    // gone/far/stale foe can linger up to ~1 s longer than before while the squad is idle)
     for (size_t i = 0; i < g_foes.size();) {
         Foe& f = g_foes[i];
-        const bool gone = !alive(f.ped) || isDown(f.ped);
-        const float d = gone ? 0.f : dist(coords(f.ped), coords(me));
+        const bool gone = !cachedAlive(f.ped) || cachedDown(f.ped);
+        const float d = gone ? 0.f : dist(cachedCoords(f.ped), cachedCoords(me));
         const bool tooFar = !gone && d > kThreatRadius * 1.5f && !foeNearStation(f.ped);
         const double age = now - f.seen;
         const bool stale = f.ordered ? (now - f.orderedAt > kOrderTimeout) : (age > kForget);
@@ -2174,23 +2663,115 @@ void scanFoes(double now) {
     }
 }
 
-void markEspAssault(double now) {
+void markEspAssault(double now, bool hot) {
     if (!g_espAssault) return;
-    vector<Entity> nearby;
-    nearbyPeds(g_gangRadius, 24, nearby);
+    if (g_playerStealth) return;  // 0.1.11: no proactive foe marking while mirroring your stealth
+    if (!scanDue(now, g_nextScanEsp, kScanPhaseEsp, hot)) return;  // not due: foes are left untouched
+    const Entity me = playerPed();
+    if (!me.valid()) return;
+    ensureSnapshot();
     int added = 0;
-    for (const Entity& p : nearby) {
+    int scanned = 0;
+    for (size_t i = 0; i < g_snapPeds.size(); ++i) {
+        if (g_snapDists[i] > g_gangRadius || scanned >= 24) break;  // same 24-ped cap, own radius
+        ++scanned;
         if (added >= 12 || int(g_foes.size()) >= 24) break;
-        if (hostileToUs(p) && !isFoe(p)) {
+        const Entity& p = g_snapPeds[i];
+        if (cachedHostile(p, me) && !isFoe(p) && !privateChase(p, me)) {
             markFoe(p, now, true, false, true);
             ++added;
         }
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// stealth mirroring (0.1.11)
+// ---------------------------------------------------------------------------------------------------------------
+// While the player is sneaking, Bodyguards+ mirrors what the SDK can actually force: following guards walk at
+// pace 1, their move rate is slowed with SET_PED_MOVE_RATE_OVERRIDE, action mode is kept off, and no proactive
+// fight or pursuit starts (Defend still engages a ped actually attacking the player/squad, and a fight already
+// running is left to finish). The ViceHook SDK has no sneak/crouch setter, so the guard's crouched posture
+// itself cannot be forced; the mirror is pace + move rate + holding fire.
+constexpr float kStealthEnter = 0.5f;     // sustained sneak time before stealth starts (exit is immediate)
+constexpr float kStealthMoveRate = 0.8f;  // SET_PED_MOVE_RATE_OVERRIDE while mirroring (1.0 = normal)
+constexpr float kStealthBlendLow = 0.9f;  // desired move blend ratio below this while moving = sneak heuristic
+// 0.1.12: stationary-crouch band. A ped standing still reports a desired move blend of exactly 0, while a
+// crouched-still ped reports a small non-zero blend. Requiring blend above this small epsilon (and below
+// kStealthBlendLow) lets crouched-still count as sneaking without letting still-standing (blend 0) trigger; the
+// 0.05 floor also absorbs float noise around 0 without reaching any real walk/crouch-walk blend value.
+constexpr float kStealthBlendIdleEps = 0.05f;
+
+// Detection, called from think() every 0.25 s tick. Player is stealthing when (a) on foot and alive/not
+// ragdolled, (b) moving below the walk threshold (2.2 m/s, the same threshold followPacePhys uses) and
+// (c) the crouch signal says so: GET_PED_CROUCH_MOVEMENT(player, player) answering 0 or 1 (1 = crouched).
+// If that native faults (gd::ncall puts it on the session off-list and logs once) or answers anything else,
+// the fallback heuristic decides: a low GET_PED_DESIRED_MOVE_BLEND_RATIO either while moving slowly (0.15 m/s+
+// with a blend above the 0.01 motion floor) or while standing still/crouch-walking in place (speed at or below
+// 0.15 m/s with a blend above the idle epsilon - see kStealthBlendIdleEps). If the native
+// silently returns 0 on this build, stealth never triggers through the crouch path (it is a sane answer).
+// Enter needs 0.5 s sustained; exit happens on the first tick the candidate goes away.
+void updatePlayerStealth(const Entity& me, bool riding, double now) {
+    const auto setStealth = [&](bool on, const char* why) {
+        if (g_playerStealth == on) return;
+        g_playerStealth = on;
+        if (now - g_stealthLogAt >= 1.0) {
+            g_stealthLogAt = now;
+            klog(0, "stealth: %s (%s)", on ? "on" : "off", why);
+        }
+    };
+    if (!g_stealthMirror) {
+        g_stealthSince = 0;
+        setStealth(false, "option off");
+        return;
+    }
+    const float sp = speed(me);
+    const bool onFoot = !riding && alive(me) && !isRagdoll(me);
+    const bool slow = sp < 2.2f;
+    bool crouchKnown = false, crouch = false;
+    if (!gd::off(N_CROUCH_MOVE)) {
+        const int cm = ncall<int>(N_CROUCH_MOVE, "GET_PED_CROUCH_MOVEMENT", me, me);
+        if (cm == 0 || cm == 1) {
+            crouchKnown = true;
+            crouch = cm != 0;
+        }
+    }
+    bool candidate = false;
+    const char* why = "";
+    if (onFoot && slow) {
+        if (crouchKnown) {
+            candidate = crouch;
+            why = "crouched";
+        } else {
+            const float blend = ncall<float>(N_DESIRED_BLEND, "GET_PED_DESIRED_MOVE_BLEND_RATIO", me);
+            // 0.1.12: moving slowly needs a real motion blend (> 0.01); standing still / crouch-walking in
+            // place (sp <= 0.15) needs a blend above the idle epsilon so still-standing (blend 0) never fires.
+            const bool movingLow = sp > 0.15f && blend > 0.01f;
+            const bool stillLow = sp <= 0.15f && blend > kStealthBlendIdleEps;
+            if ((movingLow || stillLow) && blend < kStealthBlendLow) {
+                candidate = true;
+                why = "slow + low move blend";
+                if (!g_stealthHeurLogged) {
+                    g_stealthHeurLogged = true;
+                    klog(0, "stealth: crouch signal unavailable, using slow + move-blend heuristic");
+                }
+            }
+        }
+    }
+    if (!candidate) {
+        g_stealthSince = 0;
+        setStealth(false, "stood up or moved");
+        return;
+    }
+    if (g_stealthSince == 0) g_stealthSince = now;
+    if (!g_playerStealth && now - g_stealthSince >= kStealthEnter) setStealth(true, why);
+}
+
 float followPacePhys(const Entity& me, float behind) {
     const float sp = speed(me);
     int pace = sp < 2.2f ? 1 : sp < 5.f ? 2 : 3;
+    // 0.1.11: the catch-up boost (behind > spaced(7)) is skipped while mirroring your stealth; pace stays 1
+    // (walk) for the whole squad. Non-stealth spacing behaviour is unchanged.
+    if (g_playerStealth) return 1.f;
     if (behind > spaced(7.f)) pace = std::min(3, pace + 1);
     return float(pace);
 }
@@ -2227,6 +2808,20 @@ void think(double now) {
         g_playerRef = me;
         g_nextRegroup = 0;
     }
+    // 0.1.17 slow-tick instrumentation: qpcStart brackets the whole think() body below.
+    const double qpcStart = qpcMs();
+    double qpcHealth = qpcStart, qpcScan = qpcStart, qpcCands = qpcStart, qpcGuards = qpcStart;
+    int slowestGuard = -1; double slowestGuardMs = 0;
+    struct GuardTimer {  // RAII: closes the per-guard bracket on every continue in the loop below;
+                         // `go` stays false for a guard that exits at the loop top (dead/down), so such
+                         // a guard is never named slowest.
+        double t0; int idx; int* slowest; double* slowestMs; bool go = false;
+        ~GuardTimer() {
+            if (!go) return;
+            const double ms = secMs(t0, qpcMs());
+            if (ms > *slowestMs) { *slowestMs = ms; *slowest = idx; }
+        }
+    };
     // guard health / death / down latch. Runs before regroup() so a guard that just went down is skipped
     // there on the same tick.
     for (size_t i = 0; i < g_guards.size();) {
@@ -2238,6 +2833,7 @@ void think(double now) {
         if (g.deadAt == 0 && !alive(g.ped)) {
             g.deadAt = now;
             g.standDown = false;
+            g.standDownCritical = false;
             g.standDownClearedHp = 0;
             if (g.pursueActive) endPursuit(g, "guard down", now);
             knote("Bodyguard down (%d left)", aliveCount());
@@ -2247,19 +2843,20 @@ void think(double now) {
         // ragdolled with low health) stands down: it gets no tasking, no clearTasks, no regroup, station,
         // arm, health or strip work, so the game's bleed-out is left alone (0.1.6 field report: a mortally
         // wounded guard re-tasked every tick got back up and resumed fighting).
-        // Recovery, so a guard that is merely hurt cannot stay latched forever:
-        //   - the latch clears on death (deadAt path above), or
-        //   - when the guard is back at its configured maximum health and not ragdolled, or
-        //   - when it is not ragdolled and its health has not dropped for kStandDownStable (4.5 s): it is
-        //     stable (or rising), not bleeding out. Normal think()/regroup() work resumes next tick.
+        // Two latch reasons (0.1.15):
+        //   - critical-hp latch (hp <= guardDownHp() at latch time, ragdolled or not): clears ONLY on death
+        //     or when the guard is back at full configured health and not ragdolled (heal). It never
+        //     stability-clears: 4.5 s with a steady hp of 1-10 is a bleed-out waiting to die, and clearing
+        //     it resumed tasks that stood the guard back up into combat (field log 12/22).
+        //   - ragdoll-only latch (hp above the threshold, ragdolled at <= 100 hp): clears on death, full
+        //     heal, or not ragdolled with no hp drop for kStandDownStable (4.5 s) - a false positive.
+        // After a ragdoll-only stability clear at hp H, ragdoll alone re-latches only when hp dropped below
+        // H or kStandDownRagdollCooldown (10 s) passed since the clear, so a knock-down fight cannot cycle
+        // latch -> clear -> resume every 5-15 s. The cleared memory resets once hp is above the threshold
+        // and the guard is not ragdolled.
         // Nothing here heals: a guard still below its maximum after a stability clear keeps that health
         // until the player heals it (Toughness change -> applyHealth) or it is reclaimed the normal way.
-        // loadState adopts a down guard without healing it, so a reclaim does not clear the latch either;
-        // a guard that bled out keeps losing health or stays ragdolled, so it stays latched until it dies.
-        // Re-latch guard: after a stability clear at hp H (standDownClearedHp = H) low health alone
-        // re-latches only when health drops below H, so a stable hurt guard does not latch again every
-        // tick; the cleared level resets once health is back above the down threshold, so a new wound
-        // latches as usual.
+        // loadState adopts a down guard without healing it, so a reclaim does not clear the latch either.
         if (g.deadAt == 0 && alive(g.ped)) {
             const int hp = health(g.ped);
             const bool ragdolled = isRagdoll(g.ped);
@@ -2269,22 +2866,34 @@ void think(double now) {
                     g.standDownDropAt = now;
                 }
                 const bool healed = hp >= maxHealth() && !ragdolled;
-                const bool stable = !ragdolled && now - g.standDownDropAt >= kStandDownStable;
+                const bool stable =
+                    !g.standDownCritical && !ragdolled && now - g.standDownDropAt >= kStandDownStable;
                 if (healed || stable) {
                     g.standDown = false;
+                    g.standDownCritical = false;
                     if (healed) {
                         g.standDownClearedHp = 0;
+                        g.standDownRagdollClearAt = -1e9;
                         klog(0, "wounded: %s back to full health (hp %d), standing down cleared", g.name.c_str(), hp);
                     } else {
                         g.standDownClearedHp = hp;
+                        g.standDownRagdollClearAt = now;
                         klog(0, "wounded: %s not bleeding out (hp %d stable), standing down cleared", g.name.c_str(), hp);
                     }
                 }
             } else {
-                if (g.standDownClearedHp > 0 && hp > guardDownHp()) g.standDownClearedHp = 0;
-                const bool down = hp <= guardDownHp() || (ragdolled && hp <= 100);
-                if (down && (g.standDownClearedHp == 0 || hp < g.standDownClearedHp)) {
+                if (g.standDownClearedHp > 0 && hp > guardDownHp() && !ragdolled) {
+                    g.standDownClearedHp = 0;
+                    g.standDownRagdollClearAt = -1e9;
+                }
+                const bool critical = hp <= guardDownHp();
+                const bool ragdollDown = ragdolled && hp <= 100;
+                const bool ragdollRelatch = g.standDownClearedHp == 0 || hp < g.standDownClearedHp ||
+                                            now - g.standDownRagdollClearAt >= kStandDownRagdollCooldown;
+                const bool down = critical || (ragdollDown && ragdollRelatch);
+                if (down) {
                     g.standDown = true;
+                    g.standDownCritical = critical;
                     g.standDownHp = hp;
                     g.standDownDropAt = now;
                     klog(0, "wounded: %s down (hp %d), standing down until death", g.name.c_str(), hp);
@@ -2310,20 +2919,44 @@ void think(double now) {
         regroup();
         g_nextRegroup = now + 2.0;
     }
+    qpcHealth = qpcMs();
     if (g_guards.empty()) {
         if (g_stationed) exitStation("no guards", now);
         return;
     }
+    // 0.1.17 idle-no-pursuit reasons (counted in the per-guard loop, logged once below when due)
+    int nBusy = 0, nVeh = 0, nCap = 0, nNoWeapon = 0, nOther = 0, nCooldown = 0;
     const Entity veh = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", me, 0);
     const bool riding = veh.valid();
     const Vector3 here = coords(me);
+    updatePlayerStealth(me, riding, now);  // 0.1.11: sets g_playerStealth for this tick
+    // Adaptive scan cadence (0.1.10): think() stays at 4 Hz, the three nearby scans run every 0.25 s tick
+    // while anything is hot (scansActive) and once per second at staggered phases (foes 0.00 s, ESP assault
+    // marking 0.33 s, candidates 0.66 s after the epoch) while idle. A transition back to idle re-staggers
+    // the three so they do not all fire on the same tick.
+    const bool hot = scansActive(now, me);
+    if (!g_scanInit) {
+        g_scanInit = true;
+        g_scanEpoch = now;
+        g_nextScanFoes = now;
+        g_nextScanEsp = now + kScanPhaseEsp;
+        g_nextScanCands = now + kScanPhaseCands;
+    } else if (g_scanHotPrev && !hot) {
+        g_nextScanFoes = nextIdleSlot(now, kScanPhaseFoes);
+        g_nextScanEsp = nextIdleSlot(now, kScanPhaseEsp);
+        g_nextScanCands = nextIdleSlot(now, kScanPhaseCands);
+    }
+    g_scanHotPrev = hot;
+    beginScanCycle();
     stationThink(now);
     trackAim(now);
-    scanFoes(now);
-    markEspAssault(now);
+    scanFoes(now, hot);
+    markEspAssault(now, hot);
+    qpcScan = qpcMs();
 
     vector<Cand> cands;
-    collectCands(cands);
+    collectCands(cands, now, hot);
+    qpcCands = qpcMs();
     const float radius = g_gangRadius;
     const bool tell = now >= g_nextRegister;
     if (tell) g_nextRegister = now + 2.0;
@@ -2331,6 +2964,8 @@ void think(double now) {
     int slot = 0;
     for (Guard& g : g_guards) {
         const int mySlot = slot++;
+        // 0.1.17 slow-tick: RAII per-guard bracket (closes on every continue below, not just fall-through).
+        GuardTimer guardTimer{qpcMs(), mySlot + 1, &slowestGuard, &slowestGuardMs};
         if (g.deadAt != 0 || !alive(g.ped)) continue;
         // Standing down (latched in the guard health loop above): tell it nothing until it dies or the latch
         // clears (full health and not ragdolled, or health holding steady while not ragdolled for 4.5 s).
@@ -2338,6 +2973,7 @@ void think(double now) {
         // vehicle/station work, target registration) would cancel the bleed-out and stand the ped up,
         // so skip the guard entirely; regroup() skips it too.
         if (g.standDown) continue;
+        guardTimer.go = true;  // past the skips above: this guard's time counts as slowest candidate
         const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
         const Vector3 at = coords(g.ped);
 
@@ -2347,27 +2983,94 @@ void think(double now) {
             if (g.banished) continue;
         }
         if (g.target.valid() && !isFoe(g.target) && !same(g.target, g.pursue)) g.target = Entity{};
+        // Stealth mirroring (0.1.11): an eligible following guard gets a slowed move rate and is kept out of
+        // action mode while you sneak. Seated (gv valid), stationed, holding, dead/down (standDown),
+        // banished and fighting/pursuing guards are skipped: a running fight is not throttled and a seated
+        // guard is never re-tasked for stealth. The rate is reset to 1.0 wherever we set it.
+        const bool stealthActive = g_playerStealth && !g.banished && !g.standDown && g.deadAt == 0 &&
+                                   !gv.valid() && g.station == 0 && !g_stationed && !g_hold &&
+                                   !g.pursueActive && !g.target.valid();
+        if (stealthActive) {
+            if (!g.stealthRateApplied) {
+                ncallv(N_MOVE_RATE, "SET_PED_MOVE_RATE_OVERRIDE", g.ped, kStealthMoveRate);
+                g.stealthRateApplied = true;
+            }
+            // Action mode is the combat-ready stance: keep it off while sneaking. Only cleared when it reads
+            // as on, so the setter is not called every tick.
+            if (!gd::off(N_ACTION_MODE_GET) && !gd::off(N_ACTION_MODE_SET) &&
+                ncall<bool>(N_ACTION_MODE_GET, "IS_PED_USING_ACTION_MODE", g.ped))
+                ncallv(N_ACTION_MODE_SET, "SET_PED_USING_ACTION_MODE", g.ped, 0, 0);
+        } else if (g.stealthRateApplied) {
+            ncallv(N_MOVE_RATE, "SET_PED_MOVE_RATE_OVERRIDE", g.ped, 1.f);
+            g.stealthRateApplied = false;
+        }
         // ride with you
         if (g_ride && !g_hold && !g_stationed && riding) {
             if (same(gv, veh)) {
                 g.ride = veh;
+                g.rideAt = now;
                 g.seatSince = 0;
-            } else if (!gv.valid()) {
+            } else if (!gv.valid() && !g.pursueActive && !g.target.valid() && g_foes.empty() && g.exitSince == 0) {
                 if (g.seatSince == 0) g.seatSince = now;
                 else if (now - g.seatSince > 2.5 && dist(at, here) < 60.f) seat(g, veh);
+            } else {
+                // Seated elsewhere, leaving, or busy on foot (pursuit / fight): do not count toward a seat.
+                g.seatSince = 0;
             }
         }
-        if (!g_stationed && !riding && !gv.valid() && same(g.ride, veh) && g.ride.valid()) {
-            ncallv(N_LEAVE_VEH, "TASK_LEAVE_ANY_VEHICLE", g.ped, 0, 0);
-            if (g.exitSince == 0) g.exitSince = now;
-            else if (now - g.exitSince > 4.0) {
+        // leave the ride vehicle (0.1.9). Before 0.1.9 this tested `same(g.ride, veh)` while you were on
+        // foot, when veh is empty: g.ride had to be 0 and valid at once, so the leave task was dead code
+        // and a guard seated with you never got out. Now:
+        //   - the guard is seated (gv valid) in any vehicle while you are not in its remembered ride
+        //     vehicle (you are on foot, you switched cars, or the guard was left behind), or
+        //   - the guard is seated in your ride vehicle (or any vehicle) while you ride, but it has work
+        //     that is done on foot: an active pursuit, a foe, or a pursuit candidate it could take. It
+        //     gets out first; fighting/pursuit tasking below is skipped while gv is valid.
+        // The leave is asked once and the 4 s fallback moves the ped out; the leave is not re-tasked
+        // every tick (re-tasking restarts it).
+        const bool inRide = gv.valid() && g.ride.valid() && same(gv, g.ride);
+        const bool inYourRide = riding && g.ride.valid() && same(veh, g.ride);
+        const bool wantOut = gv.valid() && !g_hold &&
+                             (g.pursueActive || !g_foes.empty() ||
+                              (!g.target.valid() && !cands.empty() && pursuingCount() < g_gangPoint &&
+                               hasWeaponForFight(g.ped)));
+        if (inRide) g.rideAt = now;
+        if (!g_stationed && gv.valid() && (!inYourRide || wantOut)) {
+            if (g.exitSince == 0) {
+                ncallv(N_LEAVE_VEH, "TASK_LEAVE_ANY_VEHICLE", g.ped, 0, 0);
+                g.exitSince = now;
+                if (now - g.rideLogAt > 2.0) {
+                    klog(0, "%s leaving the vehicle (%s)", g.name.c_str(),
+                         !inYourRide ? (riding ? "you changed vehicles" : "you are on foot") : "to fight on foot");
+                    g.rideLogAt = now;
+                }
+            } else if (now - g.exitSince > 4.0) {
                 ncallv(N_SET_COORDS, "SET_ENTITY_COORDS", g.ped, slotPos(me, mySlot), 0, 0, 0, 0, 0.f);
                 ncallv(N_SET_HEADING, "SET_ENTITY_HEADING", g.ped, heading(me));
                 g.ride = Entity{};
                 g.exitSince = 0;
+                g.seatSince = 0;
+                if (now - g.rideLogAt > 2.0) {
+                    klog(0, "%s would not leave the vehicle: moved out", g.name.c_str());
+                    g.rideLogAt = now;
+                }
             }
-        } else if (!gv.valid()) {
+        } else if (!gv.valid() && g.exitSince != 0) {
+            // Out of the vehicle after a leave: forget the ride so nothing treats it as still seated
+            // (ride-with-you may seat it again, regroup/climb no longer see a stale ride).
+            if (now - g.rideLogAt > 2.0) {
+                klog(0, "%s left the vehicle", g.name.c_str());
+                g.rideLogAt = now;
+            }
+            g.ride = Entity{};
             g.exitSince = 0;
+            g.seatSince = 0;
+        } else if (!inRide && g.ride.valid() && now - g.rideAt > 3.0) {
+            // The remembered ride was never taken (you drove off while the guard was waiting to be seated)
+            // or the guard is in some other vehicle: drop the stale ride.
+            g.ride = Entity{};
+            g.exitSince = 0;
+            g.seatSince = 0;
         }
 
         if (g.station != 0) {
@@ -2399,25 +3102,42 @@ void think(double now) {
             for (const Foe& f : g_foes)
                 if (alive(f.ped)) registerTarget(g.ped, f.ped);
 
-        if (!g_foes.empty() && !g.pursueActive) {
-            // pick the nearest live foe, direct (aimed at you) first
-            Entity best{};
-            float bestD = 1e9f;
-            for (const Foe& f : g_foes) {
-                if (!alive(f.ped) || isDown(f.ped)) continue;
-                const float d = dist(coords(f.ped), at);
-                if (f.direct) {
-                    best = f.ped;
-                    break;
+        // No fighting from a seat (0.1.9): a guard seated in a vehicle is leaving it above (wantOut covers
+        // this foe) and fights on foot once gv is clear.
+        if (!g_foes.empty() && !g.pursueActive && !gv.valid()) {
+            // pick the nearest live foe, direct (aimed at you) first. 0.1.11: while mirroring your stealth
+            // only a ped actually fighting you or the squad is a new pick (Defend keeps working), and a
+            // guard already in a fight keeps its target so that fight finishes naturally.
+            const bool keepFight = g_playerStealth && g.target.valid() && isFoe(g.target);
+            if (!keepFight) {
+                Entity best{};
+                float bestD = 1e9f;
+                for (const Foe& f : g_foes) {
+                    if (!alive(f.ped) || isDown(f.ped)) continue;
+                    if (g_playerStealth && !(inCombatWith(f.ped, me) || inCombatWithSquad(f.ped))) continue;
+                    const float d = dist(coords(f.ped), at);
+                    if (f.direct) {
+                        best = f.ped;
+                        break;
+                    }
+                    if (d < bestD) {
+                        bestD = d;
+                        best = f.ped;
+                    }
                 }
-                if (d < bestD) {
-                    bestD = d;
-                    best = f.ped;
+                if (best.valid() && (!same(g.target, best) || now - g.taskedAt > kPursueNoCombatAfter)) {
+                    const bool pursuing = g.pursueActive && same(g.pursue, best);
+                    fight(g, best, now, true, pursuing);
+                    // 0.1.17: direct-fight logging (the foe path used to be silent). Same cadence as the
+                    // retask above, so at most one line per guard change / re-task gap.
+                    {
+                        const Foe* bf = nullptr;
+                        for (const Foe& f : g_foes)
+                            if (same(f.ped, best)) { bf = &f; break; }
+                        const char* kind = bf && bf->ordered ? "ordered" : bf && bf->direct ? "direct" : "other";
+                        klog(0, "%s fights foe (%s, %.0f m)", g.name.c_str(), kind, dist(coords(best), at));
+                    }
                 }
-            }
-            if (best.valid() && (!same(g.target, best) || now - g.taskedAt > kPursueNoCombatAfter)) {
-                const bool pursuing = g.pursueActive && same(g.pursue, best);
-                fight(g, best, now, true, pursuing);
             }
         }
 
@@ -2425,12 +3145,17 @@ void think(double now) {
         // every pursued gang fighter became "hostile" the moment it shot, ending all 7 pursuits).
         const bool pursuingOwn = g.pursueActive && g.target.valid() && same(g.pursue, g.target);
         const bool preempting = g.target.valid() && isFoe(g.target) && !pursuingOwn;
+        bool noWeapon = false;
         if (g.pursueActive) {
-            updatePursuit(g, preempting, now, here, radius, riding, gv);
+            updatePursuit(g, preempting, now, here, radius, gv);
             if (g.pursueActive) continue;
         }
-        if (!preempting && !g.target.valid() && !riding && !gv.valid() && pursuingCount() < g_gangPoint) {
+        // 0.1.9: no `!riding` gate. An on-foot guard pursues on foot while you are in a vehicle (the old
+        // gate meant auto-pursuit never engaged while riding). A guard seated in a vehicle is gated by
+        // `!gv.valid()`: it is asked to leave above and starts the pursuit once it is out.
+        if (!preempting && !g.target.valid() && !gv.valid() && pursuingCount() < g_gangPoint) {
             if (!hasWeaponForFight(g.ped)) {
+                noWeapon = true;
                 if (now - g.unarmedLogAt > 30.0) {
                     klog(1, "%s has no weapon for pursuit: arming", g.name.c_str());
                     g.unarmedLogAt = now;
@@ -2448,6 +3173,10 @@ void think(double now) {
                     g.taskedAt = 0;
                     g.pursueLastDist = gd;
                     timelineFollow(g, p, meleeFighter(g.ped) ? 0.5f : 1.5f, now);
+                    if (riding && now - g.rideLogAt > 2.0) {
+                        klog(0, "%s: pursuit on foot while you are in a vehicle", g.name.c_str());
+                        g.rideLogAt = now;
+                    }
                     return true;
                 };
                 for (const Cand& c : cands) {
@@ -2466,6 +3195,17 @@ void think(double now) {
                     }
             }
             if (g.pursueActive) continue;
+        }
+        // 0.1.17: this guard starts no pursuit this tick although there are candidates: count why.
+        if (!cands.empty()) {
+            bool cooling = false;
+            for (const Cand& c : cands) cooling = cooling || coolingMemo(c.ped, now) != nullptr;
+            if (g.target.valid()) nBusy++;
+            else if (gv.valid()) nVeh++;
+            else if (noWeapon) nNoWeapon++;
+            else if (pursuingCount() >= g_gangPoint) nCap++;
+            else if (cooling) nCooldown++;
+            else nOther++;
         }
 
         // fight over: back to following
@@ -2512,8 +3252,10 @@ void think(double now) {
             g.lastDist = d;
         }
 
-        // in line of fire: step aside
-        if (!g_foes.empty()) {
+        // in line of fire: step aside (not from a seat: taskFollow would cancel the leave task).
+        // 0.1.17: only when this guard has no task of its own - stepAside issues taskFollow, which cancels
+        // the TASK_COMBAT_PED a guard in a direct fight is running.
+        if (!g_foes.empty() && !gv.valid() && !g.target.valid() && !g.pursueActive) {
             for (const Foe& f : g_foes) {
                 if (!alive(f.ped)) continue;
                 if (inLineOfFire(at, coords(f.ped), here)) {
@@ -2535,6 +3277,33 @@ void think(double now) {
             continue;
         }
         ++i;
+    }
+    qpcGuards = qpcMs();
+
+    // 0.1.17: why idle guards are not pursuing while candidates exist - one squad line, at most every 10 s.
+    if (!cands.empty() && nBusy + nVeh + nCap + nNoWeapon + nCooldown + nOther > 0 &&
+        now - g_noPursueLogAt >= kPauseLogGap) {
+        g_noPursueLogAt = now;
+        klog(0, "pursuit: %d idle guard(s) not pursuing (candidates %d): busy/target %d, cap %d, no weapon %d, cooldown %d, vehicle %d, other %d",
+             nBusy + nVeh + nCap + nNoWeapon + nCooldown + nOther, int(cands.size()), nBusy, nCap, nNoWeapon,
+             nCooldown, nVeh, nOther);
+    }
+
+    // 0.1.17 slow tick: whole-tick time over 5 ms -> one breakdown at most every 10 s. Sections are the
+    // real think() phases (health loop above qpcStart is not bracketed, so its cost folds into the first
+    // section); guards/foes/candidates counts and the slowest guard are named so a stall is attributable.
+    {
+        const double total = secMs(qpcStart, qpcGuards);
+        if (total > 5.0 && now - g_slowTickLogAt >= 10.0) {
+            g_slowTickLogAt = now;
+            double healthMs = secMs(qpcStart, qpcHealth);
+            double scanMs = secMs(qpcHealth, qpcScan);
+            double candsMs = secMs(qpcScan, qpcCands);
+            double guardsMs = secMs(qpcCands, qpcGuards);
+            klog(1, "tick took %.1f ms (limit 5 ms): health %.1f, scan %.1f, cands %.1f, guards %.1f (slowest #%d %.1f ms; guards %d, foes %d, candidates %d)",
+                 total, healthMs, scanMs, candsMs, guardsMs, slowestGuard, slowestGuardMs, int(g_guards.size()),
+                 int(g_foes.size()), int(cands.size()));
+        }
     }
 }
 
@@ -2590,10 +3359,11 @@ void loadState() {
         makeOurs(e);
         if (guardDownNow(e)) {
             // Adopt the ped without harden/brace/healing: resetting its health or tasking it would cancel
-            // the bleed-out. It stands down until it dies, its health holds steady for kStandDownStable
-            // not ragdolled, or a heal brings it back to full health (see think()). This does not heal it,
-            // so a reclaim does not clear the latch.
+            // the bleed-out. It stands down until it dies, its health is back at full (heal), or - for a
+            // ragdoll-only latch - it holds steady for kStandDownStable not ragdolled (see think()). This
+            // does not heal it, so a reclaim does not clear the latch.
             g.standDown = true;
+            g.standDownCritical = health(e) <= guardDownHp();
             g.standDownHp = health(e);
             g.standDownDropAt = g_now;
             klog(0, "reclaimed %s already down (hp %d), standing down until death", g.name.c_str(), health(e));
@@ -2619,12 +3389,13 @@ void loadSettings() {
     g_weapon = ini.geti("hire_weapon", g_weapon);
     g_health = std::max(0, std::min(ini.geti("hire_health", g_health), 3));
     g_count = std::max(1, std::min(ini.geti("hire_count", g_count), kMax));
-    g_spacing = std::max(0, std::min(ini.geti("spacing", g_spacing), 3));
+    g_spacing = std::max(0, std::min(ini.geti("spacing", g_spacing), kSpacingCount - 1));
     g_defend = ini.geti("defend", g_defend ? 1 : 0) != 0;
     g_assist = ini.geti("assist", g_assist ? 1 : 0) != 0;
     g_ride = ini.geti("ride", g_ride ? 1 : 0) != 0;
     g_keep = ini.geti("keep", g_keep ? 1 : 0) != 0;
     g_espAssault = ini.geti("esp_assault", 0) != 0;
+    g_stealthMirror = ini.geti("stealthMirror", 0) != 0;
     g_gangPursue = ini.geti("gang_pursue", 0) != 0;
     g_hostilePursue = ini.geti("hostile_pursue", 0) != 0;
     g_gangTargets = std::max(0, std::min(ini.geti("gang_targets", g_gangTargets), 2));
@@ -2653,6 +3424,7 @@ void saveSettings() {
     ini.seti("ride", g_ride ? 1 : 0);
     ini.seti("keep", g_keep ? 1 : 0);
     ini.seti("esp_assault", g_espAssault ? 1 : 0);
+    ini.seti("stealthMirror", g_stealthMirror ? 1 : 0);
     ini.seti("gang_pursue", g_gangPursue ? 1 : 0);
     ini.seti("hostile_pursue", g_hostilePursue ? 1 : 0);
     ini.seti("gang_targets", g_gangTargets);
@@ -2804,6 +3576,7 @@ void spawnJob(void* user) {
             else klog(0, "spawn %d/%d: firearms none found", i + 1, n);
         }
         if (given > 0) klog(0, "spawn %d/%d: armed (collection, %d items via kerosene)", i + 1, n, given);
+        else if (weaponSet() == kWeaponMelee) klog(1, "spawn %d/%d: NO WEAPON after item gives (set melee)", i + 1, n);
         else klog(0, "spawn %d/%d: armed (collection)", i + 1, n);
         if (veh.valid() && g_ride) seat(g, veh);
         g_guards.push_back(g);
@@ -2845,16 +3618,80 @@ void dismissAll() {
 }
 
 void armJob(void*) {
+    // Single-flight owner: armAllAsync set g_armInFlight before queueing this job; every exit clears it
+    // here (RAII), mirroring stripJob's in-flight clear. Only one arm job runs at a time, so a plain flag
+    // is enough (there is no per-job param that a stale job could race with).
+    struct ArmDone {
+        ~ArmDone() { g_armInFlight = false; }
+    };
+    ArmDone done{};
     vector<Entity> handles;
     for (const Guard& g : g_guards)
         if (alive(g.ped) && !g.standDown) handles.push_back(g.ped);
-    for (const Entity& e : handles)
-        if (isPed(e) && alive(e) && !guardStandDown(e)) armNow(e);
+    for (const Entity& e : handles) {
+        if (!g_api) break;
+        if (!isPed(e) || !alive(e) || guardStandDown(e)) continue;
+        const int set = weaponSet();
+        if (hasWeaponForFight(e)) {
+            // Armed: only the collection give / equip / style pass, as before.
+            armNow(e);
+            continue;
+        }
+        // Unarmed: repair it. Item gives wait, so this is the worker fiber. Melee re-gives every missing
+        // melee item (armItemsViaKerosene equips the first/Machete); gun sets give the collection via
+        // armNow first, then the missing guns via the item fallback; Own Weapons uses armNow's default-set
+        // collection fallback and, if that gave nothing, the item fallback for the default set.
+        int given = 0;
+        if (set == kWeaponMelee) {
+            given = armItemsViaKerosene(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            armNow(e);
+        } else if (set == kWeaponNone) {
+            armNow(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            if (gunsHeld(e, kDefaultWeaponSet) == 0) {
+                given = armItemsViaKerosene(e, kDefaultWeaponSet);
+                if (!g_api || !alive(e) || guardStandDown(e)) continue;
+                armNow(e);
+            }
+        } else {
+            armNow(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            given = armItemsViaKerosene(e);
+            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            armNow(e);
+        }
+        if (!g_api || !alive(e) || guardStandDown(e)) continue;  // dead/down mid-job: no log
+        Guard* g = guardOf(e);
+        if (!g) continue;
+        // 0.1.15: re-read what is actually in hand / carried before declaring anything. The worker job has
+        // already settled the gives (armItemsViaKerosene waits for HAS_PED_GOT_WEAPON on Melee); these direct
+        // reads tell "items absent" apart from "items present but heldWeapon == 0".
+        const uint32_t heldNow = heldWeapon(e);
+        const int meleeNow = meleeHeld(e);
+        const int gunsNow = (set == kWeaponMelee || set == kWeaponNone) ? 0 : gunsHeld(e, set);
+        if (hasWeaponForFight(e) || heldNow != 0 || meleeNow > 0 || gunsNow > 0) {
+            klog(0, "re-armed %s (%d items given, now holding %08X)", g->name.c_str(), given, unsigned(heldNow));
+        } else if (g_now - g->rearmFailLogAt >= 10.0) {
+            g->rearmFailLogAt = g_now;
+            klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow),
+                 meleeNow);
+        }
+    }
 }
 
 void armAllAsync(const char* why) {
     if (!g_api) return;
-    if (g_api->post_job(g_ctx, why ? why : "arm", armJob, nullptr) != KEROSENE_OK) klog(1, "arm job could not be queued");
+    if (g_armInFlight || g_now < g_armNextAt) return;  // one job at a time; quiet while backing off
+    g_armInFlight = true;
+    if (g_api->post_job(g_ctx, why ? why : "arm", armJob, nullptr) != KEROSENE_OK) {
+        g_armInFlight = false;
+        g_armNextAt = g_now + 2.0;
+        if (g_now - g_armFailLogAt >= 10.0) {
+            g_armFailLogAt = g_now;
+            klog(1, "arm job could not be queued");
+        }
+    }
 }
 
 void dumpState() {
@@ -2915,7 +3752,23 @@ void targetsInfo(void*, char* out, uint32_t cap) {
     nearbyPeds(g_gangRadius, 32, peds);
     for (const Entity& p : peds)
         if (hostileToUs(p)) ++count;
-    snprintf(out, cap, "%d hostile nearby, %d pursuing", count, pursuingCount());
+    const int pursuing = pursuingCount();
+    // 0.1.12: when hostiles are near but nobody is pursuing, say why (first matching reason wins).
+    const char* why = "";
+    char cool[48] = {0};
+    if (count > 0 && pursuing == 0) {
+        int cooling = 0;
+        for (const Memo& m : g_memo)
+            if (g_now < m.until) ++cooling;  // same active-memo test as coolingMemo()
+        if (g_playerStealth) why = " (paused: mirroring stealth)";
+        else if (g_hold) why = " (holding position)";
+        else if (g_stationed) why = " (stationed inside)";
+        else if (cooling > 0) {
+            snprintf(cool, sizeof cool, " (%d cooling down)", cooling);
+            why = cool;
+        } else why = " (no guards free to pursue)";
+    }
+    snprintf(out, cap, "%d hostile nearby, %d pursuing%s", count, pursuing, why);
 }
 void stationInfo(void*, char* out, uint32_t cap) {
     snprintf(out, cap, "%s", g_station == 2 ? "Patrol" : g_station == 1 ? "Wait outside" : "Off");
@@ -3116,8 +3969,14 @@ void buildMenus() {
                       [](void*, int32_t v) { g_ride = v != 0; saveSettings(); }, nullptr);
     g_api->add_toggle(g_ctx, g_behaviour, "Keep Up", "Move a guard back to you after a teleport.", g_keep ? 1 : 0,
                       [](void*, int32_t v) { g_keep = v != 0; saveSettings(); }, nullptr);
-    g_api->add_list(g_ctx, g_behaviour, "Formation Spacing", "How wide the formation is.", kSpacingNames, 4, g_spacing,
-                    [](void*, int32_t v) { g_spacing = std::max(0, std::min(int(v), 3)); saveSettings(); }, nullptr);
+    g_api->add_toggle(g_ctx, g_behaviour, "Mirror My Stealth",
+                      "While you sneak: following guards walk instead of running, move slower, stay out of action mode and start no fights or pursuits on their own (they still defend against real attackers). Crouching itself cannot be forced. Default off.",
+                      g_stealthMirror ? 1 : 0,
+                      [](void*, int32_t v) { g_stealthMirror = v != 0; saveSettings(); }, nullptr);
+    g_api->add_list(g_ctx, g_behaviour, "Formation Spacing",
+                    "How wide the formation is (follow slots and spawn positions). Extra Wide spreads guards up to ~14 m to the sides.",
+                    kSpacingNames, kSpacingCount, g_spacing,
+                    [](void*, int32_t v) { g_spacing = std::max(0, std::min(int(v), kSpacingCount - 1)); saveSettings(); }, nullptr);
 
     g_api->add_toggle(g_ctx, g_targets, "Auto-attack Hostiles", "Add peds hostile to you to the foe list automatically.",
                       g_espAssault ? 1 : 0, [](void*, int32_t v) { g_espAssault = v != 0; saveSettings(); }, nullptr);
@@ -3131,7 +3990,9 @@ void buildMenus() {
                    [](void*, int32_t v) { g_gangPoint = std::max(1, std::min(int(v), kMax)); saveSettings(); }, nullptr);
     g_api->add_int(g_ctx, g_targets, "Pursuit Radius", "How far a target may be to start or continue a pursuit.", int(g_gangRadius), 25, 500, 5,
                    "%d m", [](void*, int32_t v) { g_gangRadius = std::max(25.f, std::min(float(v), 500.f)); saveSettings(); }, nullptr);
-    g_api->add_info(g_ctx, g_targets, "Pursuit", "Hostiles nearby and guards pursuing.", targetsInfo, nullptr);
+    g_api->add_info(g_ctx, g_targets, "Pursuit",
+                    "Pursuit status; hostile nearby counts peds in combat with you or your guards, not gang targets.",
+                    targetsInfo, nullptr);
 
     g_api->add_list(g_ctx, g_stationPage, "Mode", "What guards do while you are inside.", kStationOptions, 3, g_station,
                     [](void*, int32_t v) { g_station = std::max(0, std::min(int(v), 2)); saveSettings(); }, nullptr);
@@ -3163,7 +4024,7 @@ void buildMenus() {
     g_api->add_info(g_ctx, g_diag, "Status", "Native faults and the kill switch.", diagInfo, nullptr);
     g_api->add_action(g_ctx, g_diag, "Dump State", "Log the squad, foes and settings.", [](void*) { dumpState(); }, nullptr);
     g_api->add_action(g_ctx, g_diag, "Arm Now", "Give every guard the selected weapons.", [](void*) { armAllAsync("arm"); }, nullptr);
-    g_api->add_action(g_ctx, g_diag, "Rearm", "Give every guard the selected weapon collection again (melee items are never given).", [](void*) { armAllAsync("rearm"); }, nullptr);
+    g_api->add_action(g_ctx, g_diag, "Rearm", "Re-give every guard the selected weapons, including missing items.", [](void*) { armAllAsync("rearm"); }, nullptr);
     g_api->add_toggle(g_ctx, g_diag, "Native Kill Switch", "Stop every native call from this addon.", gd::g_kill ? 1 : 0,
                       [](void*, int32_t v) { killSwitch(v != 0); }, nullptr);
     g_api->add_action(g_ctx, g_diag, "Clear Native Faults", "Forget natives marked off and try them again.", [](void*) { resetFaults(); }, nullptr);
@@ -3194,20 +4055,22 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     if (!out) return KEROSENE_BAD_ARG;
     out->size = sizeof(KeroseneAddonInfoV1);
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
-    out->abi_minor = KEROSENE_ADDON_ABI_MINOR;
+    out->abi_minor = kRequiredAbiMinor;
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.8");
+    snprintf(out->version, sizeof out->version, "0.1.17");
     return KEROSENE_OK;
 }
 
 extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
     if (!api) return KEROSENE_BAD_ARG;
     // Require only the stock ABI 1.2 prefix this addon calls unconditionally (register_tick, post_job,
-    // the menu builders, notify, log, get_data_dir): the vendored header is the World-API fork's ABI 1.3
-    // superset, and a full-size check would refuse stock Kerosene 0.13.1 (minor 2, the shorter table, but
-    // a byte-identical prefix). Every fork field is behind KEROSENE_API_HAS at its use site.
+    // the menu builders, notify, log, get_data_dir, spawn_ped, delete_spawned): the vendored header is the
+    // World-API fork's ABI 1.12 superset of stock Kerosene 0.14.5-alpha (ABI 1.3), and a full-size check
+    // would refuse stock hosts whose table ends at stock 1.3 (or at 1.2 on 0.13.1). The stock prefix is
+    // byte-identical in the fork header, so these offsets hold on both hosts. Every fork-only field is
+    // behind KEROSENE_API_HAS at its use site. The addon does not read the fork's minor from the header.
     if (api->abi_major != KEROSENE_ADDON_ABI_MAJOR || !KEROSENE_API_HAS(api, register_tick) ||
         !KEROSENE_API_HAS(api, post_job) || !KEROSENE_API_HAS(api, menu_create) ||
         !KEROSENE_API_HAS(api, add_action) || !KEROSENE_API_HAS(api, add_toggle) ||
@@ -3224,7 +4087,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.8",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.17",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
