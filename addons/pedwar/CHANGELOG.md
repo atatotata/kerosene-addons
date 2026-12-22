@@ -84,15 +84,15 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
     T0 guns. Every repair route (arm, recheck, resupply, arm-set recheck) now gives the war's current escalation
     tier, or the Heavy-equivalent T3 loadout when Escalation is off with Finite Ammo and `ped_give_weapon`; the
     bat stays the last resort and the log names the loadout given. The gun hash given to each finite-ammo
-    fighter is remembered and `ped_ammo_get` is asked by that hash first, so a holstered gun still counts as
-    armed with its remaining rounds and a repair is not a free refill. (Kerosene's `ped_ammo_set/get` accept
-    weapon 0 only for the gun in hand; an explicit hash is tracked even while holstered.)
+    fighter is remembered (see the review repair below for how a tracked hash with nothing in hand is handled).
+    (Kerosene's `ped_ammo_set/get` accept weapon 0 only for the gun in hand; an explicit hash is tracked even
+    while holstered.)
   - **Ped-slot reserve for wanted cops (B)**: while Wanted backup is armed and a partner can assist in the
     current role, `reserveSplit` keeps `min(2 - wantedCopsAlive(), cap / 2 - truce part)` slots free on top of
     the truce reserve (together never more than half the cap); applied at every spawn room check and in
     `slotUsageText` (`reserved for wanted cops`) and the war-start `ped reserves:` line. The wanted-cop pass
-    ignores its own part. Recruit scans now check room per adoption (a pass could adopt past the cap - seen
-    live: 49/48 owned) and log `budget-full N` in the recruit scan line.
+    ignores its own part. Recruit scans now check the shared room formula per adoption and log `budget-full N`
+    in the recruit scan line.
   - **Boat fallback (C)**: a boat pick that finds no water or no shore near the zone is remembered for that
     zone (cleared when the zone moves materially or a new war starts), boats are skipped by `pickTransport`
     there, and the wave tries one other enabled, eligible transport for the same faction (car only with Car
@@ -102,6 +102,24 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
     spawns, resupply and empty-hand repairs in the arm queue. A precaution against many weapon handouts at
     once after a large tier jump - not a fix for any confirmed crash. New spawns, resupply and repairs keep
     their existing priority path.
+  - **Review repair (build-validated only, not verified in-game)**:
+    - Tracked hash with nothing in hand is "unconfirmed", not armed: `ped_ammo_get(ped, hash)` only reads
+      Kerosene's ammo tracker. After a short recheck the worker re-equips that same gun with
+      `ped_give_weapon(hash, ammo 0, equip 1)` (Kerosene gives one round for 0 and leaves the tracked count
+      alone), bounded; if it still is not in hand the normal current-tier repair runs carrying the remaining
+      rounds over (`giveWeaponsFor` carry-rounds cap) instead of a fresh budget. A tracked count of 0 still
+      reaches When Empty.
+    - In-flight foot-wave, relocate and deploy peds are counted in one shared room formula (`spawnRoom`,
+      wave reserve with an epoch guard released exactly once on commit/stop/fail/cancel/stale epoch); recruit
+      and wanted-cop room checks use it too. The earlier 49/48 attribution to recruits was wrong: the live log
+      shows recruits were 0 all war and a wanted cop was adopted while a 2-ped foot wave was still spawning.
+    - With Finite Ammo on, a tier rise keeps tracked fighters on their old gun (holstered or not); they are
+      reported as `kept old gun K` in the war summary and not counted as upgraded (upgrades are counted from
+      worker results only). Tooltip and README say so.
+    - Arm/upgrade pending state and stale in-flight results are cleared/ignored at war stop and shutdown;
+      `gunHash` is cleared or updated on melee/bat success, on a give reporting no hash, and follows the
+      buster launcher (one tracked gun per ped). A truce needing more than half the ped cap is turned off for
+      the war with one log line and holds no slots.
 
 ## [Unreleased] - 0.5.12-dev (wanted-all line)
 

@@ -341,7 +341,9 @@ Addons > Ped War
                                        needs 3 or more, below that anti-air is inert
     Start tier                         tier the war starts at, 0-2 (default 0)
     Upgrade existing fighters          re-arm living fighters when the tier rises; with
-                                       Finite Ammo a tracked gun keeps its rounds (default on)
+                                       Finite Ammo a fighter whose tracked gun is still
+                                       tracked keeps that old gun (holstered or not) and
+                                       is not counted as upgraded (default on)
     Aircraft                           send an air wave once the war reaches tier 3 (needs
                                        Escalation and Max tier 3+; default off; needs
                                        the air World API)
@@ -599,7 +601,10 @@ sidearm plus a primary from its tier:
 Police skew to rifles at T1-2 and gangs to SMGs/shotguns; at T4 about one fighter in four gets an explosive and
 the rest a T3 heavy. If the running Kerosene has no `ped_give_weapon`, arming falls back to
 `ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms the living on each tier
-change through batched worker jobs (at most six peds per job, one job per tick) and logs how many were queued.
+change through batched worker jobs (at most six peds per job, one job per tick, upgrade batches paced 3 at a time
+0.5 s apart) and logs how many were queued. With Finite Ammo on a fighter whose tracked gun is still tracked keeps
+that old gun (holstered or not) and is reported as kept, not upgraded; new spawns and no-weapon repairs get the new
+tier. The war summary reports `upgrades N, kept old gun K` from the worker results.
 
 Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
 
@@ -686,16 +691,21 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   (no When Empty action taken, no melee bat give pending or given): once per episode, then every 10 s while it
   stays marked unarmed (not counted again). When Empty Melee, Retreat and Resupply keep working exactly as
   before. **Escalation upgrade + Finite Ammo (0.5.13-dev):** a tier rise is not a refill - the upgrade skips
-  fighters walking back to their anchor (Retreat/Resupply), and a finite-ammo fighter whose in-hand gun is still
-  tracked by `ped_ammo_get` keeps that gun and whatever rounds remain (no re-give, no re-cap). Upgrade re-arms
+  fighters walking back to their anchor (Retreat/Resupply), and a finite-ammo fighter whose tracked gun is still
+  tracked by `ped_ammo_get` keeps that old gun, holstered or not, and whatever rounds remain (no re-give, no
+  re-cap); it is counted as kept, not upgraded. New spawns and no-weapon repairs get the new tier. Upgrade re-arms
   are queued per fighter at most once per tier rise (later rises coalesce into the same pending item, which
   gives the tier current when the worker runs it), sent in small batches with a short gap between them as a
   precaution against many weapon handouts at once, and new spawns, resupply and no-weapon repairs go first.
   **No-weapon repairs (0.5.13-dev):** a fighter that reads as empty-handed is given the loadout for the war's
   current tier (with Escalation off and Finite Ammo, the Heavy-equivalent T3 give loadout); the bat stays the
-  last resort. The gun hash Ped War gave each finite-ammo fighter is remembered and asked `ped_ammo_get` by
-  hash first, so a gun that is merely holstered or not yet in hand still reads as armed with its tracked
-  rounds, and a repair never turns into a free refill.
+  last resort. The gun hash Ped War gave each finite-ammo fighter is remembered. `ped_ammo_get(ped, hash)`
+  only reads Kerosene's ammo tracker, so "in hand empty, hash tracked with rounds" counts as unconfirmed, not
+  armed: after a short recheck the worker re-equips that same gun with `ped_give_weapon(hash, ammo 0, equip)`
+  (Kerosene hands out a single round for 0 and does not change the tracked count), bounded to a few attempts
+  with no log spam; if it still is not in hand the normal current-tier repair runs carrying the remaining
+  rounds over instead of a fresh budget. A tracked count of 0 still goes to When Empty. A repair never turns
+  into a free refill.
 
 ## Police truce
 
@@ -1016,12 +1026,21 @@ matters:
   its own cops are adopted. The wanted-cop adoption pass ignores its own part (it is what fills it); truce
   adoption is not blocked either. The reserves only stop new spawns, never despawn living fighters, and are
   zero once the active truce holds at least `need` live truce police (wanted part: two wanted cops, target
-  role or no partner). `slotUsageText` lists `reserved for truce police` and `reserved for wanted cops`; the
-  war log shows `police truce on (need N, holdouts P%, reserving up to K ped slots for truce police)` and one
-  `ped reserves: A slot(s) for truce police + B slot(s) for wanted cops = C of cap D (...)` line.
-- **Ambient recruits respect the cap per adoption (0.5.13-dev)**: a recruit scan used to adopt every eligible
-  ped in one pass, which could push owned peds past the cap (seen live: 49/48 owned); each adoption now checks
-  the same room as a spawn and the scan stops when it is full.
+  role or no partner). `slotUsageText` lists `wave peds in flight`, `reserved for truce police` and `reserved for
+  wanted cops`; the war log shows `police truce on (need N, holdouts P%, reserving up to K ped slots for truce
+  police)` and one `ped reserves: A slot(s) for truce police + B slot(s) for wanted cops = C of cap D (...)` line.
+  A truce whose need is more than half the ped cap can never start, so it is turned off for that war with one
+  `police truce off this war: needs N truce police, more than half the ped cap (C)` line and no slots are held.
+- **In-flight foot waves and relocates count against the cap (0.5.13-dev)**: foot-wave, relocate and deploy jobs
+  used to reserve no slots until each ped was committed, so a wanted cop could be adopted into a slot a wave was
+  about to fill (seen live: 49/48 owned when a wanted cop was adopted at 05:47:13.4 while a 2-ped foot wave was
+  still spawning, `spawned 2` at 05:47:14.3). Every posted job now reserves its remaining peds from the moment it
+  is posted until each ped is committed, the job ends, fails, is cancelled or belongs to an earlier war (one
+  counter with an epoch guard, released exactly once, never below zero). Recruits, car, air, transport and moving
+  spawns and wanted-cop adoption all use the same shared room formula.
+- **Ambient recruits respect the cap per adoption (0.5.13-dev)**: a recruit scan used to adopt every eligible ped
+  in one pass; each adoption now checks the shared room formula (owned peds, pending crews, in-flight wave peds
+  and both reserves) and the scan stops when it is full.
 - **Aircraft needs Max tier 3+**: with **Escalation** off or **Max tier** below 3 the air-wave timer and
   anti-air are skipped entirely (no periodic "air wave skipped" lines); the war log says
   `aircraft skipped: needs Escalation max tier 3+ (...)` once. The Aircraft and Anti-air menu tooltips say so.
@@ -1091,6 +1110,10 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Escalation (0.3.0): `pedwar: escalation tier N (weapons X, vehicles Y)` on each tier change, plus
   `pedwar: escalation upgrade: queued N fighters for tier T (re-arming N at a time, 0.5 s apart; new spawns,
   resupply and no-weapon repairs go first)` when existing fighters are upgraded (0.5.13-dev: paced, coalesced).
+  The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun; unconfirmed
+  tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it without adding rounds` (rate
+  limited) or `tracked gun H could not be re-equipped after N attempt(s); repairing to the <loadout> give
+  loadout with R round(s) kept`.
 - Aircraft (0.3.0): one line per spawn (`pedwar: air N (<model>, faction f) spawned at d m, alt a m`), a
   `pedwar: air N lost (...)` line when one is removed (0.5.3: one line per aircraft; `lost (shot down)` when AA
   gunners were assigned and it was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately),
@@ -1150,7 +1173,9 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Toggle combinations (0.5.13-dev): `aircraft skipped: needs Escalation max tier 3+ (...)` once at war start
   when Aircraft is on but the war's Max tier is below 3; `police truce on (need N, holdouts P%, reserving up to K
   ped slots for truce police)` and `ped reserves: A slot(s) for truce police + B slot(s) for wanted cops = C of
-  cap D (...)` at war start, `reserved for truce police` / `reserved for wanted cops` in `slotUsageText`. The
+  cap D (...)` at war start, `reserved for truce police` / `reserved for wanted cops` / `wave peds in flight`
+  in `slotUsageText`, and `police truce off this war: needs N truce police, more than half the ped cap (C)` once
+  when the truce need cannot fit the reserve. The
   trains-disabled warning reads `pedwar: trains are disabled (unsafe in this game build)` (single prefix).
   Boat fallback: `transport fallback: boat failed near the zone; car wave pick for faction F, tier T` (or the
   plane pick), or one `transport fallback: boat failed near the zone and no other transport is enabled and
