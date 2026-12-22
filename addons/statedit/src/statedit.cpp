@@ -1,15 +1,23 @@
 // Stat Editor - a standalone Kerosene addon for manually editing the player's Health, Stamina and Focus, with a
 // Lock toggle per stat that keeps the chosen value in place.
 //
-// One page, "Stat Editor": a live readout row per stat (throttled to 0.5 s like core Kerosene's focusText), a
+// Scope (0.3.0, stats only): Stat Editor edits Health, Stamina and Focus. The Body Shape editor / exact NPC body
+// copy / Model Changer catalog picker and the Remembered Takeover page moved to the separate BodyShapeTakeover
+// addon (BodyShapeTakeover, addon id io.github.atatotata.bodyshape); this addon no
+// longer links to them and makes no World API calls. The page title ("Stat Editor") and every stat/lock/auto-apply
+// row label are unchanged from 0.2.x, so values.ini entries saved by older versions restore as before.
+//
+// Main page, "Stat Editor": a live readout row per stat (throttled to 0.5 s like core Kerosene's focusText), a
 // numeric editor (Kerosene's add_int / add_float stepper rows) and a Lock toggle. A value applies as soon as it
 // is changed and when its Lock is switched on. The tick re-checks the locks every ~0.45 s and re-applies the
 // chosen value if it drifted; it never touches the player when the player ped is missing or dead.
 //
-// The chosen values are saved through Kerosene's own item_set_saved (values.ini in the addon folder). The Lock
-// toggles are not saved: they start off every session. A saved value that Kerosene hands back on the first
-// frames after load only fills the editors; it is not applied until the player changes something or switches a
-// Lock on.
+// Saved values and locks (0.2.0): the values, the three Lock toggles and the "Auto-apply Saved Values & Locks
+// on Load" toggle are saved through Kerosene's own item_set_saved (values.ini in the addon folder). Kerosene
+// delivers saved rows' callbacks on the first UI tick before the addon's tick; those restores are captured
+// (g_startupRestore) and applied only once on the first settle tick, and only while the player ped is alive.
+// With Auto-apply off (the default) the locks stay off after a load, saved lock intents are kept for the
+// session, and the saved values only fill the editors.
 //
 // Natives: Health uses the same calls as core Kerosene's Heal (GET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH,
 // SET_ENTITY_HEALTH). Stamina and Focus use named natives only (no unnamed setters, no SET_AMMO_IN_CLIP):
@@ -17,9 +25,8 @@
 // Unlimited Stamina uses (_RESTORE_PED_STAMINA) plus the stamina getters. The stamina and Focus setters are
 // estimated rather than verified in game, so every user change logs what the game read back.
 //
-// Callbacks run on Kerosene's menu fiber: nothing here waits, and there are no jobs. Every native goes through
-// the SEH guard in `gd` (the same helper pattern Bodyguards+ uses): a faulting native is switched off for the
-// session and logged once.
+// Callbacks run on Kerosene's menu fiber and never wait. Every native goes through the SEH guard in `gd` (the
+// same helper pattern Bodyguards+ uses): a faulting native is switched off for the session and logged once.
 #define NOMINMAX
 #include "kerosene_addon.h"
 
@@ -30,7 +37,6 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <string>
 
 #include "nativecaller.h"  // ViceHook SDK: vh::invoke
@@ -178,7 +184,7 @@ bool isPed(const Entity& e) {
 bool alive(const Entity& e) { return isPed(e) && !ncall<bool>(N_IS_DEAD, "IS_ENTITY_DEAD", e); }
 
 // ---------------------------------------------------------------------------------------------------------------
-// settings and state (the chosen values; Locks start off every session)
+// settings and state
 // ---------------------------------------------------------------------------------------------------------------
 
 constexpr int kHealthEditorMax = 1000, kHealthStep = 5, kHealthInit = 100;
@@ -188,12 +194,22 @@ constexpr float kFocusInit = 13.f;    // core Kerosene: Focus level 1 holds abou
 constexpr float kFocusCharge = 100.f; // core Kerosene's kFocusCharge (one full VI_CHARGE_SPECIAL_ABILITY call)
 constexpr float kStaminaEps = 0.5f, kFocusEps = 0.25f;
 constexpr double kLockEvery = 0.45, kReadEvery = 0.5, kFocusFullTtl = 30.0;
-constexpr double kAcceptAfter = 0.5;  // saved-value restores arrive right after init; changes before this are not applied
 
 int g_healthWant = kHealthInit;
 float g_staminaWant = kStaminaInit;
 float g_focusWant = kFocusInit;
 bool g_lockHealth = false, g_lockStamina = false, g_lockFocus = false;
+
+// Saved lock intents: captured from Kerosene's startup restore callbacks (and kept in step by user toggles),
+// armed at settle only when Auto-apply is on.
+bool g_savedLockHealth = false, g_savedLockStamina = false, g_savedLockFocus = false;
+bool g_autoApply = false;
+// True from init until the first tick after Kerosene delivered the restored saved rows: every callback in that
+// window is a restore, so it only records the intent and never applies or arms a lock.
+bool g_startupRestore = true;
+// Auto-apply is on and the saved values still have to be applied once (set at settle or when Auto is switched
+// on mid-session); applied on the first tick the player ped is alive.
+bool g_pendingApply = false;
 
 // The Focus level the last apply actually reached (it can overshoot the target because a charge has a
 // minimum size, and it is clamped to the character's full meter). The Focus lock re-applies when the meter
@@ -201,19 +217,20 @@ bool g_lockHealth = false, g_lockStamina = false, g_lockFocus = false;
 float g_focusHold = 0.f;
 bool g_focusHoldSet = false;  // the last apply ran with Focus enabled on this character
 // Full Focus meter as the game counts it, learned by charging until a charge adds nothing (core refillFocus
-// loop). Cached per ped for a while.
+// loop). Cached per ped for a while; reset when the player ped handle/entity changes.
 Entity g_fullPed{};
 double g_fullAt = -1e9;
 float g_fullVal = 0.f;
 bool g_focusBadgeNa = false;
+Entity g_seenPed{};
 
 Throttled g_logHealth, g_logStamina, g_logFocus;
 double g_initAt = 0, g_lastLock = 0;
-bool g_acceptChanges = false;
 
 // Menu rows (0 = not created).
 KeroMenu g_page = 0;
 KeroItem g_itHealthValue = 0, g_itStaminaValue = 0, g_itFocusValue = 0;
+KeroItem g_itLockHealth = 0, g_itLockStamina = 0, g_itLockFocus = 0, g_itAutoApply = 0;
 
 // ---------------------------------------------------------------------------------------------------------------
 // stat reads and applies
@@ -319,6 +336,29 @@ float applyFocus(const Entity& p, float want, const char* what) {
     return readback;
 }
 
+// Apply the three saved/edited values once (caller checked the ped is alive).
+void applyHealthStaminaFocus(const Entity& p, const char* what) {
+    applyHealth(p, g_healthWant, fmt("%s health", what).c_str());
+    applyStamina(p, g_staminaWant, fmt("%s stamina", what).c_str());
+    applyFocus(p, g_focusWant, fmt("%s focus", what).c_str());
+}
+
+// Remember which ped is around; when the player ped handle/entity changes (load, switch back to the player,
+// respawn) the Focus learn cache and hold level belong to the old character and are dropped so the Focus
+// lock works from scratch on the new one.
+void trackPed(const Entity& p) {
+    if (same(p, g_seenPed)) return;
+    if (g_seenPed.valid() || p.valid()) {
+        klog(0, "statedit: player ped changed; Focus learn cache reset");
+    }
+    g_seenPed = p;
+    g_focusHold = 0.f;
+    g_focusHoldSet = false;
+    g_fullPed = Entity{};
+    g_fullAt = -1e9;
+    g_fullVal = 0.f;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // live readout rows (throttled 0.5 s; the function runs every frame while the row is drawn, so keep it cheap)
 // ---------------------------------------------------------------------------------------------------------------
@@ -368,7 +408,7 @@ void readFocus(void*, char* out, uint32_t cap) {
 
 void onHealthChanged(int32_t v) {
     g_healthWant = std::min(std::max(int(v), 1), kHealthEditorMax);
-    if (!g_acceptChanges) return;  // a saved value restored at load: kept in the editor, not applied yet
+    if (g_startupRestore) return;  // startup restore: record the saved value, do not apply yet
     const Entity p = playerPed();
     if (!alive(p)) {
         klog(1, "statedit: health: no live player ped; value %d kept for the next apply", g_healthWant);
@@ -379,7 +419,7 @@ void onHealthChanged(int32_t v) {
 
 void onStaminaChanged(float v) {
     g_staminaWant = std::min(std::max(v, 0.f), kStaminaEditorMax);
-    if (!g_acceptChanges) return;
+    if (g_startupRestore) return;
     const Entity p = playerPed();
     if (!alive(p)) {
         klog(1, "statedit: stamina: no live player ped; value %.1f kept for the next apply", g_staminaWant);
@@ -390,7 +430,7 @@ void onStaminaChanged(float v) {
 
 void onFocusChanged(float v) {
     g_focusWant = std::min(std::max(v, 0.f), kFocusEditorMax);
-    if (!g_acceptChanges) return;
+    if (g_startupRestore) return;
     const Entity p = playerPed();
     if (!alive(p)) {
         klog(1, "statedit: focus: no live player ped; value %.2f kept for the next apply", g_focusWant);
@@ -399,23 +439,63 @@ void onFocusChanged(float v) {
     applyFocus(p, g_focusWant, "focus: set");
 }
 
-// Switching a Lock on applies the chosen value at once.
+// Switching a Lock on applies the chosen value at once. During the startup restore window the value is only
+// remembered as the saved lock intent; settleStartupRestore() arms it if Auto-apply is on.
 void onLockHealth(int32_t on) {
-    g_lockHealth = on != 0;
+    const bool v = on != 0;
+    g_savedLockHealth = v;
+    if (g_startupRestore) return;
+    g_lockHealth = v;
     g_logHealth.nextAt = 0;  // a Lock switch always logs its apply right away
     if (g_lockHealth) onHealthChanged(g_healthWant);
 }
 
 void onLockStamina(int32_t on) {
-    g_lockStamina = on != 0;
+    const bool v = on != 0;
+    g_savedLockStamina = v;
+    if (g_startupRestore) return;
+    g_lockStamina = v;
     g_logStamina.nextAt = 0;
     if (g_lockStamina) onStaminaChanged(g_staminaWant);
 }
 
 void onLockFocus(int32_t on) {
-    g_lockFocus = on != 0;
+    const bool v = on != 0;
+    g_savedLockFocus = v;
+    if (g_startupRestore) return;
+    g_lockFocus = v;
     g_logFocus.nextAt = 0;
     if (g_lockFocus) onFocusChanged(g_focusWant);
+}
+
+void setToggleIfPossible(KeroItem item, int32_t v) {
+    if (item && g_api && KEROSENE_API_HAS(g_api, item_set_toggle)) g_api->item_set_toggle(g_ctx, item, v ? 1 : 0);
+}
+
+void onAutoChanged(int32_t on) {
+    const bool v = on != 0;
+    g_autoApply = v;
+    if (g_startupRestore) return;  // captured; acted on at settle
+    if (!v) {
+        klog(0, "statedit: auto-apply off; currently armed locks stay as they are until the next load");
+        return;
+    }
+    // Switched on mid-session: arm the remembered saved lock intents and apply the saved values once now.
+    g_lockHealth = g_savedLockHealth;
+    g_lockStamina = g_savedLockStamina;
+    g_lockFocus = g_savedLockFocus;
+    setToggleIfPossible(g_itLockHealth, g_lockHealth ? 1 : 0);
+    setToggleIfPossible(g_itLockStamina, g_lockStamina ? 1 : 0);
+    setToggleIfPossible(g_itLockFocus, g_lockFocus ? 1 : 0);
+    g_pendingApply = true;
+    klog(0, "statedit: auto-apply on: locks %s%s%s, saved values queued",
+         g_lockHealth ? "Health " : "", g_lockStamina ? "Stamina " : "", g_lockFocus ? "Focus " : "");
+    const Entity p = playerPed();
+    if (alive(p)) {
+        g_pendingApply = false;
+        applyHealthStaminaFocus(p, "auto-apply");
+        g_lastLock = nowSec();
+    }
 }
 
 void updateFocusBadge(bool enabled) {
@@ -426,18 +506,52 @@ void updateFocusBadge(bool enabled) {
     g_api->item_set_badge(g_ctx, g_itFocusValue, na ? KEROSENE_BADGE_NA : KEROSENE_BADGE_NONE);
 }
 
-// Every frame (Kerosene calls the tick each frame): flush rate-limited log lines, then every ~0.45 s check
-// the locks and re-apply the chosen value if the stat drifted.
+// First tick after Kerosene delivered the restored saved rows. Auto on: arm the captured lock intents, apply
+// the saved values once (queued until alive), then hold them with the locks. Auto off: locks off, lock
+// toggles forced to 0 (their remembered intents stay in g_savedLock* for this session), no apply.
+void settleStartupRestore() {
+    g_startupRestore = false;
+    if (g_autoApply) {
+        g_lockHealth = g_savedLockHealth;
+        g_lockStamina = g_savedLockStamina;
+        g_lockFocus = g_savedLockFocus;
+        g_pendingApply = true;
+        klog(0, "statedit: load settle: auto-apply on; locks %s%s%s; saved values queued",
+             g_lockHealth ? "Health " : "", g_lockStamina ? "Stamina " : "", g_lockFocus ? "Focus " : "");
+    } else {
+        g_lockHealth = g_lockStamina = g_lockFocus = false;
+        g_pendingApply = false;
+        setToggleIfPossible(g_itLockHealth, 0);
+        setToggleIfPossible(g_itLockStamina, 0);
+        setToggleIfPossible(g_itLockFocus, 0);
+        klog(0, "statedit: load settle: auto-apply off; locks off (values restored to editors only)");
+    }
+}
+
+void tryApplyPending() {
+    if (!g_pendingApply) return;
+    const Entity p = playerPed();
+    if (!alive(p)) return;
+    g_pendingApply = false;
+    applyHealthStaminaFocus(p, "auto-apply");
+    g_lastLock = nowSec();
+}
+
+// Every frame (Kerosene calls the tick each frame): handle the startup settle, flush rate-limited log lines,
+// apply a pending Auto-apply once the ped is alive, then every ~0.45 s check the locks and re-apply the chosen
+// value if the stat drifted.
 void onTick(void*, double) {
     if (!g_api) return;
     const double t = nowSec();
+    const Entity p = playerPed();
+    trackPed(p);
+    if (g_startupRestore) settleStartupRestore();
     flushThrottled(g_logHealth, t);
     flushThrottled(g_logStamina, t);
     flushThrottled(g_logFocus, t);
-    if (!g_acceptChanges && t - g_initAt >= kAcceptAfter) g_acceptChanges = true;
+    tryApplyPending();
     if (t - g_lastLock < kLockEvery) return;
     g_lastLock = t;
-    const Entity p = playerPed();
     if (!alive(p)) return;  // never apply on a missing or dead player ped
     const bool focusOn = focusEnabled(p);
     updateFocusBadge(focusOn);
@@ -465,10 +579,12 @@ void onTick(void*, double) {
 
 void buildMenu() {
     void* c = g_ctx;
-    g_page = g_api->menu_create(c, "Stat Editor");
-    if (!g_page) return;
     const bool header = KEROSENE_API_HAS(g_api, add_header);
     const bool save = KEROSENE_API_HAS(g_api, item_set_saved);
+
+    g_page = g_api->menu_create(c, "Stat Editor");
+    if (!g_page) return;
+
     if (header) g_api->add_header(c, g_page, "Stat Editor: manual player Health, Stamina and Focus");
 
     // Health
@@ -480,10 +596,11 @@ void buildMenu() {
                                      g_healthWant, 1, kHealthEditorMax, kHealthStep, "%d", [](void*, int32_t v) { onHealthChanged(v); },
                                      nullptr);
     if (save && g_itHealthValue) g_api->item_set_saved(c, g_itHealthValue, 1);
-    g_api->add_toggle(c, g_page, "Lock Health",
-                      "Holds Health at Health Value: re-applied about every half second if it goes down or up. Never while "
-                      "the player ped is missing or dead.",
-                      0, [](void*, int32_t v) { onLockHealth(v); }, nullptr);
+    g_itLockHealth = g_api->add_toggle(c, g_page, "Lock Health",
+                                       "Holds Health at Health Value: re-applied about every half second if it goes down or up. Never "
+                                       "while the player ped is missing or dead. Saved with Auto-apply Saved Values & Locks on Load.",
+                                       0, [](void*, int32_t v) { onLockHealth(v); }, nullptr);
+    if (save && g_itLockHealth) g_api->item_set_saved(c, g_itLockHealth, 1);
 
     // Stamina
     if (header) g_api->add_header(c, g_page, "Stamina");
@@ -495,10 +612,11 @@ void buildMenu() {
                                         g_staminaWant, 0.f, kStaminaEditorMax, kStaminaStep, "%.0f",
                                         [](void*, float v) { onStaminaChanged(v); }, nullptr);
     if (save && g_itStaminaValue) g_api->item_set_saved(c, g_itStaminaValue, 1);
-    g_api->add_toggle(c, g_page, "Lock Stamina",
-                      "Holds Stamina at Stamina Value: re-applied about every half second if it drifts. Never while the player "
-                      "ped is missing or dead.",
-                      0, [](void*, int32_t v) { onLockStamina(v); }, nullptr);
+    g_itLockStamina = g_api->add_toggle(c, g_page, "Lock Stamina",
+                                        "Holds Stamina at Stamina Value: re-applied about every half second if it drifts. Never while "
+                                        "the player ped is missing or dead. Saved with Auto-apply Saved Values & Locks on Load.",
+                                        0, [](void*, int32_t v) { onLockStamina(v); }, nullptr);
+    if (save && g_itLockStamina) g_api->item_set_saved(c, g_itLockStamina, 1);
 
     // Focus
     if (header) g_api->add_header(c, g_page, "Focus");
@@ -514,10 +632,24 @@ void buildMenu() {
                                       g_focusWant, 0.f, kFocusEditorMax, kFocusStep, "%.1f",
                                       [](void*, float v) { onFocusChanged(v); }, nullptr);
     if (save && g_itFocusValue) g_api->item_set_saved(c, g_itFocusValue, 1);
-    g_api->add_toggle(c, g_page, "Lock Focus",
-                      "Holds Focus at Focus Value: re-applied about every half second when the meter drops below it. Does "
-                      "nothing while Focus is off for this character or the player ped is missing or dead.",
-                      0, [](void*, int32_t v) { onLockFocus(v); }, nullptr);
+    g_itLockFocus = g_api->add_toggle(c, g_page, "Lock Focus",
+                                      "Holds Focus at Focus Value: re-applied about every half second when the meter drops below it. "
+                                      "Does nothing while Focus is off for this character or the player ped is missing or dead. "
+                                      "Saved with Auto-apply Saved Values & Locks on Load.",
+                                      0, [](void*, int32_t v) { onLockFocus(v); }, nullptr);
+    if (save && g_itLockFocus) g_api->item_set_saved(c, g_itLockFocus, 1);
+
+    // Load (Auto-apply)
+    if (header) g_api->add_header(c, g_page, "Load");
+    g_itAutoApply = g_api->add_toggle(c, g_page, "Auto-apply Saved Values & Locks on Load",
+                                      "Off (default): after a save or game load the saved Health, Stamina and Focus values only "
+                                      "fill the editors and the saved Locks stay off until you switch them on. On: once the player "
+                                      "is alive, the saved values are applied once and the saved Locks are switched back on and keep "
+                                      "holding them. Switching it on mid-session applies the saved values and arms the saved Locks "
+                                      "now; switching it off leaves currently armed Locks alone until the next load. Saved by "
+                                      "Kerosene with the addon's values.",
+                                      0, [](void*, int32_t v) { onAutoChanged(v); }, nullptr);
+    if (save && g_itAutoApply) g_api->item_set_saved(c, g_itAutoApply, 1);
 }
 
 }  // namespace
@@ -531,21 +663,22 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->size = sizeof(KeroseneAddonInfoV1);
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
     // The oldest addon API this needs: 1.0. Everything newer (add_header, item_set_saved, item_set_badge) is
-    // behind KEROSENE_API_HAS, so reporting the header's minor (6 in the vendored World-API fork, 3 in stock
-    // 0.14.2) would make stock Kerosene 0.14.2 and older 1.x builds refuse it.
+    // behind KEROSENE_API_HAS, so reporting the header's minor (12 in the vendored World-API fork header, 3 in
+    // stock 0.14.2) would make stock Kerosene 0.14.2 and older 1.x builds refuse it.
     out->abi_minor = 0;
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.statedit");
     snprintf(out->name, sizeof out->name, "Stat Editor");
-    snprintf(out->version, sizeof out->version, "0.1.0");
+    snprintf(out->version, sizeof out->version, "0.3.0");
     return KEROSENE_OK;
 }
 
 extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
     if (!api) return KEROSENE_BAD_ARG;
     // Require only the stock prefix fields this addon calls unconditionally (ABI 1.0 rows, log, register_tick).
-    // The vendored header is the World-API fork's ABI 1.6 superset of stock 0.14.2 (ABI 1.3); a full-size check
-    // would refuse stock Kerosene 0.14.2 (minor 3) and older 1.x builds. The optional fields are behind KEROSENE_API_HAS at use.
+    // The vendored file is still the World-API fork's ABI 1.12 header, a superset of stock 0.14.2 (ABI 1.3), but
+    // this addon no longer calls any World API field; a full-size check would refuse stock Kerosene 0.14.2
+    // (minor 3) and older 1.x builds. The optional fields are behind KEROSENE_API_HAS at use.
     if (api->abi_major != KEROSENE_ADDON_ABI_MAJOR || !KEROSENE_API_HAS(api, register_tick) ||
         !KEROSENE_API_HAS(api, menu_create) || !KEROSENE_API_HAS(api, add_toggle) ||
         !KEROSENE_API_HAS(api, add_int) || !KEROSENE_API_HAS(api, add_float) ||
@@ -554,19 +687,30 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     g_api = api;
     g_ctx = api->context;
     g_initAt = nowSec();
-    g_acceptChanges = false;
+    g_startupRestore = true;
+    g_autoApply = false;
+    g_pendingApply = false;
+    g_savedLockHealth = g_savedLockStamina = g_savedLockFocus = false;
+    g_lockHealth = g_lockStamina = g_lockFocus = false;
     g_lastLock = 0;
+    g_healthWant = kHealthInit;
+    g_staminaWant = kStaminaInit;
+    g_focusWant = kFocusInit;
     g_focusHold = 0.f;
     g_focusHoldSet = false;
     g_fullPed = Entity{};
     g_fullAt = -1e9;
+    g_fullVal = 0.f;
     g_focusBadgeNa = false;
+    g_seenPed = Entity{};
     g_logHealth = Throttled{};
     g_logStamina = Throttled{};
     g_logFocus = Throttled{};
+    g_rdHealth[0] = g_rdStamina[0] = g_rdFocus[0] = '\0';
+    g_rdHealthNext = g_rdStaminaNext = g_rdFocusNext = 0;
     buildMenu();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "statedit: Stat Editor %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.0",
+    klog(0, "statedit: Stat Editor %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.3.0",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
@@ -576,4 +720,6 @@ extern "C" KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown(void) {
     g_api = nullptr;
     g_ctx = nullptr;
     g_lockHealth = g_lockStamina = g_lockFocus = false;
+    g_startupRestore = true;
+    g_pendingApply = false;
 }

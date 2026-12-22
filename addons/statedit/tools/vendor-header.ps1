@@ -1,7 +1,9 @@
 # Re-vendors include\kerosene_addon.h from a Kerosene or fork checkout and rewrites include\VENDORED.md.
+# The header is copied byte-for-byte from the checkout's working tree (no line-ending rewrite), so the
+# vendored file is identical to the fork's include\kerosene_addon.h as it sits on disk.
 # Usage:
 #   .\tools\vendor-header.ps1 -From '<path to Kerosene repo>' `
-#       -Repo 'https://github.com/atatotata/Kerosene' -Branch 'feature/world-api-0.14.2' -Commit '<40-hex sha>'
+#       -Repo 'https://github.com/atatotata/Kerosene' -Branch 'feature/world-api-0.14.5' -Commit '<40-hex sha>'
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$From,
@@ -16,16 +18,8 @@ $src = Join-Path $From 'include\kerosene_addon.h'
 $dst = Join-Path $root 'include\kerosene_addon.h'
 if (-not (Test-Path -LiteralPath $src)) { throw "header not found: $src" }
 
-# Commit the header to LF before copying, so a CRLF working tree does not end up with CRLF here.
-Push-Location -LiteralPath $From
-try {
-    $text = (& git show "${Commit}:include/kerosene_addon.h" | Out-String)
-    if ($LASTEXITCODE -ne 0) { throw "git show ${Commit}:include/kerosene_addon.h failed" }
-} finally {
-    Pop-Location
-}
-$text = $text -replace "`r`n", "`n"
-[System.IO.File]::WriteAllText($dst, $text, (New-Object System.Text.UTF8Encoding($false)))
+# Copy the working-tree file byte-for-byte, so the vendored header is identical to the fork's file on disk.
+Copy-Item -LiteralPath $src -Destination $dst -Force
 
 $header = Get-Content -Raw -LiteralPath $dst
 if ($header -notmatch 'KEROSENE_ADDON_ABI_MAJOR\s+(\d+)u') { throw 'ABI major not found in header' }
@@ -46,7 +40,7 @@ $vendored = @"
 - **Commit:** ``$Commit`` (``$short``)
 - **Vendored:** $today
 - **Addon ABI:** $abiMajor.$abiMinor
-- **SHA-256 of the vendored file (LF line endings, as committed):** ``$hash``
+- **SHA-256 of the vendored file (byte-for-byte copy of the working-tree file):** ``$hash``
 
 Do not edit the header by hand; re-vendor it with ``tools/vendor-header.ps1``.
 "@

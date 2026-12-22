@@ -1,67 +1,103 @@
-Stat Editor v0.1.0 - UNTESTED PRE-RELEASE
-=========================================
+Stat Editor v0.3.0
+==================
 
-A standalone Kerosene addon for manually editing the player's Health, Stamina
-and Focus, with a Lock toggle for each that keeps the chosen value in place.
+A standalone Kerosene addon that edits the player's Health, Stamina and Focus
+by hand, with saved values and Lock toggles that can re-apply automatically
+after a load. That is all it does: Stat Editor 0.3.0 is stats-only.
 
-WARNING: this is the first build and has not been played in game yet. The
-Health calls are the same ones core Kerosene's Heal uses; the Stamina and
-Focus setters are estimated from Kerosene's own natives and may not land
-exactly on the value you pick. Each user change logs what the game read back
-(statedit: ... lines in ViceHook.log).
+Body Shape and Remembered Takeover moved to a separate addon. As of 0.3.0 the
+Body Shape editor (non-story Model Changer models), exact NPC body copy, the
+Copy Body from Model catalog picker and Remembered Takeover are provided by
+BodyShapeTakeover (BodyShapeTakeover.asi, addon id
+io.github.atatotata.bodyshape, package kerosene-bodyshape-takeover-v0.1.0.zip).
+Install that addon alongside Stat Editor if you want those features. The two
+addons are independent, share no files, and Stat Editor no longer shows any
+Body Shape or Takeover rows.
+
+WARNING: not yet played in game by the author. The Health calls are the same
+ones core Kerosene's Heal uses; the Stamina and Focus setters are estimated
+from Kerosene's own natives and may not land exactly on the value you pick.
+Each user change logs what the game read back (statedit: ... lines in
+ViceHook.log).
 
 Requirements
 ------------
-- Kerosene 0.14.2-alpha or later recommended. Loads on stock Kerosene
-  0.12/0.13/0.14.2 and on the ABI 1.6 World-API fork.
+- Kerosene 0.14.5-alpha or later recommended. Stat Editor 0.3.0 is stats-only
+  and loads on stock Kerosene 0.12/0.13/0.14.2/0.14.5 and on World-API fork
+  builds. No World API features are used and the World-API fork is not
+  required.
 - ViceHook, as shipped with Kerosene.
 - Windows x64. No other addons needed.
+
+Upgrading from 0.2.x
+--------------------
+Your saved values and Lock settings in
+mods\Kerosene\addons\io.github.atatotata.statedit\values.ini are kept: the
+page title and every stat, Lock and auto-apply row label are unchanged. The
+Body Shape / Takeover rows are gone from Stat Editor; install
+BodyShapeTakeover to get them back in their own menu page ("Body Shape &
+Takeover").
 
 Install
 -------
 1. Close the game.
-2. Copy mods\StatEditor.asi from the zip into
-   mods\Kerosene\addons\io.github.atatotata.statedit\ under your GTA VI
-   install.
-3. Start the game, open the Kerosene menu -> Addons -> Stat Editor.
+2. If you are upgrading, delete the old StatEditor.asi from
+   mods\Kerosene\addons\io.github.atatotata.statedit\ (keep values.ini).
+3. Copy mods\StatEditor.asi from the zip into
+   mods\Kerosene\addons\io.github.atatotata.statedit\
+   (next to Kerosene's own files in your GTA VI install).
+4. Start the game and open Kerosene's menu. The addon adds a "Stat Editor"
+   page.
 
 Uninstall
 ---------
-Delete mods\Kerosene\addons\io.github.atatotata.statedit\. Nothing else is
-modified.
+Delete mods\Kerosene\addons\io.github.atatotata.statedit\StatEditor.asi (and
+the folder if you do not want to keep values.ini).
 
 Menu
 ----
----- Stat Editor: manual player Health, Stamina and Focus ----
----- Health ----
-Health Now       live readout: current / max
-Health Value     number 1..1000 (step 5, saved)
-Lock Health      toggle (not saved, starts off)
----- Stamina ----
-Stamina Now      live readout: current / max
-Stamina Value    number 0..200 (step 5, saved)
-Lock Stamina     toggle (not saved, starts off)
----- Focus ----
-Focus Now        live readout: current [/ full], or "off" when Focus is off
-Focus Value      number 0..100 (step 0.5, saved; marked N/A while Focus is off)
-Lock Focus       toggle (not saved, starts off)
+Page: Stat Editor
+- Health
+  - Health Now       (live readout, not saved)
+  - Health Value     (0..1000 step 5, saved)
+  - Lock Health      (toggle, saved)
+- Stamina
+  - Stamina Now      (live readout, not saved)
+  - Stamina Value    (0..200 step 5, saved)
+  - Lock Stamina     (toggle, saved)
+- Focus
+  - Focus Now        (live readout, not saved)
+  - Focus Value      (0..100 step 0.5, saved)
+  - Lock Focus       (toggle, saved)
+- Load
+  - Auto-apply Saved Values & Locks on Load  (toggle, saved)
 
-A value applies as soon as you change it and when its Lock is switched on.
-Lock re-checks every ~0.45 s and re-applies the chosen value if it drifted,
-never while the player ped is missing or dead. Health is clamped to your
-character's current maximum; Stamina to the maximum Stamina; Focus 0 empties
-the meter and a value at or above the full meter fills it (the meter is
-charged in steps and "full" is learned per character: about 13 at Focus
-level 1).
+Health applies immediately when you change the value. Stamina and Focus are
+re-applied while their Lock is on (checked about every 0.45 s). "Auto-apply
+Saved Values & Locks on Load" re-applies the saved Values and arms the saved
+Locks once after a load; switching it off leaves already armed Locks alone
+until the next load.
+
+Performance
+-----------
+The addon only reads the Health / Stamina / Focus values for the row readouts
+a few times per second and checks armed Locks about every 0.45 s. It makes no
+World API calls and has no Body Shape / catalog polling (that lives in
+BodyShapeTakeover, with its own UI-activity gating).
 
 Troubleshooting
 ---------------
-Look in ViceHook.log for "statedit: Stat Editor 0.1.0 ready (...)" to confirm
-the addon loaded, and for "statedit: <stat>: set X -> read back Y" lines,
-which show what the game reported after a setter ran.
+Check ViceHook.log in your GTA VI folder for lines starting with "statedit:".
+- "statedit: Stat Editor 0.3.0 ready (Kerosene ..., ABI 1.0, game ...)" means
+  the addon loaded. If instead you see a rejected-ABI line, your Kerosene is
+  older than addon ABI 1.0.
+- "statedit: <stat>: set X -> read back Y" is logged for every user change;
+  if Y differs from X the game refused or clamped the value.
+- "statedit: load settle: auto-apply on/off ..." is logged once per load when
+  the saved auto-apply setting is settled.
+- "statedit: native <name> faulted: off for this session" means a game native
+  threw; the addon switches that one native off for the session.
 
 Licence
 -------
-MIT. See LICENSE and THIRD-PARTY.md. Not affiliated with Rockstar Games,
-Take-Two, the VIctory authors, ScriptHook VI, ViceHook, or the Kerosene
-authors.
+MIT. See LICENSE. Third-party notices are in THIRD-PARTY.md.
