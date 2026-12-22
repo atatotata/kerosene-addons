@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.11 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.12 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.13.1-alpha (addon ABI 1.2).
@@ -37,6 +37,9 @@ Notes
 -----
 - "When You Go Inside" (station) and "Climb & Vault" are experimental and
   default OFF.
+- 0.1.12: pursuit no longer stops or refuses to start at wanted level 3+. The
+  Targets & Pursuit status row names why nobody is pursuing when hostiles are
+  nearby, and crouched-still sneaking is also detected by the move-blend fallback.
 - 0.1.11: "Mirror My Stealth" (Behaviour page) is default OFF. While you sneak
   (slow + crouch signal), following guards walk, move slower, stay out of
   action mode and start no fights/pursuits on their own; they still defend
@@ -50,6 +53,6 @@ Notes
   resumes follow/arm/harden. The addon does not heal it, and a reclaim from state.ini adopts a down guard
   without healing it. 0.1.8 removed the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.11 ready (...)".
+  "Bodyguards+ 0.1.12 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.

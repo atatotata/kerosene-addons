@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.12] - 2026-12-22
+
+### Changed
+
+- **Wanted-level pursuit gate removed.** Pursuit candidates are now collected at any wanted level
+  (`collectCands` no longer returns on wanted level 3+), and an active pursuit is no longer ended for wanted
+  level alone (`updatePursuit` dropped its wanted >= 3 check). The `N_WANTED` enum id is kept in the native table
+  but is no longer called.
+- **Honest pursuit status line.** The Targets & Pursuit info row keeps its `"%d hostile nearby, %d pursuing"`
+  prefix; when hostiles are nearby and nobody is pursuing it appends the first matching reason:
+  ` (paused: mirroring stealth)`, ` (holding position)`, ` (stationed inside)`, ` (N cooling down)` (active pursuit
+  cooldown memos) or ` (no guards free to pursue)`. The row's menu description now states that "hostile nearby"
+  counts peds in combat with you or your guards (not gang targets).
+- **Gate-block logging (throttled).** When `collectCands` early-returns because of hold/station or stealth
+  mirroring, it logs `pursuit paused: holding position` / `pursuit paused: stationed` /
+  `pursuit paused: mirroring stealth`, at most once every 10 s per reason.
+- **Stationary-crouch stealth detection (fallback heuristic only).** When `GET_PED_CROUCH_MOVEMENT` is
+  unavailable, the move-blend fallback now also accepts a stationary player (speed <= 0.15 m/s) with a desired
+  move blend above a small idle epsilon (0.05) and below `kStealthBlendLow`, so crouching still counts as sneaking
+  even while not moving; a standing-still player reports blend 0 and still does not trigger. The 0.5 s sustained
+  enter and immediate exit are unchanged.
+
 ## [0.1.11] - 2026-12-22
 
 ### Added

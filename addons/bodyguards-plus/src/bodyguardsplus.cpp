@@ -525,6 +525,9 @@ bool g_stealthMirror = false;  // new option: off (0.1.11)
 bool g_playerStealth = false;
 double g_stealthSince = 0, g_stealthLogAt = -1e9;
 bool g_stealthHeurLogged = false;
+// 0.1.12: throttled "pursuit paused: ..." gate logs in collectCands(), one per 10 s per reason
+constexpr double kPauseLogGap = 10.0;
+double g_pauseLogHoldAt = -1e9, g_pauseLogStationAt = -1e9, g_pauseLogStealthAt = -1e9;
 bool g_gangPursue = false;     // new option: off
 bool g_hostilePursue = false;  // new option: off
 int g_gangTargets = 0, g_gangPoint = kMax;  // 0 hated gang, 1 threatening, 2 by gang label
@@ -1821,13 +1824,22 @@ struct Cand {
     int kind = 0;
 };
 void collectCands(vector<Cand>& out, double now, bool hot) {
-    if (!(g_gangPursue || g_hostilePursue) || g_hold || g_stationed) return;
-    if (g_playerStealth) return;  // 0.1.11: no new proactive pursuit while mirroring your stealth
+    if (!(g_gangPursue || g_hostilePursue)) return;
+    if (g_hold || g_stationed || g_playerStealth) {
+        // 0.1.12: say why no new pursuit starts, at most once per 10 s per reason
+        const char* why = g_hold ? "holding position" : g_stationed ? "stationed" : "mirroring stealth";
+        double& at = g_hold ? g_pauseLogHoldAt : g_stationed ? g_pauseLogStationAt : g_pauseLogStealthAt;
+        if (now - at > kPauseLogGap) {
+            at = now;
+            klog(0, "pursuit paused: %s", why);
+        }
+        return;
+    }
     if (!scanDue(now, g_nextScanCands, kScanPhaseCands, hot)) return;  // not due: out is left untouched
     out.clear();
     const Entity me = playerPed();
     if (!me.valid()) return;
-    if (ncall<int>(N_WANTED, "GET_PLAYER_WANTED_LEVEL", 0) >= 3) return;
+    // 0.1.12: the wanted-level gate is gone; candidates are collected at any wanted level.
     const float radius = g_gangRadius;
     const Vector3 c = cachedCoords(me);
     ensureSnapshot();  // shared list (same 64 cap, built at the largest radius needed this cycle)
@@ -1905,9 +1917,9 @@ void timelineFollow(Guard& g, const Entity& target, float behind, double now);
 void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, Entity gv) {
     if (!g.pursueActive) return;
     Entity p = g.pursue;
+    // 0.1.12: the wanted-level end is gone; a pursuit is no longer ended for wanted level alone.
     if (!(g_gangPursue || g_hostilePursue) || g_hold || (g.station != 0) || preempting ||
-        ncall<int>(N_WANTED, "GET_PLAYER_WANTED_LEVEL", 0) >= 3 || !alive(p) || isDown(p) ||
-        same(p, playerPed()) || isGuard(p)) {
+        !alive(p) || isDown(p) || same(p, playerPed()) || isGuard(p)) {
         endPursuit(g, !alive(p) || isDown(p) ? "target down" : "ended", now);
         return;
     }
@@ -2501,12 +2513,19 @@ void markEspAssault(double now, bool hot) {
 constexpr float kStealthEnter = 0.5f;     // sustained sneak time before stealth starts (exit is immediate)
 constexpr float kStealthMoveRate = 0.8f;  // SET_PED_MOVE_RATE_OVERRIDE while mirroring (1.0 = normal)
 constexpr float kStealthBlendLow = 0.9f;  // desired move blend ratio below this while moving = sneak heuristic
+// 0.1.12: stationary-crouch band. A ped standing still reports a desired move blend of exactly 0, while a
+// crouched-still ped reports a small non-zero blend. Requiring blend above this small epsilon (and below
+// kStealthBlendLow) lets crouched-still count as sneaking without letting still-standing (blend 0) trigger; the
+// 0.05 floor also absorbs float noise around 0 without reaching any real walk/crouch-walk blend value.
+constexpr float kStealthBlendIdleEps = 0.05f;
 
 // Detection, called from think() every 0.25 s tick. Player is stealthing when (a) on foot and alive/not
 // ragdolled, (b) moving below the walk threshold (2.2 m/s, the same threshold followPacePhys uses) and
 // (c) the crouch signal says so: GET_PED_CROUCH_MOVEMENT(player, player) answering 0 or 1 (1 = crouched).
 // If that native faults (gd::ncall puts it on the session off-list and logs once) or answers anything else,
-// the fallback heuristic decides: moving slowly with a low GET_PED_DESIRED_MOVE_BLEND_RATIO. If the native
+// the fallback heuristic decides: a low GET_PED_DESIRED_MOVE_BLEND_RATIO either while moving slowly (0.15 m/s+
+// with a blend above the 0.01 motion floor) or while standing still/crouch-walking in place (speed at or below
+// 0.15 m/s with a blend above the idle epsilon - see kStealthBlendIdleEps). If the native
 // silently returns 0 on this build, stealth never triggers through the crouch path (it is a sane answer).
 // Enter needs 0.5 s sustained; exit happens on the first tick the candidate goes away.
 void updatePlayerStealth(const Entity& me, bool riding, double now) {
@@ -2542,7 +2561,11 @@ void updatePlayerStealth(const Entity& me, bool riding, double now) {
             why = "crouched";
         } else {
             const float blend = ncall<float>(N_DESIRED_BLEND, "GET_PED_DESIRED_MOVE_BLEND_RATIO", me);
-            if (sp > 0.15f && blend > 0.01f && blend < kStealthBlendLow) {
+            // 0.1.12: moving slowly needs a real motion blend (> 0.01); standing still / crouch-walking in
+            // place (sp <= 0.15) needs a blend above the idle epsilon so still-standing (blend 0) never fires.
+            const bool movingLow = sp > 0.15f && blend > 0.01f;
+            const bool stillLow = sp <= 0.15f && blend > kStealthBlendIdleEps;
+            if ((movingLow || stillLow) && blend < kStealthBlendLow) {
                 candidate = true;
                 why = "slow + low move blend";
                 if (!g_stealthHeurLogged) {
@@ -3394,7 +3417,23 @@ void targetsInfo(void*, char* out, uint32_t cap) {
     nearbyPeds(g_gangRadius, 32, peds);
     for (const Entity& p : peds)
         if (hostileToUs(p)) ++count;
-    snprintf(out, cap, "%d hostile nearby, %d pursuing", count, pursuingCount());
+    const int pursuing = pursuingCount();
+    // 0.1.12: when hostiles are near but nobody is pursuing, say why (first matching reason wins).
+    const char* why = "";
+    char cool[48] = {0};
+    if (count > 0 && pursuing == 0) {
+        int cooling = 0;
+        for (const Memo& m : g_memo)
+            if (g_now < m.until) ++cooling;  // same active-memo test as coolingMemo()
+        if (g_playerStealth) why = " (paused: mirroring stealth)";
+        else if (g_hold) why = " (holding position)";
+        else if (g_stationed) why = " (stationed inside)";
+        else if (cooling > 0) {
+            snprintf(cool, sizeof cool, " (%d cooling down)", cooling);
+            why = cool;
+        } else why = " (no guards free to pursue)";
+    }
+    snprintf(out, cap, "%d hostile nearby, %d pursuing%s", count, pursuing, why);
 }
 void stationInfo(void*, char* out, uint32_t cap) {
     snprintf(out, cap, "%s", g_station == 2 ? "Patrol" : g_station == 1 ? "Wait outside" : "Off");
@@ -3614,7 +3653,9 @@ void buildMenus() {
                    [](void*, int32_t v) { g_gangPoint = std::max(1, std::min(int(v), kMax)); saveSettings(); }, nullptr);
     g_api->add_int(g_ctx, g_targets, "Pursuit Radius", "How far a target may be to start or continue a pursuit.", int(g_gangRadius), 25, 500, 5,
                    "%d m", [](void*, int32_t v) { g_gangRadius = std::max(25.f, std::min(float(v), 500.f)); saveSettings(); }, nullptr);
-    g_api->add_info(g_ctx, g_targets, "Pursuit", "Hostiles nearby and guards pursuing.", targetsInfo, nullptr);
+    g_api->add_info(g_ctx, g_targets, "Pursuit",
+                    "Pursuit status; hostile nearby counts peds in combat with you or your guards, not gang targets.",
+                    targetsInfo, nullptr);
 
     g_api->add_list(g_ctx, g_stationPage, "Mode", "What guards do while you are inside.", kStationOptions, 3, g_station,
                     [](void*, int32_t v) { g_station = std::max(0, std::min(int(v), 2)); saveSettings(); }, nullptr);
@@ -3681,7 +3722,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.11");
+    snprintf(out->version, sizeof out->version, "0.1.12");
     return KEROSENE_OK;
 }
 
@@ -3707,7 +3748,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.11",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.12",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
