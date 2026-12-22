@@ -13,6 +13,28 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
+- **Launcher targeting review fixes (0.5.13-dev, build-validated only, not verified in-game)**: a launcher role is
+  now bounded and reversible. Re-equips are capped at 3 per role assignment (reset only by a confirmed in-hand
+  read), each `ARM_LAUNCHER_EQUIP` result is sequence-stamped so only provably stale items are ignored; a real
+  different weapon hash is accepted as `gunHash` and ends the role. "Launcher in hand" requires the tracker to hold
+  the launcher hash AND the weapon-0 read to answer OK (a tracked rifle no longer passes). AA gunners are not picked
+  while their When Empty state is active or pending (melee bat, resupply in flight) or during a 15 s cooldown after a
+  role ended/failed. When an AA role ends on a living fighter the paced arm queue restores the current-tier loadout
+  (`ARM_RESTORE`) carrying `min(budget, remaining launcher rounds)` over (never a fresh full budget; dry launchers
+  stay with When Empty; a buster who still holds the buster launcher keeps that role). An aircraft that is briefly
+  lost holds its crew for a 10 s grace before release. Pilot (aircraft) and driver (addon car) targets must belong to
+  that run's own `crew[]`, so the player or a bodyguard in a captured vehicle is never targeted. `aaArmJob` reports
+  success only when the explicit-hash tracking succeeded with finite ammo on; a failed `post_job` releases the new
+  gunners. Launcher resupply: a by-hash tracking failure after the untrack retries once on the weapon in hand, then
+  counts failed; 3 failed resupplies end the role and clear the empty state (no infinite untracked walk-back). The
+  vehicle pass is skipped while a fighter's role targets the player (Target, Join A); `catchUpPass` skips AA gunners
+  and empty runners only (not every launcher holder); `prewarmNearSnapshot` skips the truce-area disc when
+  `peds_near_wide` is available; recruits get the same 15 s post-truce reclaim grace as relocation. New war-summary
+  lines: launcher role ends and arm fails, and `ammo: resupply outcomes: queued Q, succeeded S, failed F, died
+  before refill D`. Docs and tooltips corrected: a launcher fighter with no vehicle target keeps normal orders and
+  launchers may still be fired at people on foot (no holster/switch API); only the buster job and the AA crew create
+  launcher roles (a T4 random explosive roll does not).
+
 - **Police truce outside the warzone (0.5.13-dev, build-validated only, not verified in-game)** - `Truce area`
   setting (Warzone only / 100 / 200 / 300 m, default 200 m, snapshotted at war start; effective radius
   `max(live warzone radius, setting)`) with keep/release hysteresis (adopt inside the area, release only beyond

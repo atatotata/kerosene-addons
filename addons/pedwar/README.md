@@ -72,8 +72,10 @@ and safety caps are all menu settings and are saved between sessions.
   one war-start log); Police truce reserves ped slots for its police; Wanted backup works in any formation
   with a partner and does not adopt in Target role; tier upgrades do not refill finite ammo or re-arm fighters running back.
 - **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
-  engage it (an Escalation toggle, on by default). Gunners keep their slot while alive, fire only while the launcher is in hand, and follow the
-  truce rule (no shooting partner aircraft during a police truce).
+  engage it (an Escalation toggle, on by default). Gunners keep their slot while alive and are ordered at the
+  aircraft only while the launcher is in hand (up to 3 re-equip tries, then the role ends and the fighter returns to
+  normal orders). A launcher fighter with no aircraft or vehicle target still fights normal targets and may fire
+  the launcher at people on foot. They follow the truce rule (no shooting partner aircraft during a police truce).
 - **Finite ammo (0.5.5)** - every armed fighter can be given a limited ammo budget (60, 120, 240 or 480 rounds) and
   switches to melee, retreat or resupply at the anchor when empty. See [Finite ammo](#finite-ammo).
 - **Female-only and male-only factions (0.5.5)** - each faction slot can be restricted to female or male models.
@@ -475,21 +477,32 @@ Addons > Ped War
   weapon-0 set, which was skipped whenever the give had not put the launcher in hand yet, is
   gone. **Engaging:** every 3 s each gunner is ordered `ped_fight` onto the live pilot's ped
   handle (the pilot is re-read from the aircraft; the old vehicle-handle fallback always
-  answered `KEROSENE_BAD_HANDLE` because `ped_fight` takes a taskable ped only). The order is
-  only issued while the tracked launcher is the weapon in hand: with finite ammo
-  `ped_ammo_get(ped, 0) == OK` proves the held weapon is that launcher; if another weapon is in
-  hand the gunner is not ordered to fight that pass and a worker re-equip
-  (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) puts the tracked launcher back in
-  hand with no refill. A dry gunner goes through When Empty instead (see
-  [Finite ammo](#finite-ammo)). Whether the rockets hit the aircraft is up to the game. Gunners
-  are unassigned when the aircraft leaves the 300-400 m window (logged once as
-  `air N left the AA range`) and re-assigned only when it is back inside 300 m. Released, dead
-  and erased fighters are dropped from the crew before every re-task, dead gunners are
-  replaced, roles are cleared on a switch, and the pilot is re-read from the aircraft.
-  `updateAircraft` logs one `air N lost` line per aircraft: `lost (shot down)` when AA gunners
-  were assigned and it was destroyed, `lost (destroyed)` otherwise; low-altitude removals are
-  logged separately. Only destroyed aircraft (or dead pilots) count as downed, not ones that
-  fly out of range.
+  answered `KEROSENE_BAD_HANDLE` because `ped_fight` takes a taskable ped only; the pilot target is only a ped
+  that belongs to that aircraft's own `crew[]`). The order is only issued while the tracked launcher is the weapon
+  in hand: with finite ammo the tracker must hold the launcher hash (`ped_ammo_get(ped, launcherHash) == OK`) and
+  the weapon in hand must be that tracked gun (`ped_ammo_get(ped, 0) == OK`) - the weapon-0 read alone also answers
+  OK for a tracked rifle, so it is never trusted by itself. If another weapon is in hand the gunner is not ordered
+  to fight that pass and a worker re-equip (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) puts the tracked
+  launcher back in hand with no refill. Re-equips are bounded: at most 3 attempts per role assignment (reset only
+  by a confirmed in-hand read); after the last one the role ends and the fighter returns to normal orders (see
+  below). The off-hand `ped_fight` on foot targets still has whatever weapon the game leaves in hand, so a launcher
+  may be fired at people on foot when the game keeps it out; there is no API to force the holster. A dry gunner
+  goes through When Empty instead (see [Finite ammo](#finite-ammo)). Whether the rockets hit the aircraft is up to
+  the game. A crew whose aircraft is briefly lost (left the window, pilot read failed, going down) is held for a
+  10 s grace before it is released, so a short gap causes no crew churn and no role ends; after the grace the crew
+  is unassigned (logged once as `air N left the AA range` when the aircraft still exists) and re-assigned only
+  when an aircraft is back inside 300 m. Released, dead and erased fighters are dropped from the crew before every
+  re-task, dead gunners are replaced, roles are cleared on a switch, and the pilot is re-read from the aircraft.
+  When an AA role ends on a living fighter (crew dropped, re-equip attempts exhausted, arm failed, the aircraft
+  stayed lost past the grace) the launcher role is cleared and the normal current-tier loadout is queued through
+  the paced arm queue (`ARM_RESTORE`): the new primary is tracked with `min(budget, remaining launcher rounds)`,
+  so ending a role never hands out a fresh full budget (a dry launcher is left to When Empty, a fighter who was a
+  buster and still holds the buster launcher keeps that role). Ex-gunners are not re-picked for 15 s. Gunners are
+  not picked while their When Empty state is active or pending (melee bat or resupply in flight). `aaArmJob`
+  counts an arm as successful only when the launcher give landed AND the explicit-hash tracking succeeded (finite
+  ammo on); `air N lost` is as before (`lost (shot down)` when AA gunners were assigned and it was destroyed,
+  `lost (destroyed)` otherwise, low-altitude removals separately). Only destroyed aircraft (or dead pilots) count
+  as downed, not ones that fly out of range.
 - **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
   each other's view. Once a second, per faction, a fighter that is alive, on foot, and either has its nearest
   living enemy beyond **Engage range** or has had no HP drop or nearby death for 8 s counts as idle/far.
@@ -688,8 +701,14 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
     with a fresh launcher budget (twelve of the fighter budget, at least 3 rounds). That is the Resupply path
     itself, not a refill: re-assignment and re-arming never re-set a tracked launcher. The worker reports the
     outcome back; the pending flag is cleared either way and the 10 s hold restarts, so a resupply that failed or
-    left the ped untracked is retried after another 10 s. An arm-queue item whose `post_job` fails goes back to the
-    front of the queue instead of being dropped.
+    left the ped untracked is retried after another 10 s. If the launcher give landed but the by-hash tracking
+    failed, the worker first retries on the weapon in hand (the launcher just equipped, verified back to the
+    launcher hash) so the ped is not left untracked; if tracking still fails the role is kept for up to 3 failed
+    resupplies, after which the role ends, the empty state is cleared and the fighter returns to normal orders and
+    a normal loadout. The war summary logs `ammo: resupply outcomes: queued Q, succeeded S, failed F, died before
+    refill D` (D = died in the Resupply empty state before rounds were confirmed again). An arm-queue item whose
+    `post_job` fails goes back to the front of the queue instead of being dropped (`ARM_RESTORE` items are paced
+    with the upgrade batches).
 - Polling: a round robin checks at most 3 fighters per tick with `ped_ammo_get`, never more than once per fighter
   every ~2 s. Any non-OK read (a dead handle, `KEROSENE_UNSUPPORTED` for a ped or weapon that is not tracked, or
   `KEROSENE_BAD_ARG` with nothing in hand) is treated as unknown, never as empty.
@@ -1058,23 +1077,33 @@ Under Finite Ammo the launcher is capped by its explicit hash to the same launch
 (a twelfth of the fighter budget, at least 3 rounds), and the launcher hash is reported back to the fighter. The
 launcher is never re-set on a buster who already has it tracked (no fresh rounds from re-arming).
 
-**Launcher targeting (0.5.13-dev).** A buster whose launcher give landed (confirmed launcher, reported back by the
-arm job; the buster roll alone does not count, and no extra fighters are armed beyond the Vehicle busters share) is
+**Launcher targeting (0.5.13-dev).** Any fighter with a confirmed launcher role (a buster whose launcher give
+landed, reported back by the arm job; the buster roll alone does not count; AA gunners use their own crew path) is
 an anti-vehicle fighter: in `retargetAll` it first looks for the nearest occupied hostile vehicle within 70 m and
 orders `ped_fight` onto the ped inside it - Fighters riding in a vehicle (wanted cops in cars, truce police vehicles,
-moving-war car crews), addon cars currently carrying a crew, and aircraft at or below 45 m (landed or low, pilot as
-target). Hostility uses the truce/holdout-aware `areEnemiesEx`: partner gangs paused by a truce do not shoot each
-other's cars, while truce police and wanted cop vehicles stay valid targets; the player and bodyguards are never in
-the list. With no vehicle target in range it falls back to the normal nearest-enemy targeting at once (it never
-idles waiting for a car), and the wanted-cop buster preference above is unchanged for busters that do not hold a
-launcher. `backupOrderPass` leaves confirmed launcher fighters and dry ones to the vehicle pass and When Empty. Only
-while the tracked launcher is the weapon in hand does it order the vehicle target; otherwise a worker re-equip puts
-the tracked launcher back in hand (no ammo set, no refill). The World API has no vehicle-target combat task, so the
-fighter still targets a ped; whether the game fires the launcher at the vehicle and whether rockets hit is up to the
-game (an exposed shoot-at-entity / vehicle-target task would be a host addition). Ammo: a dry launcher fighter
-follows When Empty like any other gun - Melee strips the launcher and ends the role (bat + normal targets), Retreat
-runs to the anchor, Resupply runs to the anchor and a launcher resupply returns the launcher to a fighter whose
-role is still confirmed.
+moving-war car crews), addon cars currently carrying a crew (the driver must be that car's own `crew[]`), and
+aircraft at or below 45 m (landed or low, the pilot must be that aircraft's own `crew[]`, so the player or a
+bodyguard in a captured vehicle is never targeted). No extra fighters are armed beyond the existing toggles: the
+Vehicle busters share (and a T4 random explosive roll is not a launcher role and gets no vehicle preference) and
+the anti-air crew. Hostility uses the truce/holdout-aware `areEnemiesEx`: partner gangs paused by a truce do not
+shoot each other's cars, while truce police and wanted cop vehicles stay valid targets; the player and bodyguards
+are never in the list. The vehicle pass is skipped while the fighter's role targets the player (Target, Join A).
+With no vehicle target in range it falls back to the normal nearest-enemy targeting at once (it never idles
+waiting for a car), and the wanted-cop buster preference above is unchanged for busters that do not hold a
+launcher. `backupOrderPass` leaves confirmed launcher fighters and dry ones to the vehicle pass and When Empty.
+Only while the tracked launcher is the weapon in hand is it ordered onto the vehicle target (`ped_ammo_get(hash)`
+and `ped_ammo_get(0)` both OK); otherwise a worker re-equip puts the tracked launcher back in hand (no ammo set,
+no refill; at most 3 attempts per role assignment, then the role ends as below). The World API has no
+vehicle-target combat task, so the fighter still targets a ped; whether the game fires the launcher at the vehicle
+and whether rockets hit is up to the game (an exposed shoot-at-entity / vehicle-target task would be a host
+addition). **Launchers may still be fired at people on foot:** there is no holster or weapon-switch API, so with
+no vehicle target the fighter keeps its normal orders and the game decides which weapon it uses. Ammo: a dry
+launcher fighter follows When Empty like any other gun - Melee strips the launcher and ends the role (bat + normal
+targets), Retreat runs to the anchor, Resupply runs to the anchor and a launcher resupply returns the launcher to a
+fighter whose role is still confirmed. When a launcher role ends (re-equip attempts exhausted, tracking failed
+repeatedly, or a Melee bat / other gun really landed) the launcher hash is cleared and, unless the launcher is dry,
+one paced `ARM_RESTORE` item gives the current-tier loadout carrying `min(budget, remaining launcher rounds)`
+over, so a role change never hands out a fresh full budget; the ex-fighter is left out of launcher roles for 15 s.
 **Launcher notes.** When a wanted cop's car disappears or they get out, the next target pick simply treats them as
 ordinary wanted cops (or as a foot target for a launcher fighter with no vehicle in range).
 
@@ -1239,8 +1268,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   R; role kept, retried`; the `aa: faction F assigns N gunners vs air A` line shares the same rate limit and
   `aa: faction F keeps N gunners, now vs air A` logs an aircraft switch without a crew change. The war summary adds
   `pedwar: launchers: assignments N, confirmed N, aircraft orders N, vehicle orders N, foot orders N, re-equip
-  orders N, launcher resupplies N, dry skipped N` (foot orders = passes where a confirmed launcher fighter had no
-  vehicle in range and fell back to normal targeting; dry skipped = dry launcher fighters that went to When Empty).
+  orders N, launcher resupplies N, dry skipped N, role ends N, arm fails N` (foot orders = passes where a
+  confirmed launcher fighter had no vehicle in range and fell back to normal targeting; dry skipped = dry launcher
+  fighters that went to When Empty; role ends = launcher roles ended on a living fighter; arm fails = anti-air arm
+  jobs that reported no tracked launcher). A war with empty fighters also logs `pedwar: ammo: resupply outcomes:
+  queued Q, succeeded S, failed F, died before refill D`.
 - No-weapon fallback (0.5.11-dev, refined 0.5.12-dev): `pedwar: armed: no weapon in hand after <step>; trying
   the T0 give loadout` (or `giving the melee fallback`, or `no ped_give_weapon to fall back on, normal fight
   orders stay`), `pedwar: armed: fighter had no weapon in hand; gave the melee fallback (baseball bat)`,
