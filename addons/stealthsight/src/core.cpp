@@ -3,15 +3,12 @@
 // and logged once; `known=false` on a Look means no effect, never "hidden".
 #include "sight.h"
 
-#define NOMINMAX  // std::min/std::max, not the windows macros
-#include <windows.h>
+#include "native.h"  // guarded natives (windows.h with NOMINMAX, ViceHook SDK)
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
-
-#include "nativecaller.h"  // ViceHook SDK: vh::invoke, nativeExists
 
 // Native ids from third_party/vicehook/inc/natives.h. Do not guess others.
 namespace {
@@ -83,6 +80,8 @@ bool off(uint64_t id) {
     for (int i = 0; i < g_offN; ++i) if (g_off[i] == id) return true;
     return false;
 }
+}  // namespace
+namespace sight::nat {
 bool usable(uint64_t id) { return !off(id) && nativeExists(id) != FALSE; }
 void markOff(uint64_t id, const char* name) {
     if (off(id)) return;
@@ -91,33 +90,15 @@ void markOff(uint64_t id, const char* name) {
     else sight::logf("stealthsight: native %016llX faulted; off for the session", (unsigned long long)id);
 }
 
-template <class R, class... A>
-bool call(uint64_t id, const char* name, R* out, A... a) {
-    if (!usable(id)) return false;
-    __try {
-        *out = vh::invoke<R>(id, a...);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        markOff(id, name);
-        return false;
-    }
-}
-template <class... A>
-bool callVoid(uint64_t id, const char* name, A... a) {
-    if (!usable(id)) return false;
-    __try {
-        vh::invoke<void>(id, a...);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        markOff(id, name);
-        return false;
-    }
-}
-
+}  // namespace sight::nat
+namespace {
+using sight::nat::usable;
+using sight::nat::call;
+using sight::nat::callVoid;
+using sight::nat::toHandle;
+using sight::nat::toEntity;
 using H = KeroHandle;  // KeroHandle is a global type (not in sight::)
 
-H toHandle(const Entity& e) { return H{e.a, e.b}; }
-Entity toEntity(H h) { return Entity{h.a, h.b}; }
 
 bool existsNative(H h) {
     if (!sight::valid(h)) return false;
@@ -408,6 +389,7 @@ int raysThisFrame() { return g_statRays; }
 int dimsActive() { return int(g_dims.size()); }
 
 double now() { return g_now; }
+bool night() { return g_night; }
 
 void begin() {
     g_now = perfNow();  // sub-millisecond clock (C1)

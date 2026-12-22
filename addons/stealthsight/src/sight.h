@@ -2,7 +2,10 @@
 //   core.cpp    natives, sight checks, the ray budget, and the ONLY place that changes a ped's accuracy or fire rate
 //   player.cpp  part 1: peds fighting the player
 //   pairs.cpp   part 2: peds fighting each other
-//   main.cpp    addon entry points, menu, settings, tick order: core::begin, player::tick, pairs::tick, core::end
+//   calm.cpp    part 3: peds that are not fighting anyone notice you less when they can hardly see you
+//   lights.cpp  how brightly lit a spot is at night (lamps.cpp: the lamp models)
+//   native.h    guarded native calls for all of them
+//   main.cpp    entry points, menu, settings, tick order: core::begin, lights, player, pairs, calm, core::end
 // Everything runs on Kerosene's UI fiber. Nothing here may call GET_CURRENT_TARGET_FOR_PED: it crashed the game.
 #pragma once
 #include <cstdint>
@@ -20,6 +23,10 @@ struct Settings {                 // every feature is off by default
     bool  pairsOn = false;        // part 2: the same accuracy change between peds
     bool  fireRate = false;       // also lower the fire rate (no getter: put back to an assumed 100)
     bool  weather = true;         // weather and night shorten sight
+    bool  lights = false;         // lamps, headlights, interiors and muzzle flash undo the night part of that
+    bool  calmOn = false;         // part 3, experimental: calm peds ignore you while they can hardly see you
+    float calmBelow = 0.25f;      // part 3: a sight score under this counts as hardly seen, 0.05..0.9
+    float calmRadius = 40.0f;     // part 3: around the player, metres, 10..80
     float strength = 1.0f;        // 0..1: how much poor sight matters
     float pairsRadius = 60.0f;    // around the player, metres
     int   pairsMax = 12;          // observers handled at once, 1..32
@@ -33,8 +40,9 @@ namespace core {
 struct Look {
     bool   known = false;         // false: not checked yet, or the natives didn't answer. Never treat as hidden.
     bool   blocked = false;       // the game's own line-of-sight check says no
-    float  score = 1.0f;          // 0 hidden .. 1 in full view: cover x distance x weather x night x stance
+    float  score = 1.0f;          // 0 hidden .. 1 in full view: cover x distance x weather x night (night eased by lit)
     float  distance = -1.0f;
+    float  lit = 0.0f;            // how lit the target was, 0..1 (0 by day and with the setting off)
     double at = 0.0;              // when it was measured (now() seconds)
 };
 double now();
@@ -48,6 +56,7 @@ Look look(KeroHandle observer, KeroHandle target);   // the cached answer
 
 bool exists(KeroHandle ped);
 KeroHandle playerPed();
+bool night();                     // the clock says night (the same test the night factor uses)
 // IS_PED_IN_COMBAT(ped, target), guarded. 1 / 0, or -1 when it can't be told. Counts against pairBudget().
 int  fighting(KeroHandle ped, KeroHandle target);
 int  pairBudget();                // fighting() calls part 2 may still make this frame
@@ -62,6 +71,15 @@ void restoreAll();                // now: switched off, shutdown, player died
 
 namespace player { void tick(); void stop(); int count(); }   // count: peds handled now, for the menu
 namespace pairs  { void tick(); void stop(); int count(); }
+namespace calm   { void tick(); void stop(); int count(); }   // stop: give every ped back its own reactions, now
+
+namespace lights {
+void tick();                      // once a frame after core::begin: spreads its scans over frames; idle by day or when off
+void stop();                      // forget everything
+// 0 dark .. 1 fully lit. who stands at pos. Never blocks; no answer counts as 0 (dark). Cheap: core calls it per look.
+float lit(KeroHandle who, KeroVec3 pos);
+int   count();                    // light sources known now, for the menu
+}  // namespace lights
 
 void logf(const char* fmt, ...);
 }  // namespace sight
