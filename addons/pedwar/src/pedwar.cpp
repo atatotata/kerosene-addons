@@ -2282,6 +2282,9 @@ void buildLocalPool(int index, int localIndex, int localTotal, int gangStart) {
     }
     g_plans[index].models = g_localPool[index];
     g_plans[index].modelCount = n;
+    // 0.5.12 review: record the per-war snapshot gender on the plan like applyGenderToPlan does, so the crew
+    // model pick (crewModelKey) reads the snapshot instead of the live Faction gender setting (0 = mixed).
+    g_plans[index].gender = (gender != 0 && n > 0) ? gender : 0;
 }
 
 void buildPlans() {
@@ -3165,21 +3168,28 @@ int carCrewType(int faction) {
 std::atomic<unsigned> g_crewModelSeq{0};  // rotates the pick through the filtered pool (worker jobs share it)
 std::mutex g_crewWarnMutex;
 double g_crewWarnAt[kSideCount] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
+// 0.5.12 review: per-faction "the explicit crew model could not be used this war" cache. Set on the worker when
+// the explicit-model call failed and the category retry then produced a vehicle or crew; later spawns for that
+// faction go straight to the category call. Reset in startWar (and addonInit).
+std::atomic<bool> g_crewModelFailed[kSideCount];
+// Side-index into the [0, kSideCount) crew arrays; anything out of range shares slot 0.
+int crewFactionSlot(int faction) { return (faction >= 0 && faction < kSideCount) ? faction : 0; }
 bool crewWarnDue(int faction) {
-    if (faction < 0 || faction >= kSideCount) faction = 0;
+    const int slot = crewFactionSlot(faction);
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> lock(g_crewWarnMutex);
-    if (now - g_crewWarnAt[faction] < 10.0) return false;
-    g_crewWarnAt[faction] = now;
+    if (now - g_crewWarnAt[slot] < 10.0) return false;
+    g_crewWarnAt[slot] = now;
     return true;
 }
 
-// Plan slot whose gender setting and pool apply to a side index: its own plan, or for the standalone police
-// pseudo-faction (kPoliceFaction, no plan of its own) the war's law plan; -1 when neither exists. Read-only
-// on the worker: plans and gender settings are fixed once startWar has built the plans.
+// Plan slot whose per-war gender snapshot and model pool apply to a side index: its own plan, or for the
+// standalone police pseudo-faction (kPoliceFaction, no plan of its own) the war's law plan; -1 when neither
+// exists. The plans (models, modelCount, gender) are fixed once startWar has built them, so worker jobs can
+// read them.
 int crewPlanSlot(int faction) {
-    if (faction >= 0 && faction < g_planCount) return faction;
-    if (faction == kPoliceFaction) {
+    if (faction >= 0 && faction < g_planCount && faction < kMaxFactions) return faction;
+    if (faction == kPoliceFaction && g_planCount <= kMaxFactions) {
         for (int i = 0; i < g_planCount; ++i)
             if (g_plans[i].type == FT_LAW) return i;
     }
@@ -3193,17 +3203,23 @@ bool genderCrewApi() {
 }
 
 // Crew model key for a faction's vehicle/air/boat crew, or 0 to keep the category call: needs the 1.12
-// spawn_*_crew_model API, a plan slot whose gender setting is Female only or Male only, and a model of that
-// sex in the plan's pool. A faction whose filtered pool came out mixed (applyGenderToPlan already logged its
-// one-time fallback warning) or a pseudo faction with no plan keeps the category models; a gender setting
-// without any usable crew model logs a rate-limited warning and keeps the category call too.
+// spawn_*_crew_model API, a plan slot whose per-war snapshot gender (g_plans[slot].gender, set by
+// applyGenderToPlan for gang/law plans and by buildLocalPool for locals at startWar) is Female only or Male
+// only, and a model of that sex in the plan's pool. The live Faction gender setting is not read here: changing
+// it mid-war takes effect next war. The sex test on the pool names is the one filterModels keeps models with
+// (isFemaleModelName: "_f_" = female), so a filtered pool yields exactly the models filterModels kept. Mixed
+// plans (or a plan whose filtered pool came out empty and fell back to mixed: applyGenderToPlan already logged
+// its one-time warning) and a pseudo faction with no plan keep the category models; a gender setting without
+// any usable crew model logs a rate-limited warning and keeps the category call too; a faction whose explicit
+// crew model already failed this war (g_crewModelFailed) goes straight to the category call.
 uint64_t crewModelKey(int faction) {
     if (!genderCrewApi()) return 0;
+    if (g_crewModelFailed[crewFactionSlot(faction)].load()) return 0;
     const int slot = crewPlanSlot(faction);
-    if (slot < 0 || slot >= kMaxFactions) return 0;
-    const int gender = g_factionGender[slot];
-    if (gender == 0) return 0;  // Mixed: category path stays
+    if (slot < 0 || slot >= g_planCount || slot >= kMaxFactions) return 0;
     const FactionPlan& plan = g_plans[slot];
+    const int gender = plan.gender;  // per-war snapshot: 0 mixed, 1 female only, 2 male only
+    if (gender != 1 && gender != 2) return 0;  // Mixed: category path stays
     const char* pick[kGenderPoolMax];
     int n = 0;
     if (plan.type != FT_ANIMAL && plan.models)
@@ -3222,14 +3238,46 @@ uint64_t crewModelKey(int faction) {
     return modelKey(pick[g_crewModelSeq.fetch_add(1) % unsigned(n)]);
 }
 
-// Worker: spawn a car with crew - the explicit crew model when the faction's gender setting filters its pool
-// (0.5.12), else the category call. Same arguments and return code as spawn_vehicle_crew.
+// 0.5.12 review: is an explicit crew-model failure safe to retry once with the category call? Kerosene's
+// spawn_*_crew_model resolves and loads the crew model before it creates the vehicle: BAD_ARG (unknown vehicle
+// or crew model key, bad arguments) and ERROR (the crew model did not load in 5 s, the vehicle model did not
+// load, or the game made no vehicle) all come back before a vehicle exists and leave out_vehicle at none. Only
+// those two codes, and only when no vehicle handle came back, are retried; a negative crew count after the
+// vehicle was made keeps its vehicle (never spawn a second one), KEROSENE_LIMIT and every other code are
+// returned unchanged.
+bool crewModelFailureRetryable(int32_t rc, const KeroHandle* outVeh) {
+    if (rc != KEROSENE_BAD_ARG && rc != KEROSENE_ERROR) return false;
+    return !outVeh || !handleValid(*outVeh);
+}
+// Worker: the explicit-model call failed and the category retry ran. The failure is cached for the rest of the
+// war when the category call produced a vehicle or crew (rc >= 0): the crew model was the problem, not the
+// vehicle model. When the category call failed too nothing is cached (a vehicle-model or cap problem must not
+// disable the explicit crew model). One rate-limited warning per faction per 10 s; the caller returns the
+// category call's code, so its own failure / cap logs still fire.
+void noteCrewModelFallback(int faction, int32_t rcExplicit, int32_t rcCategory) {
+    if (rcCategory >= 0) g_crewModelFailed[crewFactionSlot(faction)].store(true);
+    if (crewWarnDue(faction))
+        logf(KEROSENE_LOG_WARNING, "crew: faction %d crew model could not be used (rc %d); using the category model",
+             faction, int(rcExplicit));
+}
+
+// Worker: spawn a car with crew - the explicit crew model when the owning faction's per-war plan is Female only
+// or Male only (0.5.12), else the category call; one category retry when the explicit crew model could not be
+// used (see crewModelFailureRetryable). Same arguments and return code as spawn_vehicle_crew.
 int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, int crew,
                              KeroHandle* outVeh, KeroHandle* outPeds, int pedsCap) {
     const uint64_t crewModel = crewModelKey(faction);
-    if (crewModel)
-        return g_api->spawn_vehicle_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh, outPeds,
-                                               int32_t(pedsCap));
+    if (crewModel) {
+        if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
+        const int32_t rc = g_api->spawn_vehicle_crew_model(g_api->context, model, at, heading, crew, crewModel,
+                                                            outVeh, outPeds, int32_t(pedsCap));
+        if (!crewModelFailureRetryable(rc, outVeh)) return rc;
+        if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
+        const int32_t cat = g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type),
+                                                       outVeh, outPeds, uint32_t(pedsCap));
+        noteCrewModelFallback(faction, rc, cat);
+        return cat;
+    }
     return g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type), outVeh, outPeds,
                                      uint32_t(pedsCap));
 }
@@ -3237,9 +3285,17 @@ int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at,
 int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, int crew,
                              KeroHandle* outVeh, KeroHandle* outPeds, int pedsCap) {
     const uint64_t crewModel = crewModelKey(faction);
-    if (crewModel)
-        return g_api->spawn_air_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh, outPeds,
-                                           int32_t(pedsCap));
+    if (crewModel) {
+        if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
+        const int32_t rc = g_api->spawn_air_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh,
+                                                        outPeds, int32_t(pedsCap));
+        if (!crewModelFailureRetryable(rc, outVeh)) return rc;
+        if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
+        const int32_t cat = g_api->spawn_air_crew(g_api->context, model, at, heading, crew,
+                                                   int32_t(crewCategory(type)), outVeh, outPeds, int32_t(pedsCap));
+        noteCrewModelFallback(faction, rc, cat);
+        return cat;
+    }
     return g_api->spawn_air_crew(g_api->context, model, at, heading, crew, int32_t(crewCategory(type)), outVeh,
                                  outPeds, int32_t(pedsCap));
 }
@@ -3247,9 +3303,17 @@ int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at,
 int32_t spawnGenderedBoatCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
                               KeroHandle* outVeh, KeroHandle* outPeds, uint32_t pedsCap) {
     const uint64_t crewModel = crewModelKey(faction);
-    if (crewModel)
-        return g_api->spawn_boat_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh, outPeds,
-                                            pedsCap);
+    if (crewModel) {
+        if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
+        const int32_t rc = g_api->spawn_boat_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh,
+                                                         outPeds, pedsCap);
+        if (!crewModelFailureRetryable(rc, outVeh)) return rc;
+        if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
+        const int32_t cat = g_api->spawn_boat_crew(g_api->context, model, at, heading, crew,
+                                                    uint32_t(crewCategory(type)), outVeh, outPeds, pedsCap);
+        noteCrewModelFallback(faction, rc, cat);
+        return cat;
+    }
     return g_api->spawn_boat_crew(g_api->context, model, at, heading, crew, uint32_t(crewCategory(type)), outVeh,
                                   outPeds, pedsCap);
 }
@@ -6767,6 +6831,8 @@ void startWar() {
     g_busterArmBusy = false;
     g_busterArmJobId = 0;
     g_backupOrderLogAt = -1e9;
+    // 0.5.12 review: every faction tries its explicit (gender-pool) crew model again this war.
+    for (int i = 0; i < kSideCount; ++i) g_crewModelFailed[i].store(false);
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
@@ -8688,16 +8754,21 @@ int adoptWantedPolice(const KeroVec3& at, int want) {
     return adopted;
 }
 
-// UI fiber: read the player's wanted state once per tick into g_wantedSnap (one wanted_state_get call, so the
-// heat look-on-demand inside Kerosene is driven once per frame at most). With wanted_state_get (World API 1.11)
-// every wanted/heat star state counts: the wanted stars (hollow white included, wanted > 0), the law's wanted
-// score (score > 0, which can be above 0 before the stars show: crime reported, suspect unknown) and the red heat
-// stars (heat > 0: solid while the stars are up, hollow as the heat drains). heat == -1 with LOOKING means the
-// records are still being looked for; with UNSUPPORTED heat is not available and wanted/score decide. Older
-// Kerosene (no wanted_state_get, or the call fails): wanted_get() only, no score or heat.
+// UI fiber: read the player's wanted state once per tick into g_wantedSnap. 0.5.12 review: wanted_state_get is
+// only called while this war has Wanted backup armed (g_warWantedBackup: the setting was on and the war
+// qualified). Each wanted_state_get call stamps Kerosene's heat look-on-demand, which starts the background
+// heat searches; a war without Wanted backup must not trigger those, so it reads the plain wanted stars with
+// wanted_get() only (score and heat stay unknown: no state, telemetry prints n/a). With Wanted backup armed and
+// wanted_state_get present (World API 1.11) every wanted/heat star state counts: the wanted stars (hollow
+// white included, wanted > 0), the law's wanted score (score > 0, which can be above 0 before the stars show:
+// crime reported, suspect unknown) and the red heat stars (heat > 0: solid while the stars are up, hollow as
+// the heat drains). heat == -1 with LOOKING means the records are still being looked for; with UNSUPPORTED
+// heat is not available and wanted/score decide. Older Kerosene (no wanted_state_get, or the call fails):
+// wanted_get() only, no score or heat. One call per tick, and wantedPass reads the same snapshot.
 void refreshWantedState() {
     WantedSnapshot s;
-    if (g_api && KEROSENE_API_HAS(g_api, wanted_state_get) && KEROSENE_API_HAS(g_api, wanted_get)) {
+    if (g_warWantedBackup && g_api && KEROSENE_API_HAS(g_api, wanted_state_get) &&
+        KEROSENE_API_HAS(g_api, wanted_get)) {
         KeroWantedStateV1 ws{};
         ws.size = sizeof ws;
         if (g_api->wanted_state_get(g_api->context, &ws) == KEROSENE_OK) {
@@ -9139,8 +9210,9 @@ void recruitPass() {
 void tickWar(double dt) {
     // One road-spawn query per tick across all car jobs; the next frame tops it up.
     g_carRoadBudget.store(1);
-    // 0.5.12: one wanted_state_get per tick on the UI fiber; wantedPass, the keep-wanted-down check and the
-    // telemetry line all read this snapshot (older Kerosene: wanted_get only).
+    // 0.5.12: per-tick wanted snapshot on the UI fiber: wantedPass, the keep-wanted-down check and the telemetry
+    // line all read this snapshot. wanted_state_get runs only while this war has Wanted backup armed; otherwise
+    // only wanted_get() is called (no heat watch is started).
     refreshWantedState();
     g_elapsed += dt;
     g_pollTimer += dt;
@@ -9243,17 +9315,22 @@ void tickWar(double dt) {
         int activeCars = 0;
         for (const CarRun& c : g_cars)
             if (c.state != CAR_EMPTY) ++activeCars;
-        // 0.5.12: wanted stars, law wanted score and heat from the per-tick snapshot (wanted_state_get); heat
-        // prints "look" while the records are being looked for and "n/a" when unsupported or no wanted_state_get.
+        // 0.5.12: wanted stars, law wanted score and heat from the per-tick snapshot. score and heat print "n/a"
+        // when this war has no Wanted backup armed (wanted_get only: no wanted_state_get call), when the API is
+        // missing or the call failed, or for heat when the game build has no heat; heat prints "look" while the
+        // records are being looked for.
         const int wanted = g_wantedSnap.wanted;
-        const int wantedScore = g_wantedSnap.score;
-        char heatText[12];
+        char scoreText[12], heatText[12];
         if (!g_wantedSnap.state || g_wantedSnap.unsupported)
             std::snprintf(heatText, sizeof heatText, "n/a");
         else if (g_wantedSnap.heat < 0)
             std::snprintf(heatText, sizeof heatText, "look");
         else
             std::snprintf(heatText, sizeof heatText, "%d", g_wantedSnap.heat);
+        if (!g_wantedSnap.state)
+            std::snprintf(scoreText, sizeof scoreText, "n/a");
+        else
+            std::snprintf(scoreText, sizeof scoreText, "%d", g_wantedSnap.score);
         // 0.5.6 police truce: active flag, living truce police, holdout fighters alive.
         const int truceOn = g_truceActive ? 1 : 0;
         const int trucePol = trucePoliceAlive();
@@ -9273,19 +9350,19 @@ void tickWar(double dt) {
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
                  "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d ambient %d, "
-                 "backup %d wanted %d score %d heat %s cops %d busters %d, no-gun %d melee %d unarmed %d",
+                 "backup %d wanted %d score %s heat %s cops %d busters %d, no-gun %d melee %d unarmed %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier(), truceOn, trucePol,
-                 truceHold, g_truceAmbient, backupTelOn, wanted, wantedScore, heatText, backupTelCops, backupTelBusters,
+                 truceHold, g_truceAmbient, backupTelOn, wanted, scoreText, heatText, backupTelCops, backupTelBusters,
                  meleeTel + unarmedTel, meleeTel, unarmedTel);
         else
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
                  "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d ambient %d, "
-                 "backup %d wanted %d score %d heat %s cops %d busters %d, no-gun %d melee %d unarmed %d",
+                 "backup %d wanted %d score %s heat %s cops %d busters %d, no-gun %d melee %d unarmed %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, truceOn, trucePol, truceHold,
-                 g_truceAmbient, backupTelOn, wanted, wantedScore, heatText, backupTelCops, backupTelBusters,
+                 g_truceAmbient, backupTelOn, wanted, scoreText, heatText, backupTelCops, backupTelBusters,
                  meleeTel + unarmedTel, meleeTel, unarmedTel);
         for (const AircraftRun& a : g_aircraft)
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
@@ -9941,6 +10018,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_busterArmBusy = false;  // a result still in flight from before is dropped by its stale job id / epoch
     g_busterArmJobId = 0;
     g_backupOrderLogAt = -1e9;
+    for (int i = 0; i < kSideCount; ++i) g_crewModelFailed[i].store(false);
     // 0.5.7 moving war runtime state starts clean; the saved settings are clamped below.
     for (MovingSkirmish& s : g_moving) s = MovingSkirmish{};
     {

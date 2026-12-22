@@ -14,8 +14,10 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 ### Added
 
 - Wanted backup for every wanted/heat star state (0.5.12-dev, user report: backup should also work with the
-  solid red, hollow red and hollow white stars). One `wanted_state_get()` call per tick (World API 1.11; UI
-  fiber, cached in a per-tick snapshot used by the backup pass, the keep-wanted-down check and telemetry)
+  solid red, hollow red and hollow white stars). One `wanted_state_get()` call per tick while this war has Wanted
+  backup armed (World API 1.11; UI fiber, cached in a per-tick snapshot used by the backup pass, the
+  keep-wanted-down check and telemetry; a war without Wanted backup armed never calls `wanted_state_get()` and
+  reads only `wanted_get()`, so Kerosene's heat watch is not started)
   replaces `wanted_get()` as the trigger: the backup holds while `wanted > 0` (hollow white stars included),
   `score > 0` (law wanted score: crime reported, police on the way) or `heat > 0` (solid and hollow red heat
   stars), and adoption runs while that trigger is true instead of only while `wanted > 0`. While the records
@@ -24,18 +26,26 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   without `wanted_state_get` fall back to `wanted_get() > 0` exactly as before. The war-start line adds the
   state source, `backup: wanted state (...)` / `backup: over ... (wanted/heat state cleared ...)` include the
   wanted/score/heat values, and the 5 s telemetry backup part becomes
-  `backup A wanted W score S heat H cops C busters B` (`look` while looking, `n/a` when unsupported or no
-  `wanted_state_get`). Keep wanted down stays suppressed while the backup is armed; the 5 s end delay, the
+  `backup A wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when the war has no Wanted
+  backup armed, when `wanted_state_get` is missing or failed, and `heat` also when unsupported; `look` while
+  looking). Keep wanted down stays suppressed while the backup is armed; the 5 s end delay, the
   6-cop cap, the role rules, partner orders and vehicle busters are unchanged.
 - Gendered vehicle, aircraft and boat crews (0.5.12-dev, user report: vehicle reinforcements did not match the
   faction gender setting). The car wave, moving-war car pairs, aircraft wave, boat transport, parachute drop
   and plane landing spawns now go through World API 1.12 `spawn_vehicle_crew_model` / `spawn_air_crew_model` /
   `spawn_boat_crew_model` when the owning faction's Faction gender setting is Female only or Male only: the
   crew model (driver and passengers together) is picked from that faction's already gender-filtered plan pool
-  and rotated per spawn, and the standalone police side uses the war's law plan pool. Mixed settings keep the
-  category call; a Female only / Male only faction whose pool has no usable crew model logs a rate-limited
-  `crew: ...` warning and keeps the category call; older Kerosene (no `spawn_*_crew_model`) keeps the category
-  call everywhere.
+  and rotated per spawn, using the gender snapshotted for the war (`g_plans[slot].gender`, set at war start; a
+  mid-war Faction gender change takes effect next war) and the same sex test `filterModels` uses, and the
+  standalone police side uses the war's law plan snapshot pool. Mixed settings keep the category call; a Female
+  only / Male only faction whose pool has no usable crew model logs a rate-limited `crew: ...` warning and keeps
+  the category call; older Kerosene (no `spawn_*_crew_model`) keeps the category call everywhere. If an explicit
+  crew-model spawn fails with `BAD_ARG` or `ERROR` and produced no vehicle (for example the crew model did not
+  load in time), that spawn is retried once with the category call; when the category call then succeeds the
+  faction is marked crew-model-failed for the rest of the war (reset in startWar/addonInit) and later spawns go
+  straight to the category call, with a rate-limited `crew: faction F crew model could not be used (rc N); using
+  the category model` warning. `KEROSENE_LIMIT`, a negative crew count with a vehicle present and other codes are
+  never retried. This fallback path is build-validated only.
 - Vendored header re-pinned to `atatotata/Kerosene` `feat/wanted-state` @ `2a71bbc` (World API ABI 1.12,
   minor 12: `wanted_state_get` plus the three `spawn_*_crew_model` calls, superset of the previous 1.9 header).
   Version bumped 0.5.11-dev -> 0.5.12-dev. Validation is static/build only (build `/W4` clean, 3 exports), not
@@ -68,6 +78,20 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   - The no-weapon summary counter counts arm episodes once, not every 10 s re-check; anti-air gunners and
     vehicle busters that fall back to the Heavy set get the same re-verify / T0 / bat fallback (truce and wanted
     cops still never enter the arm queue), and the README wording on that is corrected.
+- 0.5.12-dev combined-review fixes:
+  - `wanted_state_get()` was called every tick frame even when Wanted backup was not armed, starting Kerosene's
+    heat watch in unrelated wars. The per-tick refresh now calls it only while the war has Wanted backup armed
+    (one call per tick, still feeding the 1 Hz backup pass, the keep-wanted-down check and telemetry); otherwise
+    only `wanted_get()` is read and telemetry prints `score n/a` / `heat n/a`. `wanted_clear` suppression is
+    unchanged.
+  - An explicit crew-model spawn failure (for example the crew model not loading) could make every later spawn
+    of that faction fail for the whole war. The crew wrappers now retry once with the category call when a
+    `spawn_*_crew_model` call returns `BAD_ARG` or `ERROR` without producing a vehicle, and cache a per-faction
+    crew-model-failed flag for the rest of the war (reset in startWar and addonInit) when the category retry
+    succeeds; `KEROSENE_LIMIT` and other codes are returned unchanged.
+  - The crew model pick now reads the per-war gender snapshot (`g_plans[slot].gender`, including locals, which
+    did not record their snapshot before) instead of the live Faction gender setting, and keeps the
+    `filterModels` sex test; the standalone police side uses the law plan's snapshot pool.
 
 ## [Unreleased] - 0.5.11-dev
 

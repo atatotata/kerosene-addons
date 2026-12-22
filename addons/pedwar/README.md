@@ -99,7 +99,8 @@ and safety caps are all menu settings and are saved between sessions.
   changes, and raising the host setting raises the limit. Older hosts without the getter fall back to 48.
 - **All-star wanted backup and gendered crews (0.5.12-dev)** - Wanted backup now triggers on every wanted/heat
   star state (hollow white wanted stars, solid red and hollow red heat stars, and the law's wanted score) through
-  World API 1.11 `wanted_state_get()`, falling back to `wanted_get()` on older hosts; and vehicle, aircraft and
+  World API 1.11 `wanted_state_get()`, called only while the backup is armed for the war, falling back to
+  `wanted_get()` on older hosts; and vehicle, aircraft and
   boat crews follow the Faction gender setting (Female only / Male only) through World API 1.12
   `spawn_*_crew_model`. See [Wanted backup](#wanted-backup).
 - **Safety caps and clean-up** - Max total peds (8-512, default 40; the effective cap is min(Max total, host
@@ -871,9 +872,12 @@ older Kerosene.
 suppressed for the whole war (clearing wanted would close the backup window the feature is built around). The menu
 setting itself is untouched and applies again next war.
 
-**How it works (0.5.12-dev: every wanted/heat star state).** Every tick on the UI thread the mod makes one
-`wanted_state_get()` call (World API 1.11) and keeps the result for the second, the keep-wanted-down check and the
-telemetry line. The backup is triggered by any of the game's wanted/heat star states: the wanted stars including
+**How it works (0.5.12-dev: every wanted/heat star state).** While this war has Wanted backup armed, every tick
+on the UI thread the mod makes one `wanted_state_get()` call (World API 1.11) and keeps the result in a per-tick
+snapshot used by the backup pass, the keep-wanted-down check and the telemetry line. A war without Wanted backup
+armed (toggle off, or the war / API did not qualify) never calls `wanted_state_get()`: each call drives Kerosene's
+heat watch, so those wars read only the plain wanted stars with `wanted_get()` and telemetry prints `score n/a`
+and `heat n/a`. The backup is triggered by any of the game's wanted/heat star states: the wanted stars including
 hollow white (`wanted > 0`), the law's wanted score (`score > 0`, which the game can raise while the stars are
 still hollow white or not yet shown - crime reported, suspect not identified) and the red heat stars (`heat > 0`,
 solid while the stars are up and hollow as the heat drains with no current description). While the records for the
@@ -917,8 +921,9 @@ for and `heat unsupported` when the game build has no heat; older Kerosene print
 score/heat)`), `backup: wanted cop died|released (reason)`, `backup: over after T s: wanted/heat state cleared
 (...), ...`, `backup: armed N busters (...)`, rate-limited `backup: ...` warnings (including the `backup: orders N
 this pass ...` line, at most every 10 s); the 5 s telemetry line adds
-`backup A wanted W score S heat H cops C busters B` (`heat` prints `look` while the records are being looked for
-and `n/a` when unsupported or no `wanted_state_get`) and the war-end summary adds `wanted backup: starts S, active
+`backup A wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when this war has no Wanted
+backup armed, when `wanted_state_get` is missing or failed, and `heat` also when the game build has no heat; `heat`
+prints `look` while the records are being looked for) and the war-end summary adds `wanted backup: starts S, active
 T s, cops adopted A, killed K, released R, buster orders N` when the war started with it armed.
 
 Limitations: the launcher and frag hashes are whatever Kerosene accepts - a rejected hash is blacklisted and the
@@ -1028,12 +1033,17 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   cops (...)`, `backup: wanted state (wanted W, score S, heat H look|unsupported): ...`,
   `backup: wanted cop died|released (reason)`, `backup: over after T s: wanted/heat state cleared (...), ...`,
   `backup: armed N busters (...)` and rate-limited `backup: ...` warnings. The 5 s telemetry line adds `backup A
-  wanted W score S heat H cops C busters B` (`heat` prints `look` while the records are being looked for and
-  `n/a` when unsupported or no `wanted_state_get`); the war-end summary adds `wanted backup: starts S, active T s,
-  cops adopted A, killed K, released R, buster orders N` when the war started with it armed.
+  wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when this war has no Wanted backup
+  armed or `wanted_state_get` is unavailable, `heat` prints `look` while the records are being looked for);
+  `wanted_state_get` is not called at all while Wanted backup is not armed for the war. The war-end summary adds
+  `wanted backup: starts S, active T s, cops adopted A, killed K, released R, buster orders N` when the war
+  started with it armed.
 - Crew models (0.5.12-dev): a rate-limited `pedwar: crew: faction F is <gender> but its model pool has no usable
   crew model; the crew keeps the category model` warning when a gender-restricted faction has no crew model for
-  its pool and falls back to the category call.
+  its pool and falls back to the category call; and a rate-limited `pedwar: crew: faction F crew model could not be
+  used (rc N); using the category model` warning when the explicit crew-model spawn call failed (for example the
+  crew model did not load) and that spawn was retried once with the category call - after that the faction uses
+  the category call for the rest of the war.
 - Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
   `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
   rejection tally per war from the first scan that finds any ped (it includes `law left for truce N`), and at most
@@ -1086,9 +1096,14 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   calls) the crew model comes from a world category, so crews are the game's law/gang/ambient models for the
   faction type rather than the exact faction ped list used on foot. Since 0.5.12-dev a Female only / Male only
   faction spawns its vehicle, aircraft and boat crews with one model of that sex from its own filtered pool
-  (driver and passengers together), so every crew member can share the same model. A faction whose filtered pool
+  (driver and passengers together), so every crew member can share the same model. The gender used is the one
+  snapshotted for the war (changing Faction gender mid-war takes effect next war). A faction whose filtered pool
   has no usable crew model (for example the standalone police side when the war has no law plan) logs a
-  rate-limited `crew: ...` warning and keeps the category models.
+  rate-limited `crew: ...` warning and keeps the category models. If the explicit crew-model spawn call itself
+  fails without producing a vehicle (for example the crew model did not load in time), that spawn is retried once
+  with the category call; if the category call then succeeds, the faction stays on the category models for the
+  rest of the war (logged once per 10 s) and tries its explicit crew model again next war. Cap and other
+  non-model errors are not retried. This failure path is build-validated only, not reproduced in-game.
 - **Gender-restricted factions:** Female only / Male only (Factions page) filters each faction's pool by
   sex: gangs draw on their `g_f_m_*`/`g_m_*` models (Italian Mafia has no female flavour model in the catalogue,
   so its female pool is the generic female gang set), police on `s_f_x_*_policeambient_00`/`s_m_x_*` variants,
