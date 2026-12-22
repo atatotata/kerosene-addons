@@ -104,7 +104,8 @@ bool forwardH(H h, KeroVec3& out) {
 }
 
 // ---- worldGetAll: ViceHook pool reader, checked once and guarded by SEH ----
-bool worldOff_ = false;       // unavailable or faulted: lamps and headlights stay off for the session (logged once)
+bool worldOff_ = false;       // faulted: lamps and headlights stay off for the session (logged once)
+uint64_t dbgKey_ = 0;         // last model key that was not a lamp, for the debug line
 bool worldWaitLogged_ = false; // "worldGetAll not available (yet)" has been logged once
 bool objPoolLogged_ = false;  // "object pool larger than the buffer" has been logged once
 bool vehPoolLogged_ = false;  // "vehicle pool larger than the buffer" has been logged once
@@ -124,16 +125,13 @@ int worldAll(int kind, Entity* out, int cap) {
     if (worldOff_) return -1;
     const int n = worldAllSeh(kind, out, cap);
     if (n >= 0) return n;
-    if (n == -10) {   // ViceHook answers 0 until it has searched the game, so ask again later
+    if (n != -11) {   // not ready (ViceHook answers 0 until it has searched the game) or not supported: ask again later
         if (!worldWaitLogged_) logf("stealthsight: lights: worldGetAll not available (yet); no lamps or headlights until it is");
         worldWaitLogged_ = true;
         return -1;
     }
     worldOff_ = true;
-    if (n == -11)
-        logf("stealthsight: lights: worldGetAll faulted; lamps and headlights off for the session");
-    else
-        logf("stealthsight: lights: worldGetAll(%d) reported no support; lamps and headlights off", kind);
+    logf("stealthsight: lights: worldGetAll faulted; lamps and headlights off for the session");
     return -1;
 }
 
@@ -270,7 +268,7 @@ void lampsStep(double now) {
     if (worldOff_) return;
     if (!objPassOpen_ && now >= objNextAt_) {
         const int n = worldAll(VH_WORLD_OBJECTS, objSnap_, kObjBufCap);
-        if (n < 0) { dropWorldLists(); objNextAt_ = now + kWorldRetry; return; }
+        if (n < 0) { if (worldOff_) dropWorldLists(); objNextAt_ = now + kWorldRetry; return; }
         objPool_ = n;
         objSnapN_ = n > kObjBufCap ? kObjBufCap : n;
         objCursor_ = 0;
@@ -313,7 +311,7 @@ void lampsStep(double now) {
         if (!nat::call<uint64_t>(kModel, "GET_ENTITY_MODEL", &key, toEntity(h))) continue;   // no answer: retry next pass
         const Lamp* lm = findLamp(key);
         if (!lm) {
-            c.h = h; c.checkedAt = now;
+            c.h = h; c.checkedAt = now; dbgKey_ = key;
             if (LampLit* old = findLampLit(h)) removeLamp(old);   // was a lamp; this handle is not one now
             continue;
         }
@@ -362,7 +360,7 @@ void carsStep(double now) {
     if (worldOff_) return;
     if (!vehPassOpen_ && now >= vehNextAt_) {
         const int n = worldAll(VH_WORLD_VEHICLES, vehSnap_, kCarBufCap);
-        if (n < 0) { dropWorldLists(); vehNextAt_ = now + kWorldRetry; return; }
+        if (n < 0) { if (worldOff_) dropWorldLists(); vehNextAt_ = now + kWorldRetry; return; }
         vehPool_ = n;
         vehSnapN_ = n > kCarBufCap ? kCarBufCap : n;
         vehCursor_ = 0;
@@ -562,9 +560,9 @@ void debugStep(double now, double tickMs) {
     if (lastPlayerLit_ < 0.f) std::snprintf(pbuf, sizeof pbuf, "n/a (not asked yet)");
     else std::snprintf(pbuf, sizeof pbuf, "%.2f (%s)", double(lastPlayerLit_), srcName(lastPlayerSrc_));
     const double avg = dbgTicks_ > 0 ? dbgTickSum_ / double(dbgTicks_) : 0.0;
-    logf("stealthsight: lights: obj pool %d snap %d/%d, veh pool %d snap %d/%d, objs %lld cached %lld, "
+    logf("stealthsight: lights: obj pool %d snap %d/%d, veh pool %d snap %d/%d, objs %lld cached %lld, last key %016llX, "
          "lamps %d on of %d, cars %d, recent %d, tick avg %.3f ms worst %.3f ms (%lld), player lit %s",
-         objPool_, objSnapN_, kObjBufCap, vehPool_, vehSnapN_, kCarBufCap, dbgObjsWin_, dbgHitsWin_,
+         objPool_, objSnapN_, kObjBufCap, vehPool_, vehSnapN_, kCarBufCap, dbgObjsWin_, dbgHitsWin_, (unsigned long long)dbgKey_,
          on, lampN_, carN_, recentN_, avg, dbgTickMax_, dbgTicks_, pbuf);
 
     dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;

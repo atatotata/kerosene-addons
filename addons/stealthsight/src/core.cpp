@@ -359,12 +359,12 @@ bool writeAcc(H ped, int v) { return callVoid(kSetAcc, "SET_PED_ACCURACY", toEnt
 bool writeRate(H ped, int v) { return callVoid(kSetRate, "SET_PED_SHOOT_RATE", toEntity(ped), v); }
 
 // Restore one ped: put back the original accuracy only if the current value is still what we wrote (someone else
-// owns it now otherwise: leave it alone), and put the fire rate back to the assumed default only if we changed it.
+// owns it now otherwise: leave it alone) or can not be read (then it is most likely still ours), and put the fire rate back to the assumed default only if we changed it.
 void restoreDim(DimEntry& d) {
     if (!sight::valid(d.ped) || !existsNative(d.ped)) return;  // never write to a gone ped
     if (d.original >= 0 && d.written >= 0) {
         int cur = -1;
-        if (readAcc(d.ped, cur) && cur == d.written) writeAcc(d.ped, d.original);
+        if (!readAcc(d.ped, cur) || cur == d.written) writeAcc(d.ped, d.original);
     }
     if (d.rateOn) writeRate(d.ped, kRateDefault);
 }

@@ -49,7 +49,8 @@ constexpr int    kHoldLooks        = 2;     // different qualifying looks needed
 constexpr double kFireRelease      = 3.0;   // player fired within this many seconds: release
 constexpr double kNoHoldAfter      = 5.0;   // after firing or wanted: no new holds for this long
 constexpr float  kNearbyCombatDist = 25.f;  // another ped in combat within this of a held ped releases it, metres
-constexpr int    kReleaseTries     = 3;     // release attempts before giving up and logging it
+constexpr int    kReleaseTries     = 3;     // tries at once when there is no later frame to retry in (setting off, shutdown)
+constexpr int    kReleaseFrames    = 600;   // otherwise one try a frame, this many (~10 s): past that someone else keeps setting the flag
 constexpr double kSummaryEvery     = 30.0;  // seconds between debug summary lines
 
 // Release reasons (logs and the 30 s summary's holds by release reason).
@@ -210,12 +211,15 @@ void goneDrop(Held& d, double t) {   // ped despawned while held: nothing left t
     d.rel = kRelGone;
     finishRelease(d, t, "despawned");
 }
-void giveUp(Held& d, double t) {     // retries spent: always logged, not only with debug
+// Only when trying again can not help: the setter is off for the session, or every retry is spent. Always logged.
+void giveUp(Held& d, double t) {
     ++relWin_[int(kRelGiveUp)];
     logf("[calm] release FAILED %llx:%llx reason=%s held=%.2fs tries=%d; gave up, flag left as it was",
          ua(d.h), ub(d.h), kRelNames[int(d.rel)], t - d.heldAt, d.tries);
     d = Held{};
 }
+
+bool releaseSpent(const Held& d) { return d.tries >= kReleaseFrames || !nat::usable(kSetBlock); }
 
 enum class Step { Done, Retry };
 
@@ -257,19 +261,20 @@ Step tryRelease(Held& d, double t) {
     return Step::Done;
 }
 
-// Release everybody now, retries included (setting off, stop, player dead/changed/gone, player in a vehicle).
-void releaseEveryone(Rel why) {
+// Release everybody now (setting off, stop, player dead/changed/gone, player in a vehicle). LAST: no later frame will
+// retry, so spend the tries here; otherwise a ped that is not confirmed released keeps its record for the next frame.
+void releaseEveryone(Rel why, bool last) {
     const double t = core::now();
     for (int i = 0; i < kHeldCap; ++i) {
         Held& d = held_[i];
         if (!d.active) continue;
         if (!d.releasing) { d.releasing = true; d.rel = why; d.tries = 0; }
         bool done = false;
-        while (!done && d.tries < kReleaseTries) {
+        for (int n = last ? kReleaseTries : 1; !done && n > 0; --n) {
             if (tryRelease(d, t) == Step::Done) done = true;
             else ++d.tries;
         }
-        if (!done) giveUp(d, t);
+        if (!done && (last || releaseSpent(d))) giveUp(d, t);
     }
 }
 
@@ -335,7 +340,7 @@ void heldStep(double t, H pl, bool firedRelease, bool wantedRelease) {
         }
         if (tryRelease(d, t) == Step::Done) continue;
         ++d.tries;
-        if (d.tries >= kReleaseTries) giveUp(d, t);
+        if (releaseSpent(d)) giveUp(d, t);
     }
 }
 
@@ -498,28 +503,28 @@ void summaryStep(double t) {
 
 void tick() {
     if (!g_set.calmOn) {
-        if (on_) { releaseEveryone(kRelOff); clearState(); }   // one-time release, then return at once
+        if (on_) { releaseEveryone(kRelOff, true); clearState(); }   // one-time release, then return at once
         return;
     }
     if (!usableApi()) {
-        if (on_) { releaseEveryone(kRelOff); clearState(); }   // a needed API field is missing: stay idle
+        if (on_) { releaseEveryone(kRelOff, true); clearState(); }   // a needed API field is missing: stay idle
         return;
     }
     on_ = true;
     const double t = core::now();
     const H pl = core::playerPed();
-    if (!valid(pl)) { releaseEveryone(kRelPlayerGone); clearTracking(); return; }
+    if (!valid(pl)) { releaseEveryone(kRelPlayerGone, false); clearTracking(); return; }
 
     if (!same(pl, pl_)) {
-        if (valid(pl_)) releaseEveryone(kRelPlayerChanged);
+        if (valid(pl_)) releaseEveryone(kRelPlayerChanged, false);
         clearTracking();
         pl_ = pl;
         lastShotAt_ = -1e9; lastWantedAt_ = -1e9;
     }
     KeroPedInfoV1 pinfo{};
-    if (!pedInfoOf(pl, pinfo)) { releaseEveryone(kRelPlayerUnknown); clearTracking(); return; }
-    if (!pinfo.alive) { releaseEveryone(kRelPlayerDead); clearTracking(); return; }
-    if (pinfo.in_vehicle) { releaseEveryone(kRelPlayerVehicle); clearTracking(); return; }
+    if (!pedInfoOf(pl, pinfo)) { releaseEveryone(kRelPlayerUnknown, false); clearTracking(); return; }
+    if (!pinfo.alive) { releaseEveryone(kRelPlayerDead, false); clearTracking(); return; }
+    if (pinfo.in_vehicle) { releaseEveryone(kRelPlayerVehicle, false); clearTracking(); return; }
 
     // IS_PED_SHOOTING is true only for the instant of a shot, so it is sampled every frame. An unanswered
     // read counts as firing: never hold anyone while you might be shooting.
@@ -542,7 +547,7 @@ void tick() {
 }
 
 void stop() {
-    releaseEveryone(kRelStop);
+    releaseEveryone(kRelStop, true);
     clearState();
 }
 
