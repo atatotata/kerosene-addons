@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0 — Lights at night and calm peds
+
+Not tested in the game yet: this build has only been compiled, not run.
+
+- New "Calm peds" section, off by default. A calm ped (one that is not fighting anyone) that can hardly see
+  you ignores you while it is near you. How little it must see you is set by "Hardly seen below" (a sight
+  score under 0.25 by default; 0.05 to 0.9). Only calm peds within "Calm radius" of you are affected (40 m by
+  default; 10 to 80). While such a ped ignores you, it also ignores other things around it; that is a known
+  side effect of how it works and it is untested. This is experimental.
+- New "Lights at night" toggle under General, off by default and needing "Weather and night" on. At night,
+  when a target is near lamps, near headlights, indoors or has just fired, the target counts as lit and the
+  night part of the sight score is eased toward no penalty. It never makes sight better than in daylight,
+  weather still applies in full, and no other aim penalty was floored, capped or softened. With it off the
+  scores are exactly what they were in 0.1.1. It is an estimate only: lamp state and headlights are assumed
+  on, and no game function reads the actual light level. Lamp models, radii and thresholds are untested
+  guesses named in `src/lamps.cpp` and `src/lights.cpp`.
+- Both halves are hooked in: the tick order is core, lights, player, pairs, calm, core. When only calm peds
+  is on, the sight checks and their ray budget still run. Turning every feature off releases held calm peds
+  and forgets the light sources; the same happens when the player dies and on addon shutdown. "Turn Everything
+  Off" also switches the calm peds toggle off in the menu.
+- Menu: new "Calm peds" section with the toggle and two sliders, and "Lights at night" under General. Every
+  existing label, default and saved setting is unchanged. The calm radius slider is called "Calm radius" so
+  it cannot collide with the pairs "Radius" setting.
+- Status row and the 60 second summary now report calm peds held and light sources known. With the debug log
+  on, the 5 second core debug line also shows the average light level of the looks scored since the last line.
+- Calm peds and the light estimate have not been probed against the game yet. All timings and thresholds are
+  untested guesses.
+
 ## 0.1.1 — searches last, peds need a moment to react, no instant re-search
 
 Not tested in the game yet: this build has only been compiled, not run. It follows up on a live 0.1.0
@@ -34,6 +62,13 @@ session log.
 - No accuracy or aim penalty was capped, floored or softened, no menu entry or default changed, and
   peds fighting each other (part 2) is untouched. All 0.1.1 timings are named, untested guesses in
   `src/player.cpp`.
+
+### Review fixes
+
+- A glimpse moves the search to the new spot: if a searching ped sees you again for a moment and then loses
+  you, the walk and the look-around move to the newest last place it saw you instead of the older one.
+- A ped does not give up while it sees you: giving up and changing look-around steps wait until it has lost
+  you again.
 
 ## 0.1.0 — initial build (untested)
 

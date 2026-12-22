@@ -153,6 +153,8 @@ int    g_pairLeft = 0;     // fighting() calls pairs may still make this frame (
 int    g_frameLos = 0;     // game LOS calls made this frame
 int    g_statRays = 0;     // rays cast this frame (for the summary in main)
 int    g_statQueries = 0;  // queue entries answered this frame
+float  g_statLit = 0.f;    // sum of Look.lit over the looks scored this frame (debug average only)
+int    g_statLooks = 0;    // looks scored this frame (debug average only)
 uint32_t g_wxPrev = 0, g_wxNext = 0;  // current weather hashes (0 = unknown: factor 1)
 int    g_hour = -1;
 bool   g_night = false;
@@ -284,11 +286,21 @@ sight::core::Look measure(H observer, H target) {
     const float frac = seeing > 0.f ? lk.distance / seeing : 1.f;
     const float t = clampf((frac - kDistNear) / (kDistFar - kDistNear), 0.f, 1.f);
     const float distF = 1.f - smooth01(t) * (1.f - kDistFloor);
-    float score = cover * distF * weatherFactor() * nightFactor();
+    // Lights at night: light only eases the night part of the score toward 1. Weather stays in full, and no other
+    // floor or cap changes. By day, with Weather and night off, or with Lights at night off, lit stays 0 and the
+    // score is exactly the same as without this option.
+    float nightF = nightFactor();
+    if (sight::g_set.lights && sight::g_set.weather && g_night) {
+        lk.lit = clampf(sight::lights::lit(target, tp), 0.f, 1.f);
+        nightF = kNightFactor + (1.f - kNightFactor) * lk.lit;  // lit 0: kNightFactor, lit 1: 1
+    }
+    float score = cover * distF * weatherFactor() * nightF;
     if (score < kScoreFloor) score = kScoreFloor;
     if (score > 1.f) score = 1.f;
     lk.score = score;
     lk.blocked = false;
+    g_statLit += lk.lit;
+    ++g_statLooks;
     return lk;
 }
 
@@ -398,6 +410,8 @@ void begin() {
     g_rayBudget = kFrameRays;
     g_statRays = 0;
     g_statQueries = 0;
+    g_statLit = 0.f;
+    g_statLooks = 0;
     // Cached once a frame so fighting() against the player is free (P4); refreshed here, the first thing each frame.
     g_playerCache = playerPed();
     refreshWx();
@@ -499,15 +513,21 @@ void end() {
     }
     // Debug: one line every 5 s with running totals, never one per frame (C7).
     static double dbgAt = -1e9;
-    static long long dbgRays = 0, dbgQueries = 0;
+    static long long dbgRays = 0, dbgQueries = 0, dbgLooks = 0;
+    static double dbgLit = 0.0;
     dbgRays += g_statRays;
     dbgQueries += g_statQueries;
+    dbgLit += double(g_statLit);
+    dbgLooks += g_statLooks;
     if (sight::g_set.debug && (g_now - dbgAt) >= 5.0) {
         dbgAt = g_now;
-        sight::logf("stealthsight: core end: queue %d, queries %lld, rays %lld, cache %d, dims %d, weather %08X/%08X x%.2f, hour %d",
-                    int(g_queue.size()), dbgQueries, dbgRays, int(g_cache.size()), int(g_dims.size()), g_wxPrev, g_wxNext, double(weatherFactor()), g_hour);
+        const double litAvg = dbgLooks ? dbgLit / double(dbgLooks) : 0.0;  // cheap running mean over scored looks
+        sight::logf("stealthsight: core end: queue %d, queries %lld, rays %lld, cache %d, dims %d, weather %08X/%08X x%.2f, hour %d, lit avg %.2f",
+                    int(g_queue.size()), dbgQueries, dbgRays, int(g_cache.size()), int(g_dims.size()), g_wxPrev, g_wxNext, double(weatherFactor()), g_hour, litAvg);
         dbgQueries = 0;
         dbgRays = 0;
+        dbgLit = 0.0;
+        dbgLooks = 0;
     }
 }
 
