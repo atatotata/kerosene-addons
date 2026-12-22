@@ -11783,7 +11783,7 @@ void buildMenus() {
             g_api->add_info(ctx, g_combatMenu, "Finite Ammo", "Needs Kerosene with ped_ammo_set (ABI 1.3).",
                             ammoInfoText, nullptr);
         saveItem(g_api->add_list(ctx, g_combatMenu, "Ammo per Fighter",
-                                 "Rounds each fighter starts a war with (tier weapons use the same budget; explosive launchers a twelfth (at least 3). Takes effect next war.",
+                                 "Rounds each fighter starts a war with (tier weapons use the same budget; explosive launchers a twelfth (at least 3)). Takes effect next war.",
                                  kAmmoBudgetOptions, 4, g_ammoBudgetIdx, onAmmoBudget, nullptr));
         saveItem(g_api->add_list(ctx, g_combatMenu, "When Empty",
                                  "Melee: the empty gun is stripped and the fighter gets a bat. Retreat: run back to "
