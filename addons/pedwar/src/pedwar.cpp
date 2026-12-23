@@ -9256,6 +9256,8 @@ int clearFighterTasksOnly(const Fighter& f) {
 }
 int clearFighterTasks(const Fighter& f, bool playerAlive) {
     if (!g_api || f.inVehicle || !handleValid(f.h)) return CLEAR_RESULT_FAILED;
+    // Never on police (law-type factions, truce police, wanted cops) or animals (0.5.13 ABI 1.15 rule).
+    if (f.truceCop || f.wantedCop || isLawTypeFaction(f.faction) || f.animal) return CLEAR_RESULT_FAILED;
     if (playerAlive && hasForgetPlayerApi()) {
         const int32_t rc = g_api->ped_forget_player(g_api->context, f.h);
         if (rc == KEROSENE_OK) {
