@@ -9358,12 +9358,19 @@ void refreshPlayerHandle() {
 // open ONE 15 s window in which the hostile-to-player correction does not interfere; the flag is sticky, so no
 // second window is ever opened. The fighter is not ordered to attack; his side and relations are unchanged, and the
 // wanted alliance disables the window (the player shooting an ally is still corrected at once).
-bool retaliationWindowHolds(Fighter& f, int hurt, bool countThisHold) {
+// 0.5.13 ABI 1.15 fix: hurtByPlayerLast is updated HERE, once, after the 0 -> 1 comparison (it used to be written
+// before this call, so was == now and the window could never open). Called on every hostile detection with a hurt
+// answer, busy or in the alliance included, with allowWindow false there: a hit first seen while busy or during
+// the alliance is recorded in hurtByPlayerLast, so the same stale sticky flag can never open a window later; a
+// fresh 0 -> 1 after ped_forget_player cleared the record may open the one window if none was used yet
+// (retaliationUntil == 0.0). A first-ever read of 1 (hurtByPlayerLast == -1) counts as that 0 -> 1 edge: he was
+// shot before he was first detected, which is the normal case since the flag is only read on a detection.
+bool retaliationWindowHolds(Fighter& f, int hurt, bool allowWindow, bool countThisHold) {
     if (!g_retaliationEnabled || hurt < 0) return false;
     const bool now = hurt == 1;
     const bool was = f.hurtByPlayerLast == 1;
-    f.hurtByPlayerLast = hurt;
-    if (now && !was && f.retaliationUntil == 0.0) {
+    f.hurtByPlayerLast = hurt;  // the only update site
+    if (allowWindow && now && !was && f.retaliationUntil == 0.0) {
         f.retaliationUntil = g_elapsed + kRetaliationWindowS;
         ++g_retaliationWindows;
         if (ammoWarnDue(AMMO_WARN_FIGHTS))
@@ -9372,7 +9379,7 @@ bool retaliationWindowHolds(Fighter& f, int hurt, bool countThisHold) {
     }
     // The window rests on retaliationUntil alone (set once when retaliationUntil == 0.0), so a host that forgets
     // the player's damage record (flag back to 0) does not reopen it or end it early; only the timer does.
-    if (f.retaliationUntil > 0.0 && g_elapsed < f.retaliationUntil) {
+    if (allowWindow && f.retaliationUntil > 0.0 && g_elapsed < f.retaliationUntil) {
         if (countThisHold) ++g_retaliationHeld;
         return true;
     }
@@ -9458,7 +9465,10 @@ void hostilePlayerPass() {
             f.hurtCounted = true;
             ++g_hostileHurt;
         }
-        if (hurt >= 0) f.hurtByPlayerLast = hurt;
+        // hurtByPlayerLast is updated inside retaliationWindowHolds below (one place, after the 0 -> 1 comparison),
+        // with allowWindow false for a busy fighter or during the wanted alliance (recorded, no window).
+        const bool windowAllowed = !g_wantedAllyActive && !busy;
+        const bool windowHeld = retaliationWindowHolds(f, hurt, windowAllowed, true);
         // Every detection (busy, window, correction) waits at least 4 s before this fighter is probed again, so the
         // counts stay comparable with logs from builds that had a fixed 4 s cooldown.
         f.playerFixUntil = g_elapsed + kHostileProbeCooldownS;
@@ -9478,7 +9488,7 @@ void hostilePlayerPass() {
             continue;
         }
         // No window while the wanted alliance is active, or for busy fighters (handled above).
-        if (!g_wantedAllyActive && retaliationWindowHolds(f, hurt, true)) {
+        if (windowHeld) {
             if (g_elapsed - g_hostileBusyLogAt >= 10.0) {
                 g_hostileBusyLogAt = g_elapsed;
                 logf(KEROSENE_LOG_INFO,
