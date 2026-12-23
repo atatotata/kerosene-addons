@@ -590,6 +590,59 @@ Addons > Ped War
     that were on the player. Each ABI 1.15 call is gated: without it the addon falls back (old scan, two-way
     relation, no task clear, no hurt probe) and logs the missing set once per war.
 
+## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
+
+Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). It is a small
+standalone encounter (not a Role and not a fourth war faction): when ambient law enforcement surrounds you in a
+standoff/pre-engagement position - with any wanted level or none - you call local NPCs who fight that law
+enforcement. The aim is assistance for the player character, not a police faction.
+
+- **Trigger**: menu action **Call local allies** / **Stop ally assist** on the Ally assist page, or the rebindable
+  hotkey registered as *Call local allies* (default **F9**, Settings > Hotkeys > Addon Hotkeys; pressing it while
+  an encounter runs stops it). Optional **Auto-offer** (off by default) shows a corner note when the heuristic
+  holds; it never spawns on its own. One encounter at a time; after it ends there is a 30 s cooldown. A call is
+  refused (noted/logged) while a police truce runs, while a wanted backup episode is handling the police, while
+  moving war is rolling, or when the addon is not live.
+- **Auto-offer heuristic** (no interior or aiming signal exists in the device API): 1 Hz `peds_near_wide` scan
+  (fallback `peds_near`) within 70 m of the player for ambient law peds (`isLawPed`: COP/LAW/SWAT/Military/
+  Security, never ours, never PLAYER/BODYGUARD). Offer when at least 3 are found, they occupy at least 3 of 4
+  quadrants, mean distance 8-60 m, none closer than 4 m, and at most a quarter of the first 6 checked already
+  report `ped_targets_player` (pre-engagement); held for 4 consecutive 1 s samples. A passing convoy is unlikely
+  to cover 3 quadrants steadily; this is still a heuristic (see Limits).
+- **Allies**: 3 / 5 / 7 (default 5) from the plan's gang model pools (first non-law plan; `buildPlans()` runs
+  first when no war has built them). Staged 1+1+1 / 2+2+1 / 2+2+3 every 1.5 s, spawned at 16 m from the player on
+  the side away from the law centroid (lateral +-5 m) through the existing placement spawn, arm queue, combat
+  preset, accuracy, blip and finite-ammo path; no launchers in this first version. Finite ammo follows the
+  war's snapshot during a war, or the Finite Ammo setting as an ally snapshot standalone (no When Empty pass
+  standalone: a dry stand-alone ally simply keeps fighting). The spawn job is the existing room-limited spawn
+  (ped cap and existing reserves still apply; whatever fits spawns, a shortfall is logged).
+- **Own side**: `pedwar_ally` created lazily with `side_create`; player relation `KEROSENE_REL_COMPANION` with the
+  player's direction NEUTRAL through `player_side_relation_ex` when present (fallback `player_side_relation`, two
+  way); `HATE` to the police pseudo side and every law war-faction side, NEUTRAL to gangs, locals and holdouts.
+  Reset to NEUTRAL on encounter end and addon shutdown. Allied fighters are flagged so the war passes never
+  adopt, release, reclaim, upgrade, arm as AA gunners, buster-order, pursue, push, probe or re-target them, and
+  their deaths do not count as war deaths. Ambient law peds are never adopted or owned.
+- **Targeting**: 1 Hz scan of ambient law peds within 70 m of the player (same filter) and a direct
+  `ped_fight(ped, targetPed)` onto the nearest one every 3 s (the host task needs only a live taskable target).
+  Targets are only ambient law peds: never the player, allies or civilians, never wanted-backup cops. If the
+  player is wanted the law's own AI may also fight the player; the addon only controls its allies.
+- **End**: no law target for 8 s, player lost, player > 90 m from the call point or in a vehicle for 3 s (drove
+  off), 180 s timeout, manual stop (menu/hotkey), Stop War / Clean up now, a police truce starting, a wanted
+  backup episode starting, or the feature being switched off. Clean up removes ally blips, untracks finite ammo
+  and despawns the allies in one worker job (direct fallback if the job cannot be queued), resets the ally side
+  relations and logs `ally assist: ended (...)`. Summary counters: calls, spawned, short, law seen, engaged.
+- **Logs**: `ally assist: called ...`, `ally: active ...` every 5 s while running, `ally: offer ...`,
+  `ally assist: ended (...)`; telemetry is unchanged when the feature is off.
+
+### Limits (unverified in game)
+
+- The API exposes no interior/outdoor, aiming or weapon-drawn signal: "surrounded" is inferred from distance,
+  ring coverage and `ped_targets_player` only; an indoor or rooftop standoff is seen the same as an outdoor ring,
+  and false offers or misses are possible.
+- Whether the game's law AI reacts to (fights back against) non-law NPCs spawned by an addon is unverified; the
+  addon does not adopt the officers.
+- Spawn placement near the player inside interiors, the 5 ms tick cost of the 1 Hz wide scan plus 3 s retarget,
+  the F9 default binding and the corner note are unverified in game.
 ## Vehicle waves
 
 Car waves (default **off**) send a small crewed car toward the fighting on their own timer, independent of the
