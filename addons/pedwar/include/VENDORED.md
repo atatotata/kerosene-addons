@@ -5,8 +5,8 @@ It is vendored so Ped War builds without a Kerosene trainer checkout.
 
 - **Source repo:** https://github.com/otattemita/Kerosene
 - **Branch:** `ker-wide145`
-- **Commit:** `a96eb342b3c847cdd1be364b25eb8e86fdf618f7` (`a96eb34`)
-- **Addon ABI:** 1.15 (World API)
+- **Commit:** `f06957f` (`f06957f`)
+- **Addon ABI:** 1.16 (World API)
 - **Vendored:** 2026-12-22
 - **License:** MIT (same as Kerosene; see `../LICENSE`)
 

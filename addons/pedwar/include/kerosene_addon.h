@@ -11,7 +11,7 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.15, minor 15) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.16, minor 16) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
@@ -19,7 +19,7 @@
  * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
  * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
  * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
- * ped_forget_player after ped_targets_player). Check KEROSENE_API_HAS(api, field)
+ * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -34,7 +34,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 15u
+#define KEROSENE_ADDON_ABI_MINOR 16u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1628,6 +1628,16 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (no living player ped,
      * or a native faulted or is unavailable). */
     int32_t(KEROSENE_CALL* ped_forget_player)(void* ctx, KeroHandle ped);
+
+    /* freecam_pos (fork ABI 1.16, minor 16): appended after ped_forget_player. UI fiber only, read-only; reads
+     * positions the host already holds in memory (no natives). *out is set to the position of the active creator /
+     * free camera: the Spooner Mode camera while Spooner Mode is on, otherwise Detached Freecam / Ghost Observer
+     * (it is the character's own position while the camera is in its no-clip fallback). Returns KEROSENE_OK with
+     * *out = that position; KEROSENE_NOT_FOUND when no free camera is active right now (a non-error: the player is
+     * on the normal gameplay camera), with *out zeroed; KEROSENE_BAD_ARG when out is NULL (nothing is written);
+     * KEROSENE_NOT_ACTIVE when the addon context is not yours. *out is zeroed on every failure when out is not
+     * NULL. */
+    int32_t(KEROSENE_CALL* freecam_pos)(void* ctx, KeroVec3* out);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */

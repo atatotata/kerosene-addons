@@ -282,7 +282,7 @@ Addons > Ped War
   Intensity                            Skirmish 4 v 4 | Brawl 8 v 8 | Warzone 12 v 12 (default Brawl)
   Zone radius                          50-300 m (default 120)
   War Zone >
-    Mode                               Fixed at start | Follow player
+    Mode                               Fixed at start | Follow player (ABI 1.16: Fixed at start takes the zone centre from freecam_pos while a Spooner Mode / Detached Freecam / Ghost Observer camera is active - expected, unverified in game - else the player position; Follow player is unchanged)
     End condition                      Timer | Last standing | Endless
     Duration                           60-600 s (default 180)
   Factions >

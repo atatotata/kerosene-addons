@@ -8146,6 +8146,20 @@ void startWar() {
         note("Ped War: no player to build the zone around.");
         return;
     }
+    // 0.5.13 ABI 1.16: Fixed at start only, the creator/free camera position (Spooner Mode / Detached Freecam /
+    // Ghost Observer) can be the zone centre when this host has freecam_pos. NOT_FOUND (no free camera) or a
+    // missing call keeps the player position unchanged; any other failure logs once and falls back. Follow
+    // player mode is unchanged, and every other player read stays on player_pos.
+    if (g_zoneMode == 0 && KEROSENE_API_HAS(g_api, freecam_pos) && g_api->freecam_pos) {
+        KeroVec3 cam{};
+        const int32_t frc = g_api->freecam_pos(g_api->context, &cam);
+        if (frc == KEROSENE_OK) {
+            player = cam;
+            logLine(KEROSENE_LOG_INFO, "zone centre: creator/free camera position (freecam_pos) used for Fixed at start");
+        } else if (frc != KEROSENE_NOT_FOUND) {
+            logf(KEROSENE_LOG_WARNING, "zone centre: freecam_pos answered rc %d; falling back to the player position", int(frc));
+        }
+    }
 
     g_warSerial++;
     g_rndState = unsigned(std::time(nullptr)) ^ unsigned(g_warSerial * 2654435761u);
@@ -12409,7 +12423,7 @@ void buildMenus() {
     g_api->add_link(ctx, g_root, "Safety", "Clean up and total ped limits.", g_safetyMenu);
 
     if (g_zoneMenu) {
-        saveItem(g_api->add_list(ctx, g_zoneMenu, "Mode", "Keep the zone where it started, or move it with you.",
+        saveItem(g_api->add_list(ctx, g_zoneMenu, "Mode", "Keep the zone where it started, or move it with you. Fixed at start uses the active creator/free camera position when Kerosene has freecam_pos (Spooner Mode, Detached Freecam or Ghost Observer; expected, unverified in game), else your position.",
                                  kZoneOptions, 2, g_zoneMode, onZoneMode, nullptr));
         saveItem(g_api->add_list(ctx, g_zoneMenu, "End condition", "What finishes the war.",
                                  kEndOptions, 3, g_endCondition, onEndCondition, nullptr));
