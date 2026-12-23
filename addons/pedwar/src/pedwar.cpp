@@ -3893,7 +3893,8 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         // 0.5.13 review 1: the ped gets its army side right after spawn, so it never sits in the game's default
         // group until configureFighter (up to one UI tick). Snapshot side from the job context; epoch/cancel guarded.
         const bool holdoutRoll = ss.holdoutPct > 0 && ss.holdout != 0 && int(rnd() % 100u) < ss.holdoutPct;
-        const uint32_t earlySide = holdoutRoll ? ss.holdout : ss.base;    if (earlySide && g_api && epoch == g_warEpoch.load() && (!g_cancelSpawn || (ss.allyGen != 0 && ss.allyGen == g_allyGen.load())))
+        const uint32_t earlySide = holdoutRoll ? ss.holdout : ss.base;
+        if (earlySide && g_api && epoch == g_warEpoch.load() && (!g_cancelSpawn || (ss.allyGen != 0 && ss.allyGen == g_allyGen.load())))
             g_api->ped_set_side(g_api->context, h, earlySide);
         // Spawned: fall through to the fighter setup below with `name`, `q` and `h` in scope.
         // 0.5.12: arm verdict (WPN_*): WPN_MELEE = nothing in hand was found and the melee bat fallback was given;
@@ -4351,7 +4352,8 @@ void despawnCorpses() {
     std::vector<Fighter> gone;
     for (Fighter& f : g_fighters) {
         if (f.alive || f.despawned || f.deadSince < 0.0) continue;
-        if (g_elapsed - f.deadSince < kCorpseDespawnDelay) continue;
+        // Ally-assist deaths are stamped with the ally clock: g_elapsed stands still while no war runs.
+        if ((f.allyAssist ? g_allyNow : g_elapsed) - f.deadSince < kCorpseDespawnDelay) continue;
         gone.push_back(f);  // copy keeps despawned=false so the worker job actually despawns it
         f.despawned = true;
     }
@@ -4376,7 +4378,8 @@ uint32_t blipColourId(int faction) {
     return kIds[faction % 5];
 }
 void attachBlip(Fighter& f) {
-    if (!g_blips || !hasBlips(g_api) || f.blip > 0 || !handleValid(f.h)) return;    // 0.5.13 review: ally-assist fighters get their own companion/teal friendly blip, not faction 5's style.
+    if (!g_blips || !hasBlips(g_api) || f.blip > 0 || !handleValid(f.h)) return;
+    // 0.5.13 review: ally-assist fighters get their own companion/teal friendly blip, not faction 5's style.
     const int styleSlot = f.allyAssist ? 2 : f.faction;
     const int32_t b = g_api->blip_attach(g_api->context, f.h, blipSprite(styleSlot), blipColour(styleSlot));
     if (b > 0) {
@@ -8900,7 +8903,9 @@ void stopWar(const char* reason) {
         logf(KEROSENE_LOG_INFO, "cleanup also removed 0 transport vehicle(s)");
         if (reason) note(reason);
         return;
-    }    // Capture the result before anything is despawned.
+    }
+
+    // Capture the result before anything is despawned.
     int alivePer[kSideCount] = {};
     for (int i = 0; i < kSideCount; ++i) alivePer[i] = factionAlive(i);
     int winner = -1, best = 0;
@@ -9872,7 +9877,7 @@ void pollFighter(Fighter& f) {
             }
             f.alive = false;
             f.hp = 0.f;
-            f.deadSince = g_elapsed;
+            f.deadSince = f.allyAssist ? g_allyNow : g_elapsed;
             f.despawned = true;  // Kerosene prunes the gone handle; no later despawn of a possibly reused handle
             if (!f.allyAssist) recordDeath(f.faction);  // 0.5.13: ally assist deaths are not war deaths
             markCombatActivityNear(f.pos);
@@ -9891,7 +9896,7 @@ void pollFighter(Fighter& f) {
         f.alive = false;
         f.inCombat = false;
         f.hp = 0.f;
-        f.deadSince = g_elapsed;
+        f.deadSince = f.allyAssist ? g_allyNow : g_elapsed;
         // 0.5.13 review: When Empty resupply outcome: died while running back / waiting for the refill (queued,
         // worker had not confirmed rounds again yet).
         if (f.ammoEmptyAction == 2 && !f.ammoResupplyCounting) ++g_resupplyDied;
@@ -10961,7 +10966,8 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
         if (isPartnerFaction(i)) ++gangs;
     for (Fighter& f : g_fighters) {
         // 0.5.8: wanted cops keep their police side and loadout through a truce too (holdout never applies).
-        // 0.5.10: law plan fighters are not partners, so they never roll holdouts either.        if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop || f.allyAssist) continue;  // review 5
+        // 0.5.10: law plan fighters are not partners, so they never roll holdouts either.
+        if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop || f.allyAssist) continue;  // review 5
         f.holdout = isPartnerFaction(f.faction) && truceRollHoldout();
         if (f.holdout) {
             ++holdouts;
@@ -12804,7 +12810,8 @@ void allyOfferPass(double dt) {
         (g_warMoving && g_movingRolling) || g_allyNow < g_allyCooldownUntil) {
         g_allyOfferHold = 0.0;
         return;
-    }    g_allyOfferTimer += dt;
+    }
+    g_allyOfferTimer += dt;
     if (g_allyOfferTimer < 1.0) return;
     g_allyOfferTimer = 0.0;
     if (!g_warActive) {
@@ -12879,7 +12886,8 @@ void allySpawnStage(const KeroVec3& pp) {
     if (want <= 0) return;
     // 0.5.13 review M2: shared room formula (cap minus owned/pending/cleanup/reserves), also minus ally peds
     // already asked of in-flight jobs. Spawn what fits; a shortfall is accumulated for the summary.
-    const int hostCap = std::min(g_maxTotal > 0 ? g_maxTotal : worldPedLimit(), worldPedLimit());    const int room = spawnRoom(hostCap);  // review 10: includes g_allyInFlight in the shared formula
+    const int hostCap = std::min(g_maxTotal > 0 ? g_maxTotal : worldPedLimit(), worldPedLimit());
+    const int room = spawnRoom(hostCap);  // review 10: includes g_allyInFlight in the shared formula
     const int cnt = std::min(want, std::max(0, room));
     if (cnt < want) {
         g_allyShort += want - cnt;
@@ -12924,7 +12932,8 @@ void allySpawnStage(const KeroVec3& pp) {
     for (int i = 0; i < kMaxFactions; ++i) c->anchors[i] = (g_anchor[i].x == 0.f && g_anchor[i].y == 0.f) ? c->anchor : g_anchor[i];
     c->epoch = g_warEpoch.load();
     c->ss.base = g_allySide;  // early side right after spawn
-    c->ss.holdout = 0;    c->ss.holdoutPct = 0;
+    c->ss.holdout = 0;
+    c->ss.holdoutPct = 0;
     c->ss.allyGen = g_allyGen.load();  // review 6: early side allowed on the worker when no war is cancel-flagged
     c->count = cnt;
     g_allyInFlight.fetch_add(cnt);
@@ -13076,7 +13085,8 @@ void startAllyAssist(const char* how) {
     g_allyPlanned = allySelectedCount();
     if (g_allyPlanned <= 3) { g_allyStages[0] = 1; g_allyStages[1] = 1; g_allyStages[2] = 1; }
     else if (g_allyPlanned <= 5) { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 1; }
-    else { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 3; }    ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
+    else { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 3; }
+    ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
     g_allySpawned = 0;  // 0.5.13 review 7: per-encounter counters
     g_allyShort = 0;
@@ -13172,7 +13182,8 @@ void allyAssistPass(double dt) {
     if (g_allyRetargetTimer >= kAllyRetargetS) {
         g_allyRetargetTimer = 0.0;
         allyRetargetAll();
-    }    // 0.5.13 review 4: every stage done, nothing in flight and no living ally -> end (clear note if none spawned).
+    }
+    // 0.5.13 review 4: every stage done, nothing in flight and no living ally -> end (clear note if none spawned).
     if (g_allyStage >= 3 && g_allyInFlight.load() <= 0 && allyAliveCount() == 0) {
         if (g_allySpawned <= 0) {
             logLine(KEROSENE_LOG_WARNING, "ally assist: no allies could be spawned (room or spawn failure); ending.");
@@ -13774,7 +13785,8 @@ int32_t addonInit(const KeroseneApiV1* api) {
             drainAircraft();
             drainTransports();
             // 0.5.13 review H1: the ally-assist clock runs with no war active too, and the pass is called from
-            // this outer tick regardless of the war state (no double call: tickWar no longer calls it).            if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
+            // this outer tick regardless of the war state (no double call: tickWar no longer calls it).
+            if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
             if (g_warActive && g_live) tickWar(dt);
             if (g_live) allyAssistPass(dt);
         }, nullptr) != KEROSENE_OK)
