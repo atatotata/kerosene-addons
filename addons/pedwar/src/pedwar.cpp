@@ -441,7 +441,7 @@ bool findPlayer(KeroHandle* out);
 float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer);  // defined with retargetAll
 void retargetAll();  // 0.5.13 review M3: updateAntiAir re-tasks released gunners right away
-int clearFighterTasks(const Fighter& f, bool playerAlive);  // 0.5.13 ABI 1.15: ped_forget_player/ped_clear_tasks wrapper
+int clearFighterTasks(Fighter& f, bool playerAlive);  // 0.5.13 ABI 1.15: ped_forget_player/ped_clear_tasks wrapper (non-const: forget OK resets hurtByPlayerLast)
 bool hasForgetPlayerApi();  // 0.5.13 ABI 1.15: ped_forget_player present (once-per-war API line reads it)
 bool isPartnerFaction(int i);  // defined with the recruit classifier; used by the truce matrix, enemy test and side helper
 void releaseTruceCop(Fighter& f, const char* why, bool died);
@@ -9235,11 +9235,14 @@ bool pedCurrentPos(const Fighter& f, KeroVec3& out) {
 }
 // 0.5.13 ABI 1.15: ONE clear wrapper for hostile corrections and orderedPlayer releases. While the player is alive
 // and the host has ped_forget_player (immediate clear + forget the player as target + clear the damage record),
-// that call is used; BAD_ARG means an unsafe moment for an immediate clear (climbing, vaulting, downed, >1.5 m up):
+// that call is used; BAD_ARG means an unsafe moment for an immediate clear (in a vehicle, getting in or out, climbing,
+// vaulting, downed, ragdolling or in the air; no height rule since host a96eb34):
 // it is reported as REFUSED so the caller can retry shortly, never replaced by a plain clear. ERROR (no living
 // player, native faulted) or a missing API falls back to ped_clear_tasks; the player lost/dead path passes
 // playerAlive false and uses ped_clear_tasks only. Never called for the player's ped, a ped in a vehicle or a busy
-// fighter (callers check). Neither call touches weapons or the finite-ammo tracker.
+// fighter (callers check). Neither call touches weapons or the finite-ammo tracker. On forget OK the host's
+// ped_hurt_by_player record is 0, so f.hurtByPlayerLast is reset to 0 too: a later hit is then a fresh 0 -> 1 edge
+// even if the old hit had been recorded as 1 while busy or during the wanted alliance.
 enum { CLEAR_RESULT_OK = 0, CLEAR_RESULT_REFUSED = 1, CLEAR_RESULT_FAILED = 2 };
 bool hasForgetPlayerApi() {
     return g_api && KEROSENE_API_HAS(g_api, ped_forget_player) && g_api->ped_forget_player != nullptr;
@@ -9254,7 +9257,7 @@ int clearFighterTasksOnly(const Fighter& f) {
     ++g_clearFailed;
     return CLEAR_RESULT_FAILED;
 }
-int clearFighterTasks(const Fighter& f, bool playerAlive) {
+int clearFighterTasks(Fighter& f, bool playerAlive) {
     if (!g_api || f.inVehicle || !handleValid(f.h)) return CLEAR_RESULT_FAILED;
     // Never on police (law-type factions, truce police, wanted cops) or animals (0.5.13 ABI 1.15 rule).
     if (f.truceCop || f.wantedCop || isLawTypeFaction(f.faction) || f.animal) return CLEAR_RESULT_FAILED;
@@ -9262,6 +9265,7 @@ int clearFighterTasks(const Fighter& f, bool playerAlive) {
         const int32_t rc = g_api->ped_forget_player(g_api->context, f.h);
         if (rc == KEROSENE_OK) {
             ++g_forgetOk;
+            f.hurtByPlayerLast = 0;  // host damage record cleared: keep the edge detector in sync
             return CLEAR_RESULT_OK;
         }
         if (rc == KEROSENE_BAD_ARG) {
@@ -9378,7 +9382,9 @@ bool retaliationWindowHolds(Fighter& f, int hurt, bool allowWindow, bool countTh
                  f.faction, kRetaliationWindowS);
     }
     // The window rests on retaliationUntil alone (set once when retaliationUntil == 0.0), so a host that forgets
-    // the player's damage record (flag back to 0) does not reopen it or end it early; only the timer does.
+    // the player's damage record does not reopen it or end it early; only the timer does. It is never held during the
+    // wanted alliance or for a busy fighter (allowWindow): no gang member fights the wanted player, and a busy
+    // fighter with an open window still goes through the busy branch (side/relation re-applied, no task change).
     if (allowWindow && f.retaliationUntil > 0.0 && g_elapsed < f.retaliationUntil) {
         if (countThisHold) ++g_retaliationHeld;
         return true;

@@ -567,7 +567,7 @@ Addons > Ped War
   hurt-by-player is counted once per fighter (the same flag, so `ped_forget_player` clearing the game's damage
   record does not recount him); the 15 s window rests on its own timer, not on the sticky flag staying 1, so it
   cannot reopen even though the flag drops back to 0 after a correction. `ped_forget_player` BAD_ARG (unsafe
-  moment: climbing, vaulting, downed, more than 1.5 m above ground) is never replaced by a plain clear: the probe
+  moment: in a vehicle, getting in or out, climbing, vaulting, downed, ragdolling or in the air - no height rule since host a96eb34) is never replaced by a plain clear: the probe
   retries 1 s later, up to 5 times, without counting a correction or raising the back-off step, then uses
   `ped_clear_tasks` and the normal back-off. It is never used on police, animals, busy fighters or during the
   retaliation window, and it does not touch weapons or the finite-ammo tracker. The crosshair effect of the

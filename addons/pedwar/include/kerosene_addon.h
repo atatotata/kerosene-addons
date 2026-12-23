@@ -1623,8 +1623,8 @@ typedef struct KeroseneApiV1 {
      * ped_hurt_by_player reads 0 (its damage record is cleared). Side effects of the immediate clear: the ped drops
      * its current task at once (any animation in progress snaps or blends out, a weapon in hand stays in hand, and
      * nothing is returned to the inventory). Living, non-player, on-foot ped only. Refuses the player's own ped,
-     * any ped in a vehicle, and a ped in an unsafe state for an immediate clear (climbing, vaulting, downed, or
-     * more than 1.5 m above the ground) with KEROSENE_BAD_ARG. Returns KEROSENE_OK, KEROSENE_BAD_ARG,
+     * any ped in a vehicle or getting in or out of one, and a ped in an unsafe state for an immediate clear
+     * (climbing, vaulting, downed, ragdolling or in the air) with KEROSENE_BAD_ARG. Returns KEROSENE_OK, KEROSENE_BAD_ARG,
      * KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (no living player ped,
      * or a native faulted or is unavailable). */
     int32_t(KEROSENE_CALL* ped_forget_player)(void* ctx, KeroHandle ped);
