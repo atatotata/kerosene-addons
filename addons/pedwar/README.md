@@ -592,7 +592,7 @@ Addons > Ped War
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
-Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). It is a small
+Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). The pass runs from the addon's outer tick, so it works standalone with no war running and during a war. It is a small
 standalone encounter (not a Role and not a fourth war faction): when ambient law enforcement surrounds you in a
 standoff/pre-engagement position - with any wanted level or none - you call local NPCs who fight that law
 enforcement. The aim is assistance for the player character, not a police faction.
@@ -614,14 +614,23 @@ enforcement. The aim is assistance for the player character, not a police factio
   the side away from the law centroid (lateral +-5 m) through the existing placement spawn, arm queue, combat
   preset, accuracy, blip and finite-ammo path; no launchers in this first version. Finite ammo follows the
   war's snapshot during a war, or the Finite Ammo setting as an ally snapshot standalone (no When Empty pass
-  standalone: a dry stand-alone ally simply keeps fighting). The spawn job is the existing room-limited spawn
-  (ped cap and existing reserves still apply; whatever fits spawns, a shortfall is logged).
+  standalone: a dry stand-alone ally simply keeps fighting). Allies never get the When Empty pass or resupply
+  (their bookkeeping faction is the police pseudo-faction, outside the plan factions); in a war with Finite Ammo on
+  they hold their round count and stay at zero when dry. Before every stage the spawn uses the shared room formula
+  `spawnRoom(cap)` (cap minus owned, pending, cleanup, pending crews, reservists, truce/wanted reserves) minus peds
+  already asked of in-flight ally jobs; the stage count is clamped to that room, a stage with no room is skipped, and
+  the shortfall (room or host LIMIT) is added to `short` in the end summary.
 - **Own side**: `pedwar_ally` created lazily with `side_create`; player relation `KEROSENE_REL_COMPANION` with the
   player's direction NEUTRAL through `player_side_relation_ex` when present (fallback `player_side_relation`, two
   way); `HATE` to the police pseudo side and every law war-faction side, NEUTRAL to gangs, locals and holdouts.
-  Reset to NEUTRAL on encounter end and addon shutdown. Allied fighters are flagged so the war passes never
-  adopt, release, reclaim, upgrade, arm as AA gunners, buster-order, pursue, push, probe or re-target them, and
-  their deaths do not count as war deaths. Ambient law peds are never adopted or owned.
+  Reset to NEUTRAL on encounter end and addon shutdown (the side itself is kept: the addon API has no side-remove
+  call; the handle is reused on the next call in the session). Allied fighters are flagged `allyAssist` and kept
+  out of every war fighter loop, so gang fighters never target them and they never receive war orders, counts or
+  rewards: alive/total/aliveWithin/totalHp/telemetry, faction centroid and enemy centroid, nearest-enemy queries,
+  chooseTarget, target resolution, health/status counts, animal target lookup, vehicle target collection,
+  relocate/catch-up, stalemate push and pursuit, escalation upgrades, AA gunners, wanted backup/buster loops,
+  truce/wanted counts, recruit release paths; their deaths are not counted as war deaths. Ambient law peds are
+  never adopted or owned.
 - **Targeting**: 1 Hz scan of ambient law peds within 70 m of the player (same filter) and a direct
   `ped_fight(ped, targetPed)` onto the nearest one every 3 s (the host task needs only a live taskable target).
   Targets are only ambient law peds: never the player, allies or civilians, never wanted-backup cops. If the
@@ -634,6 +643,15 @@ enforcement. The aim is assistance for the player character, not a police factio
 - **Logs**: `ally assist: called ...`, `ally: active ...` every 5 s while running, `ally: offer ...`,
   `ally assist: ended (...)`; telemetry is unchanged when the feature is off.
 
+- **War isolation and limits**: allies are flagged `allyAssist` and kept out of every war fighter loop (alive/total/
+  HP/telemetry counts, centroids, enemy queries, chooseTarget/target resolution, vehicle target collection,
+  catch-up/relocate, push/pursuit, escalation upgrades, AA picker, wanted backup/buster loops, recruit/truce
+  release paths, war deaths), so gang fighters never target them and they get no war orders. They never get When
+  Empty or resupply; in a war with Finite Ammo on they hold their round count. Every spawn stage uses the shared
+  `spawnRoom(cap)` formula minus in-flight ally peds, clamps to the room, skips empty stages and counts the
+  shortfall as `short`. Spawn jobs are generation-stamped: results arriving after the encounter ended or shutdown
+  are despawned on the worker and never queued; queued results are despawned at shutdown. The ally side is kept for
+  the session (no side-remove API), relations reset to NEUTRAL.
 ### Limits (unverified in game)
 
 - The API exposes no interior/outdoor, aiming or weapon-drawn signal: "surrounded" is inferred from distance,
