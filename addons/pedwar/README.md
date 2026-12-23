@@ -554,15 +554,28 @@ Addons > Ped War
 - **Friendly fighters attacking the player (0.5.13-dev).** With World API 1.14 (`ped_targets_player`) a
   round-robin probe checks a couple of living fighters per tick (UI fiber) for every fighter who should be friendly
   under the current role and alliance (Watching, Join faction A's partners, every gang during the wanted alliance;
-  animals and AA gunners are skipped). On a hit the side and the side's player relation are re-applied, then the
-  fighter gets a normal new target or a hold order (`ped_go_to` to his own position) when there is none, with a 4 s
-  per-fighter cooldown. This also holds if the player shot gang members first. Fighters in a vehicle are counted and
-  logged but never re-tasked. The host's `ped_fight` is `TASK_COMBAT_PED` and `ped_go_to` is
-  `TASK_GO_TO_COORD_ANY_MEANS`, neither clears tasks first; whether the game replaces the old combat task reliably
-  is unverified in-game (the smallest host addition if it does not would be an exposed task-clear, or a clear
-  before the fight task). When a fighter's last fight order was the player and the player stops being a valid
-  target (role change, wanted alliance starting or ending), the next retarget pass gives him a hold order if he
-  has no other target.
+  animals and AA gunners are skipped). On a hit the side and the side's player relation are re-applied, and with
+  World API 1.15 (`ped_clear_tasks`) the old fight task is cleared and the new order (normal new target, or a
+  `ped_go_to` hold order at his own position when there is none) goes out on the next tick, so the game has
+  dropped the old task first. Per-fighter back-off after a correction that did not hold: 4 s, 8 s, 16 s, then 30 s,
+  reset by a clean probe. This holds for unprovoked attacks; when the player shoots a friendly fighter first, the
+  recommended default leaves that one fighter uncorrected for 15 s (one window only, since `ped_hurt_by_player` is
+  sticky), then corrects him normally - no window during the wanted alliance. Fighters in a vehicle, AA gunners,
+  empty fighters running back and fighters with a pending arm/resupply are counted, keep their side and player
+  relation re-applied, and are never cleared or re-tasked; the same holds for a `ped_clear_tasks` before the hold
+  order when a role change or the wanted alliance makes an ordered player invalid. The host's `ped_fight` is
+  `TASK_COMBAT_PED` and `ped_go_to` is `TASK_GO_TO_COORD_ANY_MEANS`, neither clears tasks first; whether the
+  clear works as intended in-game is unverified.
+  - **Shootable gangs (0.5.13-dev, expected not proven).** With World API 1.15 (`player_side_relation_ex`) every
+    relation write sets the friendly direction to RESPECT/COMPANION and the player's side to NEUTRAL (hostile
+    roles keep HATE both ways; reset writes NEUTRAL both ways), which is expected to stop the game showing the
+    blocked "do not shoot" crosshair on war peds. Not verified in-game.
+  - **Player found (0.5.13-dev).** With ABI 1.15 `player_ped` the player handle is now real (the old scan of
+    `peds_near` never found the player), so Target and Join faction A really order their fighters at the player
+    and may be harder than before; Watching never targets the player. A dead/respawning player is noticed the
+    next tick (old orders cleared for a new one); a respawn/swap re-applies relations and re-orders the fighters
+    that were on the player. Each ABI 1.15 call is gated: without it the addon falls back (old scan, two-way
+    relation, no task clear, no hurt probe) and logs the missing set once per war.
 
 ## Vehicle waves
 
@@ -1356,7 +1369,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   (`normal target`, `hold order`, or `side and player relation re-applied, not re-tasked (in a vehicle|aa gunner|ammo walk-back|pending arm/resupply)`, logged on its own 10 s throttle),
   the wanted text, side against expected side, age and spawn kind, alliance and truce flags, and `correction did not
   hold` on a repeat detection; police (law factions, truce police, wanted cops) and animals are never probed or
-  re-tasked, a busy fighter keeps his side and player relation re-applied without a task change, and a probe never cancels a run-back, resupply or launcher arm. New wave/relocate fighters get their army side (or truce holdout side) right after spawn on the worker, so they never wait in the game's default group for a UI tick. Summary line: `pedwar:
+  re-tasked, a busy fighter keeps his side and player relation re-applied without a task change, and a probe never cancels a run-back, resupply or launcher arm. Since ABI 1.15 the line also carries the real distance and
+  `hurt by player yes|no|unknown`, the correction says `tasks cleared`/`clear failed`/`no task clear` + `order next
+  tick`, a retaliation window logs `retaliation window, not corrected`, each war logs `api 1.15 missing: ...` or
+  the present calls, and the summary adds `hostile follow-up: hurt by player N, retaliation windows N, retaliation
+  holds N, clears ok N, failed N, re-orders next tick N`. New wave/relocate fighters get their army side (or truce holdout side) right after spawn on the worker, so they never wait in the game's default group for a UI tick. Summary line: `pedwar:
   player alliance: on N, off N; hostile to player: detected N (Watching N, Join faction A N, Target N), corrected N,
   hold orders N, not corrected (vehicle/aa/ammo busy) N, correction did not hold N`. The telemetry line carries
   `ally 0/1 hostile D/C`.
@@ -1496,8 +1513,13 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   handle. Without World API 1.14 `ped_targets_player`, whether a spawned ped is targeting the player cannot be read;
   the addon logs that limitation once per war instead of guessing. With 1.14 the round-robin probe described above
   reads it (about two `ped_targets_player` calls per tick) and corrects friendly fighters who target the player;
-  the host's fight and go-to tasks do not clear tasks first, so whether the game always drops the old target is
-  unverified in-game.
+  with ABI 1.15 `ped_clear_tasks` the old task is cleared before the new order (next tick), plus `player_ped`,
+  `ped_hurt_by_player` and `player_side_relation_ex` for the player handle, the hurt probe and the one-way
+  shootable relation. Whether the clear replaces the old task reliably in-game is unverified.
+- **Hurt by player:** `ped_hurt_by_player` is sticky (the game's damage record is not cleared by the addon), so the
+  addon only sees a 0 -> 1 change and the 15 s retaliation window is one-time per fighter. Near misses and splash
+  damage the game does not attribute to the player are not seen. The whole retaliation default is isolated in
+  `retaliationWindowHolds` and switched by `g_retaliationEnabled`.
 - Animal flee (`TASK_FLEE_PED`) is deliberately never used: it crashes this game build.
 
 ## FAQ

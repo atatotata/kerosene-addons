@@ -11,14 +11,15 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.14, minor 14) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.15, minor 15) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
  * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
  * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
  * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
- * after peds_near_wide). Check KEROSENE_API_HAS(api, field)
+ * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player and player_side_relation_ex
+ * after ped_targets_player). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -33,7 +34,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 14u
+#define KEROSENE_ADDON_ABI_MINOR 15u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1571,6 +1572,44 @@ typedef struct KeroseneApiV1 {
      * (out is NULL), KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE (addon not active) or
      * KEROSENE_ERROR (no player ped). It never uses GET_CURRENT_TARGET_FOR_PED, which faulted on fresh peds. */
     int32_t(KEROSENE_CALL* ped_targets_player)(void* ctx, KeroHandle ped, int32_t* out);
+
+    /* ped_clear_tasks (fork ABI 1.15, minor 15): appended after ped_targets_player. UI fiber only. Clears the ped's
+     * tasks with the guarded CLEAR_PED_TASKS core already uses (not the immediate variant). Same taskable rules as
+     * ped_fight. Refuses the player's own ped and any ped sitting in a vehicle (KEROSENE_BAD_ARG), so it cannot be
+     * used to empty a vehicle; a task such as a combat task left on a fighter can be dropped without touching the
+     * game's relationship groups. Returns KEROSENE_OK, KEROSENE_BAD_ARG (player's ped or in a vehicle),
+     * KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (native faulted or not
+     * available in this build). */
+    int32_t(KEROSENE_CALL* ped_clear_tasks)(void* ctx, KeroHandle ped);
+
+    /* player_ped (fork ABI 1.15, minor 15): appended after ped_clear_tasks. UI fiber only, read-only. *out is set to
+     * the zero handle first; on success it receives the player's ped handle. Returns KEROSENE_OK, KEROSENE_BAD_ARG
+     * (out is NULL), KEROSENE_BAD_HANDLE (no living player ped) or KEROSENE_NOT_ACTIVE. The handle is the same one
+     * ped_info, ped_targets_player and the ped_* calls accept; ped_fight accepts it as the
+     * target. Do not give the player's own ped orders. */
+    int32_t(KEROSENE_CALL* player_ped)(void* ctx, KeroHandle* out);
+
+    /* ped_hurt_by_player (fork ABI 1.15, minor 15): appended after player_ped. UI fiber only, read-only. Sets *out to
+     * 1 when the game records that `ped` has been damaged by the player's ped (guarded
+     * HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(ped, player, TRUE, FALSE)), else 0; *out is zero on every failure when out
+     * is not NULL. The game's damage record is never cleared here. The answer is sticky until the game clears that
+     * record itself (it does not say when the hit happened), and it may not cover near misses or splash damage the
+     * game does not attribute to the player. Returns KEROSENE_OK, KEROSENE_BAD_ARG (out is NULL), KEROSENE_BAD_HANDLE
+     * (gone, dead, not a ped or the player's own ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (no player ped, or the
+     * native faulted / is not available in this build). */
+    int32_t(KEROSENE_CALL* ped_hurt_by_player)(void* ctx, KeroHandle ped, int32_t* out);
+
+    /* player_side_relation_ex (fork ABI 1.15, minor 15): appended after ped_hurt_by_player. Like
+     * player_side_relation, but the two directions are written separately: `side_to_player` is how your side feels
+     * about the player's relationship group, `player_to_side` how the player's group feels about your side. Same
+     * validation and ownership as player_side_relation (your own side only; each level is KEROSENE_REL_*;
+     * KEROSENE_BAD_ARG for a bad level, a side you do not own, or the player's own group). Writing the player's
+     * side NEUTRAL while the side stays RESPECT/COMPANION lets the sides stay friendly towards the player without
+     * the game treating them as friendly targets for the player. player_side_relation still writes both ways with
+     * one level. Returns KEROSENE_OK when both writes succeed, KEROSENE_ERROR when either write fails (for example
+     * the relation native is unavailable or faulted). */
+    int32_t(KEROSENE_CALL* player_side_relation_ex)(void* ctx, uint32_t side, int32_t side_to_player,
+                                                    int32_t player_to_side);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */

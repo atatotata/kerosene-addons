@@ -370,7 +370,16 @@ int ammoMeleeTries = 0;            // bat give attempts queued this empty episod
     // so a hold order is due once the player stops being a valid target; playerFixUntil = cooldown before the
     // hostile-to-player probe corrects this fighter again.
     bool orderedPlayer = false;
-    double playerFixUntil = 0.0;
+    double playerFixUntil = 0.0;  // kept for compatibility; the back-off below replaced the fixed 4 s cooldown
+    // 0.5.13 ABI 1.15: back-off after a correction that did not hold (4, 8, 16, then 30 s; reset by a clean probe),
+    // pendingReissue = ped_clear_tasks was issued and the new order goes out on the next tick, hurtByPlayerLast =
+    // last ped_hurt_by_player answer (-1 unknown), retaliationUntil = the one 15 s non-interference window (0 = none).
+    double playerBackoffUntil = 0.0;
+    int playerBackoffStep = 0;
+    bool pendingReissue = false;
+    int hurtByPlayerLast = -1;
+    double retaliationUntil = 0.0;
+    int hurtSeen = -1;
     // 0.5.13 review g: diagnostics for the hostile-to-player probe and creation order tracking.
     int spawnKind = 0;       // 0 wave, 1 car, 2 air, 3 transport, 5 moving, 4 recruit, 6 truce cop, 7 wanted cop, 8 animal
     double spawnAt = 0.0;    // g_elapsed when configureFighter first configured this fighter
@@ -426,6 +435,7 @@ bool findPlayer(KeroHandle* out);
 float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer);  // defined with retargetAll
 void retargetAll();  // 0.5.13 review M3: updateAntiAir re-tasks released gunners right away
+bool clearFighterTasks(const Fighter& f, bool count);  // 0.5.13 ABI 1.15: ped_clear_tasks wrapper (hostile block)
 bool isPartnerFaction(int i);  // defined with the recruit classifier; used by the truce matrix, enemy test and side helper
 void releaseTruceCop(Fighter& f, const char* why, bool died);
 int releaseAllTrucePolice(const char* why, bool erase = true);
@@ -616,6 +626,12 @@ int g_hostileRecur = 0;    // corrections that did not hold: detected again afte
 double g_hostileLogAt = -1e9;
 double g_hostileBusyLogAt = -1e9;  // 0.5.13 review 4: separate throttle for the busy (relation-only) hostile lines
 size_t g_hostileCursor = 0;
+// 0.5.13 ABI 1.15: stronger hostile-to-player correction counters and the retaliation switch (item 5).
+bool g_retaliationEnabled = true;  // one 15 s window in which the fighter who was hurt by the player is left alone
+constexpr double kRetaliationWindowS = 15.0;
+int g_hostileHurt = 0, g_retaliationWindows = 0, g_retaliationHeld = 0;
+int g_clearOk = 0, g_clearFailed = 0, g_reissued = 0;
+bool g_playerLostLogged = false;
 struct BusterArmCtx {
     unsigned epoch = 0;
     unsigned long jobId = 0;
@@ -1385,7 +1401,35 @@ bool hasWorld(const KeroseneApiV1* api) {
 bool hasBlips(const KeroseneApiV1* api) {
     return api && KEROSENE_API_HAS(api, blip_attach) && KEROSENE_API_HAS(api, blip_remove);
 }
-bool hasPlayerRelation() { return g_api && KEROSENE_API_HAS(g_api, player_side_relation); }
+bool hasPlayerRelation() {
+    return g_api && (KEROSENE_API_HAS(g_api, player_side_relation) || KEROSENE_API_HAS(g_api, player_side_relation_ex));
+}
+// 0.5.13 ABI 1.15 feature gates. Each falls back to the pre-1.15 behaviour when missing; startWar logs the missing
+// set once per war.
+bool hasPlayerRelationEx() {
+    return g_api && KEROSENE_API_HAS(g_api, player_side_relation_ex) && g_api->player_side_relation_ex != nullptr;
+}
+bool hasPlayerPedApi() {
+    return g_api && KEROSENE_API_HAS(g_api, player_ped) && g_api->player_ped != nullptr;
+}
+bool hasClearTasks() {
+    return g_api && KEROSENE_API_HAS(g_api, ped_clear_tasks) && g_api->ped_clear_tasks != nullptr;
+}
+bool hasHurtByPlayer() {
+    return g_api && KEROSENE_API_HAS(g_api, ped_hurt_by_player) && g_api->ped_hurt_by_player != nullptr;
+}
+// One relation write. With player_side_relation_ex the friendly direction (RESPECT/COMPANION) is paired with the
+// player's side NEUTRAL, which is expected (not proven) to stop the game blocking the player's shots at them; a
+// hostile level (HATE) is written both ways. Older hosts get the old two-way player_side_relation.
+int32_t writePlayerRelation(uint32_t side, int32_t level) {
+    if (hasPlayerRelationEx()) {
+        const bool friendly = level == KEROSENE_REL_RESPECT || level == KEROSENE_REL_COMPANION;
+        return g_api->player_side_relation_ex(g_api->context, side, level, friendly ? KEROSENE_REL_NEUTRAL : level);
+    }
+    if (g_api && KEROSENE_API_HAS(g_api, player_side_relation) && g_api->player_side_relation)
+        return g_api->player_side_relation(g_api->context, side, level);
+    return KEROSENE_NOT_ACTIVE;
+}
 bool hasPedAccuracy() { return g_api && KEROSENE_API_HAS(g_api, ped_accuracy); }
 bool hasBlipColour() { return g_api && KEROSENE_API_HAS(g_api, blip_colour); }
 // Every field the car waves use, so an older Kerosene hides the whole feature instead of half-running it.
@@ -3019,13 +3063,13 @@ void note(const char* text) {
 // Every diagnostic line from this addon is tagged "pedwar:" so it can be grepped in ViceHook.log.
 void logLine(int level, const char* text) {
     if (!g_api) return;
-    char buf[512];
+    char buf[704];  // 0.5.13 ABI 1.15: the hostile/summary lines grew; 448 truncated them
     std::snprintf(buf, sizeof buf, "pedwar: %s", text);
     g_api->log(g_api->context, level, buf);
 }
 void logf(int level, const char* fmt, ...) {
     if (!g_api) return;
-    char body[448];
+    char body[640];
     va_list ap;
     va_start(ap, fmt);
     std::vsnprintf(body, sizeof body, fmt, ap);
@@ -3470,7 +3514,7 @@ void applyPlayerRelations() {
         const uint32_t side = ownedSide(i);
         if (i < kSideCount) g_playerRelationCode[i] = KEROSENE_NOT_ACTIVE;  // no side to apply
         if (!side) continue;
-        const int32_t rc = g_api->player_side_relation(g_api->context, side, playerRelationLevelFor(i));
+        const int32_t rc = writePlayerRelation(side, playerRelationLevelFor(i));
         if (i < kSideCount) g_playerRelationCode[i] = rc;
     }
     g_playerRelTimer = 0.0;
@@ -3481,7 +3525,7 @@ void applyPlayerRelationToSide(int idx) {
     if (!hasPlayerRelation() || idx < 0 || idx >= kOwnedSideCount) return;
     const uint32_t side = ownedSide(idx);
     if (!side) return;
-    g_api->player_side_relation(g_api->context, side, playerRelationLevelFor(idx));
+    writePlayerRelation(side, playerRelationLevelFor(idx));
 }
 
 int resetPlayerRelations() {
@@ -3490,7 +3534,7 @@ int resetPlayerRelations() {
     for (int i = 0; i < kOwnedSideCount; ++i) {
         const uint32_t side = ownedSide(i);
         if (side) {
-            g_api->player_side_relation(g_api->context, side, KEROSENE_REL_NEUTRAL);
+            writePlayerRelation(side, KEROSENE_REL_NEUTRAL);  // both directions NEUTRAL
             ++n;
         }
     }
@@ -8323,6 +8367,9 @@ void startWar() {
     g_hostileByRole[0] = g_hostileByRole[1] = g_hostileByRole[2] = 0;
     g_hostileLogAt = -1e9;
     g_hostileCursor = 0;
+    g_hostileHurt = g_retaliationWindows = g_retaliationHeld = 0;
+    g_clearOk = g_clearFailed = g_reissued = 0;
+    g_playerLostLogged = false;
     g_backupOrderTimer = 0.0;
     g_backupOrderCursor = 0;
     g_backupStarts = 0;
@@ -8446,6 +8493,8 @@ void startWar() {
     g_wantedWasZero = g_wantedSnap.wanted == 0;
     updateWantedAlliance(true);
     applyRelations();
+    g_havePlayer = findPlayer(&g_player);  // 0.5.13 ABI 1.15: player_ped (the old scan never found the player)
+    if (g_havePlayer) g_allyPlayerPed = g_player;
     applyPlayerRelations();
 
     // Once per war: the relation result codes, and the fact that ped current target cannot be read.
@@ -8458,6 +8507,17 @@ void startWar() {
         logLine(KEROSENE_LOG_INFO, "ped current target: ped_targets_player probe available (friendly fighters attacking the player are detected and corrected)");
     else
         logLine(KEROSENE_LOG_INFO, "ped current target: the World API has no target getter, so this cannot be checked");
+    {
+        // Once per war: which ABI 1.15 calls this Kerosene lacks, and the fallback each one uses.
+        char miss[320];
+        miss[0] = 0;
+        if (!hasPlayerPedApi()) strcat_s(miss, sizeof miss, " player_ped(scan fallback)");
+        if (!hasPlayerRelationEx()) strcat_s(miss, sizeof miss, " player_side_relation_ex(player_side_relation fallback)");
+        if (!hasClearTasks()) strcat_s(miss, sizeof miss, " ped_clear_tasks(no task clear)");
+        if (!hasHurtByPlayer()) strcat_s(miss, sizeof miss, " ped_hurt_by_player(no hurt probe)");
+        if (miss[0]) logf(KEROSENE_LOG_INFO, "api 1.15 missing:%s", miss);
+        else logLine(KEROSENE_LOG_INFO, "api 1.15 calls present: player_ped, player_side_relation_ex, ped_clear_tasks, ped_hurt_by_player");
+    }
 
     g_warActive = true;
     g_coverHintLogged = false;
@@ -8658,6 +8718,8 @@ void stopWar(const char* reason) {
     const int hostileSeen = g_hostileDetected, hostileFixed = g_hostileCorrected, hostileHoldN = g_hostileHold;
     const int hostileSkipN = g_hostileSkipped, hostileRecurN = g_hostileRecur;
     const int hostileR0 = g_hostileByRole[0], hostileR1 = g_hostileByRole[1], hostileR2 = g_hostileByRole[2];
+    const int hostileHurtN = g_hostileHurt, retaliWindows = g_retaliationWindows, retaliHeld = g_retaliationHeld;
+    const int clearsOk = g_clearOk, clearsFailed = g_clearFailed, reissuedN = g_reissued;
     const bool truceEligible = g_warPoliceTruce;  // per-war snapshot for the summary line
     const int truceAmbientPeak = g_truceAmbientPeak;  // 0.5.9: peak unadopted ambient law count this war
     const bool movingOn = g_warMoving;            // 0.5.7: per-war snapshot for the moving summary line
@@ -8842,9 +8904,13 @@ void stopWar(const char* reason) {
              ammoResupplied, rFailed, rDied);
     logf(KEROSENE_LOG_INFO,
          "player alliance: on %d, off %d; hostile to player: detected %d (Watching %d, Join faction A %d, Target "
-         "%d), corrected %d, hold orders %d, not corrected (vehicle/aa/ammo busy) %d, correction did not hold %d",
+         "%d), corrected %d, hold orders %d, not corrected (vehicle/aa/ammo busy) %d, held after correction %d",
          allyOn, allyOff, hostileSeen, hostileR0, hostileR1, hostileR2, hostileFixed, hostileHoldN, hostileSkipN,
          hostileRecurN);
+    logf(KEROSENE_LOG_INFO,
+         "hostile follow-up: hurt by player %d, retaliation windows %d, retaliation holds %d, clears ok %d, failed %d, "
+         "re-orders next tick %d",
+         hostileHurtN, retaliWindows, retaliHeld, clearsOk, clearsFailed, reissuedN);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
@@ -8918,6 +8984,17 @@ const NearSnapshot* nearSnapshot(const KeroVec3& centre, float radius, int cap) 
 
 bool findPlayer(KeroHandle* out) {
     if (!g_world || !out) return false;
+    // 0.5.13 ABI 1.15: player_ped is the direct player handle. The old scan below looked for PEDFLAG_PLAYER in
+    // peds_near, which always excludes the player, so it never found anyone.
+    if (hasPlayerPedApi()) {
+        KeroHandle h{};
+        const int32_t rc = g_api->player_ped(g_api->context, &h);
+        if (rc == KEROSENE_OK && handleValid(h)) {
+            *out = h;
+            return true;
+        }
+        if (rc != KEROSENE_NOT_ACTIVE) return false;  // BAD_HANDLE: no living player ped
+    }
     KeroVec3 at{};
     if (g_api->player_pos(g_api->context, &at) != KEROSENE_OK) return false;
     // 0.5.12: share the tick's nearby snapshot (3 m, cap 16 preserved, order irrelevant here).
@@ -9025,6 +9102,9 @@ void retargetAll() {
             const bool playerHold = f.orderedPlayer && !f.inVehicle && !f.animal && !f.aaRole && !f.truceCop &&
                                     !f.wantedCop && !ammoWalkingBack(f) && handleValid(f.h);
             if (truceHold || playerHold) {
+                // 0.5.13 ABI 1.15: when the role change or the wanted alliance made the player invalid, clear the
+                // old fight task before the hold order (on-foot friendly fighters only; never a busy one).
+                if (playerHold && !f.inVehicle) clearFighterTasks(f, true);
                 KeroVec3 here{};
                 pedCurrentPos(f, here);  // 0.5.13 review f: hold at the current ped position, not a stale poll
                 g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
@@ -9038,7 +9118,10 @@ void retargetAll() {
             }
             continue;
         }
+        const bool wasOnPlayer = f.orderedPlayer;
         f.orderedPlayer = sameHandle(target, g_player);  // 0.5.13: remember an order placed on the player
+        // 0.5.13 ABI 1.15: was fighting the player and now has a normal target: clear the old task first.
+        if (wasOnPlayer && !f.orderedPlayer && !f.inVehicle) clearFighterTasks(f, true);
         if (f.unarmed) {
             // 0.5.12: positive "nothing in hand" and even the bat give failed (flag-only "not armed" reads never
             // set this). A weaponless ped is not driven by TASK_COMBAT_PED in this build, so walk it to its target
@@ -9100,7 +9183,6 @@ void animalPass() {
 // hold order (ped_go_to to the fighter's own position replaces the old TASK_COMBAT_PED), with a per-fighter
 // cooldown. A fighter in a vehicle (crew/pilot/driver) is counted and logged but never re-tasked.
 constexpr int kHostileProbePerTick = 2;
-constexpr double kHostileFixCooldownS = 4.0;
 bool hasPedTargetsPlayer() {
 #if defined(KEROSENE_ADDON_ABI_MINOR) && KEROSENE_ADDON_ABI_MINOR >= 14u
     return g_api && KEROSENE_API_HAS(g_api, ped_targets_player);
@@ -9133,9 +9215,140 @@ bool pedCurrentPos(const Fighter& f, KeroVec3& out) {
     out = info.pos;
     return true;
 }
+// 0.5.13 ABI 1.15: clear the fighter's tasks before a new order. The host refuses the player's ped and any ped in a
+// vehicle; we also never call it for a fighter in a vehicle or a busy one (callers check). Counted ok/failed.
+bool clearFighterTasks(const Fighter& f, bool count) {
+    if (!hasClearTasks() || f.inVehicle || !handleValid(f.h)) return false;
+    const int32_t rc = g_api->ped_clear_tasks(g_api->context, f.h);
+    if (count) {
+        if (rc == KEROSENE_OK) ++g_clearOk;
+        else ++g_clearFailed;
+    }
+    return rc == KEROSENE_OK;
+}
+// One order for a non-busy on-foot fighter: a normal new target, or a hold order at his own position. Returns the
+// short kind used in the log. Never used for pilots/drivers (callers exclude vehicles).
+const char* issueFighterOrder(Fighter& f) {
+    const KeroHandle target = chooseTarget(f, g_havePlayer);
+    if (handleValid(target)) {
+        g_api->ped_fight(g_api->context, f.h, target);
+        f.orderedPlayer = sameHandle(target, g_player);
+        return "normal target";
+    }
+    KeroVec3 here{};
+    pedCurrentPos(f, here);
+    g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
+    f.orderedPlayer = false;
+    ++g_hostileHold;
+    return "hold order";
+}
+// 0.5.13 ABI 1.15: the order that follows a ped_clear_tasks goes out on the next UI tick, so the game has dropped
+// the old combat task before the new task is issued (a clear and a task in the same frame can leave the clear
+// winning or the task being discarded depending on native ordering). A fighter pending here is skipped by the probe.
+void processPlayerReissues() {
+    if (!g_api || !g_fighters.empty() == false) return;
+    int done = 0;
+    for (Fighter& f : g_fighters) {
+        if (!f.pendingReissue) continue;
+        f.pendingReissue = false;
+        if (!f.alive || f.despawned || f.animal || f.inVehicle || !handleValid(f.h)) continue;
+        if (f.aaRole || ammoWalkingBack(f)) continue;
+        if (!wantsPlayer(f.faction) && f.ammoMeleePending) continue;
+        const char* how = issueFighterOrder(f);
+        ++g_reissued;
+        if (done++ < 4 && ammoWarnDue(AMMO_WARN_FIGHTS))
+            logf(KEROSENE_LOG_INFO, "hostile: faction %d re-ordered after a clear -> %s (role %s)", f.faction, how,
+                 roleName());
+    }
+}
+const char* hurtByPlayerText(int v) { return v < 0 ? "unknown" : (v ? "yes" : "no"); }
+// 0.5.13 ABI 1.15: called every tick while a war runs (when player_ped exists). A BAD_HANDLE (player dead or
+// respawning) clears g_havePlayer at once; a new handle re-applies the relations and puts the fighters that were
+// ordered at the player back through a clear + next-tick order (hold if nothing is valid, the new player in Target
+// or Join faction A). One tick-time native call.
+void refreshPlayerHandle() {
+    if (!hasPlayerPedApi()) return;
+    KeroHandle h{};
+    const int32_t rc = g_api->player_ped(g_api->context, &h);
+    if (rc != KEROSENE_OK || !handleValid(h)) {
+        if (g_havePlayer) {
+            const KeroHandle old = g_player;
+            g_havePlayer = false;
+            g_player = KEROSENE_HANDLE_NONE;
+            for (Fighter& f : g_fighters) {
+                if (!f.alive || f.despawned || f.animal || f.inVehicle || f.aaRole || ammoWalkingBack(f)) continue;
+                if (!f.orderedPlayer) continue;
+                f.orderedPlayer = false;
+                clearFighterTasks(f, true);
+                f.pendingReissue = true;
+            }
+            if (!g_playerLostLogged) {
+                g_playerLostLogged = true;
+                logLine(KEROSENE_LOG_INFO, "alliance: player ped lost (dead or respawning); fighters ordered at the player cleared for a new order");
+            }
+            (void)old;
+        }
+        return;
+    }
+    if (g_havePlayer && sameHandle(h, g_player)) return;
+    const bool hadOld = g_havePlayer && handleValid(g_player);
+    g_player = h;
+    g_havePlayer = true;
+    g_playerLostLogged = false;
+    if (hasPlayerRelation()) {
+        g_allyPlayerPed = h;
+        applyPlayerRelations();
+    }
+    for (Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned || f.animal || f.inVehicle || f.aaRole || ammoWalkingBack(f)) continue;
+        if (!f.orderedPlayer) continue;
+        f.orderedPlayer = false;
+        clearFighterTasks(f, true);
+        f.pendingReissue = true;
+    }
+    if (hadOld)
+        logLine(KEROSENE_LOG_INFO, "alliance: player ped changed (respawn/swap); relations re-applied, fighters ordered at the player re-ordered");
+}
+// 0.5.13 ABI 1.15 item 5 (recommended default, isolated here and switched by g_retaliationEnabled): when
+// ped_hurt_by_player goes 0 -> 1 for a friendly fighter (called only for detections on friendly, non-busy fighters),
+// open ONE 15 s window in which the hostile-to-player correction does not interfere; the flag is sticky, so no
+// second window is ever opened. The fighter is not ordered to attack; his side and relations are unchanged, and the
+// wanted alliance disables the window (the player shooting an ally is still corrected at once).
+bool retaliationWindowHolds(Fighter& f, int hurt, bool countThisHold) {
+    if (!g_retaliationEnabled || hurt < 0) return false;
+    const bool now = hurt == 1;
+    const bool was = f.hurtByPlayerLast == 1;
+    f.hurtByPlayerLast = hurt;
+    if (now && !was && f.retaliationUntil == 0.0) {
+        f.retaliationUntil = g_elapsed + kRetaliationWindowS;
+        ++g_retaliationWindows;
+        if (ammoWarnDue(AMMO_WARN_FIGHTS))
+            logf(KEROSENE_LOG_INFO, "hostile: faction %d was hurt by the player; retaliation window %.0f s, not corrected until it ends",
+                 f.faction, kRetaliationWindowS);
+    }
+    if (now && f.retaliationUntil > 0.0 && g_elapsed < f.retaliationUntil) {
+        if (countThisHold) ++g_retaliationHeld;
+        return true;
+    }
+    return false;
+}
+// Back-off after a correction that did not hold: 4, 8, 16, then 30 s. Step advances only on a repeat detection
+// after a correction; a clean probe resets it.
+double hostileBackoffFor(int step) {
+    static const double kBackoff[4] = {4.0, 8.0, 16.0, 30.0};
+    return kBackoff[clampInt(step, 0, 3)];
+}
+// 0.5.13 reasoned hostile-to-player pass. Round-robin over living non-law fighters (2 per tick). For a friendly
+// fighter (wantsPlayer false; AA gunners are handled by their crew) that ped_targets_player says is fighting the
+// player: re-apply the side and the side's player relation; count/log the detection with the real distance and the
+// hurt-by-player answer. Busy fighters (vehicle, AA, ammo walk-back/resupply, pending arm) are never cleared or
+// re-tasked. Non-busy on-foot fighters: retaliation window first (no interference), then back-off, then
+// ped_clear_tasks and the new order on the next tick. Per-fighter back-off 4/8/16/30 s, reset by a clean probe.
 void hostilePlayerPass() {
 #if defined(KEROSENE_ADDON_ABI_MINOR) && KEROSENE_ADDON_ABI_MINOR >= 14u
-    if (!hasPedTargetsPlayer() || g_fighters.empty()) return;
+    if (!g_api || g_fighters.empty()) return;
+    processPlayerReissues();  // the orders that follow last tick's clears go out first
+    if (!hasPedTargetsPlayer()) return;
     const size_t total = g_fighters.size();
     KeroVec3 playerAt{};
     const bool havePos = g_havePlayer && g_api->player_pos(g_api->context, &playerAt) == KEROSENE_OK;
@@ -9151,18 +9364,24 @@ void hostilePlayerPass() {
         // faction keep their normal relation (the probe does not even read them).
         if (f.truceCop || f.wantedCop || isLawTypeFaction(f.faction)) continue;
         if (wantsPlayer(f.faction)) continue;  // the role wants the player: not a friendly
-        if (g_elapsed < f.playerFixUntil) continue;
+        if (f.pendingReissue) continue;        // the new order goes out before he is probed again
         ++checked;
         int32_t out = 0;
-        if (g_api->ped_targets_player(g_api->context, f.h, &out) != KEROSENE_OK || out != 1) continue;
+        if (g_api->ped_targets_player(g_api->context, f.h, &out) != KEROSENE_OK || out != 1) {
+            // Clean probe: reset the back-off so a later, isolated slip starts again at 4 s.
+            if (f.playerBackoffStep != 0) {
+                f.playerBackoffStep = 0;
+                f.playerBackoffUntil = 0.0;
+            }
+            continue;
+        }
         ++g_hostileDetected;
         if (g_role >= 0 && g_role < 3) ++g_hostileByRole[g_role];
-        // 0.5.13 review c: every detection arms the per-fighter cooldown, including the branches that do not re-task.
-        f.playerFixUntil = g_elapsed + kHostileFixCooldownS;
         const bool recur = f.hostileFixes > 0;
-        if (recur) ++g_hostileRecur;  // 0.5.13 review g: detected again after a correction
-        const float d = havePos ? dist3(f.pos, playerAt) : 0.f;
-        // 0.5.13 review g: diagnostics that separate the candidate causes (all from values this build can read).
+        if (recur) ++g_hostileRecur;  // detected again after a correction (held after correction)
+        KeroVec3 here{};
+        pedCurrentPos(f, here);
+        const float d = havePos ? dist3(here, playerAt) : -1.f;  // 0.5.13 ABI 1.15: real distance (was 0 m)
         char state[96];
         const uint32_t expectedSide = fighterSideFor(f.faction, f.holdout);
         const uint32_t actualSide = hasGetSide ? g_api->ped_get_side(g_api->context, f.h) : 0u;
@@ -9174,55 +9393,72 @@ void hostilePlayerPass() {
             busy = "pending arm/resupply";
         const uint32_t side = expectedSide;
         const bool holdoutNow = f.holdout && g_truceActive && g_warPoliceTruce;
-        // 0.5.13 review 4: a busy fighter still gets its side and the player relation re-applied (no task change), so
-        // a stray fight is at least backed by the right relationship while he runs back, resupplies or crew-arms.
+        // Always re-apply side and the player relation (busy or not, before any other decision).
         if (side) g_api->ped_set_side(g_api->context, f.h, side);
         applyPlayerRelationToSide(holdoutNow ? kHoldoutBase + f.faction : f.faction);
+        // Read hurt-by-player only on a hostile detection (never for clean probes, never for police/animals).
+        int hurt = -1;
+        if (hasHurtByPlayer()) {
+            int32_t hv = 0;
+            if (g_api->ped_hurt_by_player(g_api->context, f.h, &hv) == KEROSENE_OK) hurt = hv ? 1 : 0;
+        }
+        f.hurtSeen = hurt;
+        if (hurt == 1) ++g_hostileHurt;
         if (busy) {
             ++g_hostileSkipped;
-            if (g_elapsed - g_hostileBusyLogAt >= 10.0) {  // own throttle for the busy lines
+            if (g_elapsed - g_hostileBusyLogAt >= 10.0) {  // own throttle for the busy (relation-only) lines
                 g_hostileBusyLogAt = g_elapsed;
                 logf(KEROSENE_LOG_INFO,
-                     "hostile: faction %d role %s targets the player at %.0f m; side and player relation re-applied, "
-                     "not re-tasked (%s)%s; wanted %s; side %08X expected %08X; age %.0f s (%s); alliance %d truce %d; "
-                     "fix #%d",
-                     f.faction, roleName(), double(d), busy, recur ? "; correction did not hold" : "",
-                     wantedStateText(state, sizeof state), unsigned(actualSide), unsigned(expectedSide),
-                     g_elapsed - f.spawnAt, spawnKindName(f.spawnKind), g_wantedAllyActive ? 1 : 0,
-                     g_truceActive ? 1 : 0, f.hostileFixes);
+                     "hostile: faction %d role %s targets the player at %.0f m (hurt by player %s); side and player "
+                     "relation re-applied, not re-tasked (%s)%s; wanted %s; side %08X expected %08X; age %.0f s (%s); "
+                     "alliance %d truce %d; fix #%d",
+                     f.faction, roleName(), double(d), hurtByPlayerText(hurt), busy,
+                     recur ? "; correction did not hold" : "", wantedStateText(state, sizeof state), unsigned(actualSide),
+                     unsigned(expectedSide), g_elapsed - f.spawnAt, spawnKindName(f.spawnKind),
+                     g_wantedAllyActive ? 1 : 0, g_truceActive ? 1 : 0, f.hostileFixes);
             }
             continue;
         }
-        const KeroHandle target = chooseTarget(f, g_havePlayer);
-        const char* how = "hold order";
-        if (handleValid(target)) {
-            how = "normal target";
-            g_api->ped_fight(g_api->context, f.h, target);
-            f.orderedPlayer = sameHandle(target, g_player);
-        } else {
-            KeroVec3 here{};
-            pedCurrentPos(f, here);  // 0.5.13 review f: hold at the current ped position, not a stale poll
-            g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
-            f.orderedPlayer = false;
-            ++g_hostileHold;
+        // No window while the wanted alliance is active, or for busy fighters (handled above).
+        if (!g_wantedAllyActive && retaliationWindowHolds(f, hurt, true)) {
+            f.playerFixUntil = g_elapsed + 4.0;  // still throttles repeat counting of the window holds
+            if (g_elapsed - g_hostileBusyLogAt >= 10.0) {
+                g_hostileBusyLogAt = g_elapsed;
+                logf(KEROSENE_LOG_INFO,
+                     "hostile: faction %d role %s targets the player at %.0f m (hurt by player %s); retaliation window, "
+                     "not corrected (%.0f s left); wanted %s; age %.0f s (%s)",
+                     f.faction, roleName(), double(d), hurtByPlayerText(hurt),
+                     double(std::max(0.0, f.retaliationUntil - g_elapsed)), wantedStateText(state, sizeof state),
+                     g_elapsed - f.spawnAt, spawnKindName(f.spawnKind));
+            }
+            continue;
         }
+        if (g_elapsed < f.playerBackoffUntil) continue;  // backing off after a correction that did not hold
+        // Non-busy, on foot, friendly: clear the old fight task now, issue the new order next tick.
+        const bool cleared = clearFighterTasks(f, true);
+        f.pendingReissue = true;
+        if (recur) f.playerBackoffStep = std::min(f.playerBackoffStep + 1, 3);
+        f.playerBackoffUntil = g_elapsed + hostileBackoffFor(f.playerBackoffStep);
         ++f.hostileFixes;
         ++g_hostileCorrected;
         if (g_elapsed - g_hostileLogAt >= 10.0) {
             g_hostileLogAt = g_elapsed;
             logf(KEROSENE_LOG_INFO,
-                 "hostile: faction %d role %s targets the player at %.0f m; side and player relation re-applied, %s%s; "
-                 "wanted %s; side %08X expected %08X; age %.0f s (%s); alliance %d truce %d; fix #%d",
-                 f.faction, roleName(), double(d), how, recur ? " (correction did not hold)" : "",
-                 wantedStateText(state, sizeof state), unsigned(actualSide), unsigned(expectedSide),
-                 g_elapsed - f.spawnAt, spawnKindName(f.spawnKind), g_wantedAllyActive ? 1 : 0,
-                 g_truceActive ? 1 : 0, f.hostileFixes);
+                 "hostile: faction %d role %s targets the player at %.0f m (hurt by player %s); side and player "
+                 "relation re-applied, %s, order next tick%s; wanted %s; side %08X expected %08X; age %.0f s (%s); "
+                 "alliance %d truce %d; fix #%d",
+                 f.faction, roleName(), double(d), hurtByPlayerText(hurt),
+                 cleared ? "tasks cleared" : (hasClearTasks() ? "clear failed" : "no task clear"),
+                 recur ? " (correction did not hold)" : "", wantedStateText(state, sizeof state), unsigned(actualSide),
+                 unsigned(expectedSide), g_elapsed - f.spawnAt, spawnKindName(f.spawnKind),
+                 g_wantedAllyActive ? 1 : 0, g_truceActive ? 1 : 0, f.hostileFixes);
         }
     }
     g_hostileCursor = (last + 1) % total;
+#else
+    (void)g_fighters;
 #endif
 }
-
 void recordDeath(int faction) {
     ++g_deaths;
     if (faction >= 0 && faction < kSideCount) ++g_deathsByFaction[faction];
@@ -11565,6 +11801,9 @@ void tickWar(double dt) {
         animalPass();
     }
     if (g_warActive) {
+        // 0.5.13 ABI 1.15: player_ped every tick while a war runs, so a dead/respawning player clears g_havePlayer
+        // at once and a respawn/character swap re-applies the relations and re-targets the fighters on the player.
+        refreshPlayerHandle();
         // 0.5.13 wanted alliance: state machine from this tick's wanted snapshot, then the cheap 1 Hz re-apply of
         // the role relations (also restores them if the player ped or its group changed).
         updateWantedAlliance(false);
@@ -12284,7 +12523,7 @@ void buildMenus() {
     }
 
     if (g_youMenu) {
-        saveItem(g_api->add_list(ctx, g_youMenu, "Role", "Watching keeps you out of the fight; Target makes you the enemy. While the player has any wanted level (white or red stars, law score or heat), every gang faction is the player's companion in every role, Target and Join faction A included; law and animals keep their normal relation.",
+        saveItem(g_api->add_list(ctx, g_youMenu, "Role", "Watching keeps you out of the fight; Target makes you the enemy. While the player has any wanted level (white or red stars, law score or heat), every gang faction is the player's companion in every role, Target and Join faction A included; law and animals keep their normal relation. With Kerosene ABI 1.15 the player is really found, so Target and Join faction A order fighters at the player (harder than before); gangs are shootable (one-way friendly relation) and friendly fighters attacking the player are corrected with a task clear and a new order, with one 15 s non-interference window if the player shot them first.",
                                  kRoleOptions, 3, g_role, onRole, nullptr));
         saveItem(g_api->add_toggle(ctx, g_youMenu, "Keep wanted down",
                                    "Clear the wanted level about once a second, only if it was 0 when the war began. "
