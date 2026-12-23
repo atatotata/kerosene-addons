@@ -542,6 +542,10 @@ std::atomic<int> g_cleanupPending{0};
 
 bool g_warActive = false;
 double g_elapsed = 0.0;
+// 0.5.13 review: separate monotonic ally-assist clock (g_elapsed resets at war start) and early declarations.
+double g_allyNow = 0.0;
+std::atomic<unsigned> g_allyGen{0};
+std::atomic<int> g_allyInFlight{0};
 int g_deaths = 0;
 int g_perFaction = 8;
 int g_animalCount = 0;
@@ -3317,8 +3321,10 @@ int waveReservePending() {
 // pending spawns), cleanup in flight, pending car/air/transport/moving crews, in-flight foot-wave/relocate peds
 // (waveReservePending) and the combined truce + wanted-cop slot reserve.
 int spawnRoom(int cap) {
+    // 0.5.13 review 10: shared formula also subtracts peds asked of in-flight ally spawn jobs.
     return cap - ownedPedCount() - g_cleanupPending.load() - carCrewPending() - airCrewPending() -
-           transportCrewPending() - movingCrewPending() - waveReservePending() - truceReserveSlots(cap);
+        transportCrewPending() - movingCrewPending() - waveReservePending() - truceReserveSlots(cap) -
+        g_allyInFlight.load();
 }
 const char* intensityName() {
     return g_intensity == 0 ? "Skirmish" : (g_intensity == 1 ? "Brawl" : "Warzone");
@@ -3824,8 +3830,8 @@ struct SpawnSide {
     uint32_t base = 0;
     // faction side (g_sides[faction] at post time)
     uint32_t holdout = 0;  // holdout side while a truce holdout applies, else 0
-    int holdoutPct = 0;
-    // truce holdout percentage at post time (0 = never roll)
+    int holdoutPct = 0;    // truce holdout percentage at post time (0 = never roll)
+    unsigned allyGen = 0;  // 0 = war spawn (needs !g_cancelSpawn); else the ally generation (needs that gen alive)
 };
 SpawnSide spawnSideFor(int faction) {
     SpawnSide s;
@@ -3887,8 +3893,7 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         // 0.5.13 review 1: the ped gets its army side right after spawn, so it never sits in the game's default
         // group until configureFighter (up to one UI tick). Snapshot side from the job context; epoch/cancel guarded.
         const bool holdoutRoll = ss.holdoutPct > 0 && ss.holdout != 0 && int(rnd() % 100u) < ss.holdoutPct;
-        const uint32_t earlySide = holdoutRoll ? ss.holdout : ss.base;
-        if (earlySide && g_api && !g_cancelSpawn && epoch == g_warEpoch.load())
+        const uint32_t earlySide = holdoutRoll ? ss.holdout : ss.base;    if (earlySide && g_api && epoch == g_warEpoch.load() && (!g_cancelSpawn || (ss.allyGen != 0 && ss.allyGen == g_allyGen.load())))
             g_api->ped_set_side(g_api->context, h, earlySide);
         // Spawned: fall through to the fighter setup below with `name`, `q` and `h` in scope.
         // 0.5.12: arm verdict (WPN_*): WPN_MELEE = nothing in hand was found and the melee bat fallback was given;
@@ -4371,12 +4376,13 @@ uint32_t blipColourId(int faction) {
     return kIds[faction % 5];
 }
 void attachBlip(Fighter& f) {
-    if (!g_blips || !hasBlips(g_api) || f.blip > 0 || !handleValid(f.h)) return;
-    const int32_t b = g_api->blip_attach(g_api->context, f.h, blipSprite(f.faction), blipColour(f.faction));
+    if (!g_blips || !hasBlips(g_api) || f.blip > 0 || !handleValid(f.h)) return;    // 0.5.13 review: ally-assist fighters get their own companion/teal friendly blip, not faction 5's style.
+    const int styleSlot = f.allyAssist ? 2 : f.faction;
+    const int32_t b = g_api->blip_attach(g_api->context, f.h, blipSprite(styleSlot), blipColour(styleSlot));
     if (b > 0) {
         f.blip = b;
         if (hasBlipColour()) {
-            if (g_api->blip_colour(g_api->context, b, blipColourId(f.faction)) == KEROSENE_OK) ++g_blipColourOk;
+            if (g_api->blip_colour(g_api->context, b, blipColourId(styleSlot)) == KEROSENE_OK) ++g_blipColourOk;
             else ++g_blipColourFailed;
         }
     }
@@ -8315,6 +8321,7 @@ bool launcherVehicleOrderPass(Fighter& f, const std::vector<VehicleTarget>& targ
 }
 
 void startWar() {
+    endAllyAssist("war started");  // 0.5.13 review 2: an active encounter ends before a war starts (even if only in-flight spawns exist)
     if (!g_world) return;
     // A start while one runs is a restart: tear the old war (and its in-flight spawns and cars) down first.
     if (g_warActive || ownedPedCount() > 0 || !g_cars.empty() || !g_aircraft.empty() || !g_transports.empty() ||
@@ -8885,6 +8892,7 @@ void startWar() {
 }
 
 void stopWar(const char* reason) {
+    endAllyAssist("war stopped");  // 0.5.13 review 2: before the idle early return as well
     if (!g_warActive && ownedPedCount() == 0 && g_cars.empty() && g_aircraft.empty() && g_transports.empty() &&
         movingUsedSlots() == 0 && g_movingJobs.load() <= 0) {
         // Even an idle stop reports the (empty) cleanup, so every stop path has the same confirmation line.
@@ -8892,10 +8900,7 @@ void stopWar(const char* reason) {
         logf(KEROSENE_LOG_INFO, "cleanup also removed 0 transport vehicle(s)");
         if (reason) note(reason);
         return;
-    }
-    endAllyAssist("war stopped");  // 0.5.13 ally assist: Stop War / Clean up now ends an encounter too
-
-    // Capture the result before anything is despawned.
+    }    // Capture the result before anything is despawned.
     int alivePer[kSideCount] = {};
     for (int i = 0; i < kSideCount; ++i) alivePer[i] = factionAlive(i);
     int winner = -1, best = 0;
@@ -10956,8 +10961,7 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
         if (isPartnerFaction(i)) ++gangs;
     for (Fighter& f : g_fighters) {
         // 0.5.8: wanted cops keep their police side and loadout through a truce too (holdout never applies).
-        // 0.5.10: law plan fighters are not partners, so they never roll holdouts either.
-        if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop) continue;
+        // 0.5.10: law plan fighters are not partners, so they never roll holdouts either.        if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop || f.allyAssist) continue;  // review 5
         f.holdout = isPartnerFaction(f.faction) && truceRollHoldout();
         if (f.holdout) {
             ++holdouts;
@@ -12649,9 +12653,8 @@ struct AllyCleanCtx {
 };
 std::mutex g_allyQMutex;
 std::deque<AllySpawnResult> g_allySpawnedQ;
-std::atomic<unsigned> g_allyGen{0};  // encounter generation: stale spawn results are despawned, never adopted
-std::atomic<int> g_allyInFlight{0};  // peds asked of in-flight spawn jobs (room accounting)
 bool g_allyRoomWarned = false;
+double g_allyPollTimer = 0.0;
 bool g_allyActive = false;
 uint32_t g_allySide = 0;
 int g_allyPlanIdx = 0;
@@ -12798,15 +12801,20 @@ int allyScanLaw(const KeroVec3& centre, std::vector<AllyTarget>& out) {
 // auto-spawns.
 void allyOfferPass(double dt) {
     if (!g_allyAutoOffer || g_allyActive || (g_backupEpisode && g_warWantedBackup) || g_truceActive ||
-        (g_warMoving && g_movingRolling) || g_elapsed < g_allyCooldownUntil) {
+        (g_warMoving && g_movingRolling) || g_allyNow < g_allyCooldownUntil) {
         g_allyOfferHold = 0.0;
         return;
+    }    g_allyOfferTimer += dt;
+    if (g_allyOfferTimer < 1.0) return;
+    g_allyOfferTimer = 0.0;
+    if (!g_warActive) {
+        // 0.5.13 review 3: offer runs standalone, so refresh the player handle here at the offer's 1 Hz cadence.
+        KeroHandle ph{};
+        if (findPlayer(&ph)) { g_player = ph; g_havePlayer = true; }
+        else { g_havePlayer = false; g_player = KEROSENE_HANDLE_NONE; }
     }
     KeroVec3 pp{};
     if (!allyPlayerPos(pp) || !g_havePlayer) { g_allyOfferHold = 0.0; return; }
-    g_allyOfferTimer += dt;
-    if (g_allyOfferTimer < 1.0) return;
-    g_allyOfferTimer = 0.0;
     std::vector<AllyTarget> law;
     const int n = allyScanLaw(pp, law);
     bool ok = n >= 3;
@@ -12849,8 +12857,8 @@ void allyOfferPass(double dt) {
         g_allyOffered = true;
         ++g_allyOffers;
         note("Ped War: law is surrounding you - locals are ready to help (press the Call local allies hotkey or use Ally assist menu).");
-        if (g_elapsed - g_allyOfferLogAt >= 10.0) {
-            g_allyOfferLogAt = g_elapsed;
+        if (g_allyNow - g_allyOfferLogAt >= 10.0) {
+            g_allyOfferLogAt = g_allyNow;
             logf(KEROSENE_LOG_INFO, "ally: offer (law %d within %.0f m, 3+ quadrants, pre-engagement; wanted %d)", n,
                  double(kAllyAssistRadius), g_wantedSnap.wanted);
         }
@@ -12871,8 +12879,7 @@ void allySpawnStage(const KeroVec3& pp) {
     if (want <= 0) return;
     // 0.5.13 review M2: shared room formula (cap minus owned/pending/cleanup/reserves), also minus ally peds
     // already asked of in-flight jobs. Spawn what fits; a shortfall is accumulated for the summary.
-    const int hostCap = std::min(g_maxTotal > 0 ? g_maxTotal : worldPedLimit(), worldPedLimit());
-    const int room = spawnRoom(hostCap) - g_allyInFlight.load();
+    const int hostCap = std::min(g_maxTotal > 0 ? g_maxTotal : worldPedLimit(), worldPedLimit());    const int room = spawnRoom(hostCap);  // review 10: includes g_allyInFlight in the shared formula
     const int cnt = std::min(want, std::max(0, room));
     if (cnt < want) {
         g_allyShort += want - cnt;
@@ -12917,8 +12924,8 @@ void allySpawnStage(const KeroVec3& pp) {
     for (int i = 0; i < kMaxFactions; ++i) c->anchors[i] = (g_anchor[i].x == 0.f && g_anchor[i].y == 0.f) ? c->anchor : g_anchor[i];
     c->epoch = g_warEpoch.load();
     c->ss.base = g_allySide;  // early side right after spawn
-    c->ss.holdout = 0;
-    c->ss.holdoutPct = 0;
+    c->ss.holdout = 0;    c->ss.holdoutPct = 0;
+    c->ss.allyGen = g_allyGen.load();  // review 6: early side allowed on the worker when no war is cancel-flagged
     c->count = cnt;
     g_allyInFlight.fetch_add(cnt);
     if (g_api->post_job(g_api->context, "Ped War: ally spawn", allySpawnJob, c) != KEROSENE_OK) {
@@ -12976,12 +12983,11 @@ void endAllyAssist(const char* why) {
     g_allyTargets.clear();
     g_allyStage = 0;
     g_allyOfferHold = 0.0;
-    g_allyCooldownUntil = g_elapsed + kAllyCooldownS;
+    g_allyCooldownUntil = g_allyNow + kAllyCooldownS;
     g_allyFinite = false;
     ++g_allyEnds;
-    logf(KEROSENE_LOG_INFO,
-         "ally assist: ended (%s) after %.0f s: calls %d, allies spawned %d (short %d), law seen %d, last engaged %d, allies cleaned %d",
-         why ? why : "end", double(g_elapsed - g_allyStartAt), g_allyCalls, g_allySpawned, g_allyShort, g_allyLawSeen,
+    logf(KEROSENE_LOG_INFO, "ally assist: ended (%s) after %.0f s: calls total %d, this encounter spawned %d (short %d), law seen %d, last engaged %d, allies cleaned %d",
+         why ? why : "end", double(g_allyNow - g_allyStartAt), g_allyCalls, g_allySpawned, g_allyShort, g_allyLawSeen,
          g_allyEngaged, int(hs.size()));
     note("Ped War: ally assist ended.");
 }
@@ -13050,8 +13056,8 @@ void startAllyAssist(const char* how) {
         return;
     }
     if (g_warMoving && g_movingRolling) { note("Ped War: moving war is rolling; stop driving first."); return; }
-    if (g_elapsed < g_allyCooldownUntil) {
-        logf(KEROSENE_LOG_INFO, "ally: call ignored, %.0f s cooldown left", double(g_allyCooldownUntil - g_elapsed));
+    if (g_allyNow < g_allyCooldownUntil) {
+        logf(KEROSENE_LOG_INFO, "ally: call ignored, %.0f s cooldown left", double(g_allyCooldownUntil - g_allyNow));
         return;
     }
     KeroVec3 pp{};
@@ -13070,12 +13076,17 @@ void startAllyAssist(const char* how) {
     g_allyPlanned = allySelectedCount();
     if (g_allyPlanned <= 3) { g_allyStages[0] = 1; g_allyStages[1] = 1; g_allyStages[2] = 1; }
     else if (g_allyPlanned <= 5) { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 1; }
-    else { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 3; }
-    ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
+    else { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 3; }    ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
+    g_allySpawned = 0;  // 0.5.13 review 7: per-encounter counters
+    g_allyShort = 0;
+    g_allyLawSeen = 0;
+    g_allyEngaged = 0;
+    g_allyPollTimer = 0.0;
+    g_allyCooldownUntil = 0.0;
     g_allyActive = true;
     g_allyAssistActive = true;
-    g_allyStartAt = g_elapsed;
+    g_allyStartAt = g_allyNow;
     g_allyStartPos = pp;
     g_allyStage = 0;
     g_allyStageTimer = 0.0;
@@ -13096,10 +13107,23 @@ void startAllyAssist(const char* how) {
          (g_allyFinite && hasAmmoSet()) ? ammoBudget() : 0);
     allySpawnStage(pp);  // first stage immediately
 }
+int allyAliveCount() {
+    int n = 0;
+    for (const Fighter& f : g_fighters)
+        if (f.allyAssist && f.alive && !f.despawned) ++n;
+    return n;
+}
 void allyAssistPass(double dt) {
     if (!g_api || !g_live) return;
-    // A live helper: drains/cleans even when the feature is off or the encounter ended (stale in-flight results).
     allyDrainSpawnResults(g_allyActive && g_allyAssistEnabled);
+    // 0.5.13 review 1: standalone (no war) allies are polled here every 0.5 s like tickWar does in a war:
+    // alive/pos/hp refresh, deaths, and corpse cleanup. No double polling in a war (tickWar polls).
+    if (!g_warActive) {
+        g_allyPollTimer += dt;
+        if (g_allyPollTimer >= 0.5) { g_allyPollTimer = 0.0; pollFighters(); despawnCorpses(); }
+    } else {
+        g_allyPollTimer = 0.0;
+    }
     if (g_allyAssistEnabled && !g_allyActive) allyOfferPass(dt);  // offer only; inert when disabled
     if (!g_allyActive) return;
     // 0.5.13 review H1: outside a war nothing else refreshes the player handle for the ally pass.
@@ -13119,7 +13143,7 @@ void allyAssistPass(double dt) {
         g_allyVehSec = 0.0;
         if (dist3(pp, g_allyStartPos) > kAllyEndDist) { endAllyAssist("player left the area"); return; }
     }
-    if (g_elapsed - g_allyStartAt >= kAllyTimeoutS) { endAllyAssist("timeout"); return; }
+    if (g_allyNow - g_allyStartAt >= kAllyTimeoutS) { endAllyAssist("timeout"); return; }
     if (g_truceActive) { endAllyAssist("police truce started"); return; }
     if (g_warActive && g_warWantedBackup && g_backupEpisode) { endAllyAssist("wanted backup started"); return; }
     // Staged spawn.
@@ -13137,8 +13161,8 @@ void allyAssistPass(double dt) {
         allyScanLaw(pp, g_allyTargets);
         if (int(g_allyTargets.size()) > g_allyLawSeen) g_allyLawSeen = int(g_allyTargets.size());
         if (g_allyTargets.empty()) {
-            if (g_allyNoTargetSince <= 0.0) g_allyNoTargetSince = g_elapsed;
-            else if (g_elapsed - g_allyNoTargetSince >= kAllyNoTargetEndS) { endAllyAssist("no law targets"); return; }
+            if (g_allyNoTargetSince <= 0.0) g_allyNoTargetSince = g_allyNow;
+            else if (g_allyNow - g_allyNoTargetSince >= kAllyNoTargetEndS) { endAllyAssist("no law targets"); return; }
         } else {
             g_allyNoTargetSince = 0.0;
         }
@@ -13148,12 +13172,23 @@ void allyAssistPass(double dt) {
     if (g_allyRetargetTimer >= kAllyRetargetS) {
         g_allyRetargetTimer = 0.0;
         allyRetargetAll();
+    }    // 0.5.13 review 4: every stage done, nothing in flight and no living ally -> end (clear note if none spawned).
+    if (g_allyStage >= 3 && g_allyInFlight.load() <= 0 && allyAliveCount() == 0) {
+        if (g_allySpawned <= 0) {
+            logLine(KEROSENE_LOG_WARNING, "ally assist: no allies could be spawned (room or spawn failure); ending.");
+            note("Ped War: no room or the spawn failed - no allies came.");
+            endAllyAssist("nothing spawned");
+        } else {
+            endAllyAssist("all allies down");
+        }
+        return;
     }
-    // Telemetry every 5 s while active (rate limited).
-    if (g_elapsed - g_allyOfferLogAt >= 5.0) {
-        g_allyOfferLogAt = g_elapsed;
-        logf(KEROSENE_LOG_INFO, "ally: active %.0f s, allies %d, law targets %d, engaged %d, stage %d",
-             double(g_elapsed - g_allyStartAt), g_allySpawned, int(g_allyTargets.size()), g_allyEngaged, g_allyStage);
+    // Telemetry every 5 s while active (rate limited): alive of spawned this encounter.
+    if (g_allyNow - g_allyOfferLogAt >= 5.0) {
+        g_allyOfferLogAt = g_allyNow;
+        logf(KEROSENE_LOG_INFO, "ally: active %.0f s, allies alive %d/%d spawned, law targets %d, engaged %d, stage %d",
+             double(g_allyNow - g_allyStartAt), allyAliveCount(), g_allySpawned, int(g_allyTargets.size()),
+             g_allyEngaged, g_allyStage);
     }
 }
 void KEROSENE_CALL onAllyCallAction(void*) { startAllyAssist("menu"); }
@@ -13246,7 +13281,7 @@ void buildMenus() {
     if (g_allyMenu) {
         g_api->add_link(ctx, g_root, "Ally assist", "Call local NPCs to fight surrounding law enforcement (off by default).", g_allyMenu);
         saveItem(g_api->add_toggle(ctx, g_allyMenu, "Ally assist",
-                                   "Off by default: the whole feature is inert. On: a hotkey or 'Call local allies' spawns local allies from the plan's gang model pools to fight ambient law enforcement around you (wanted or not). One encounter at a time; standalone or during a war. Target center: 'Call locals' hotkey (rebindable in Settings > Hotkeys). Uses the game's law AI reaction to NPCs, which is unverified in game.",
+                                   "Off by default: the whole feature is inert. On: a hotkey or 'Call local allies' spawns local allies from the plan's gang model pools to fight ambient law enforcement around you (wanted or not). One encounter at a time; standalone or during a war. Also works with no war running (F9 is rebindable in Settings > Hotkeys). Whether the game's law AI reacts to these NPCs is unverified in game.",
                                    g_allyAssistEnabled, onAllyEnable, nullptr));
         saveItem(g_api->add_toggle(ctx, g_allyMenu, "Auto-offer",
                                    "Off by default. On: when 3+ ambient law peds surround you on foot in a ring (3 of 4 sides, 8-60 m, mostly not yet engaging you) for 4 s, a corner note offers to press the call hotkey (no auto spawn). Skipped during a police truce, wanted backup episode, moving war or cooldown.",
@@ -13739,8 +13774,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
             drainAircraft();
             drainTransports();
             // 0.5.13 review H1: the ally-assist clock runs with no war active too, and the pass is called from
-            // this outer tick regardless of the war state (no double call: tickWar no longer calls it).
-            if (g_live && !g_warActive) g_elapsed += dt;
+            // this outer tick regardless of the war state (no double call: tickWar no longer calls it).            if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
             if (g_warActive && g_live) tickWar(dt);
             if (g_live) allyAssistPass(dt);
         }, nullptr) != KEROSENE_OK)

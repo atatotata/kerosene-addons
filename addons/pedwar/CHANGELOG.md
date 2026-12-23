@@ -3,7 +3,7 @@
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own `addon_info.version`, not a SemVer promise. Ped War is built against
-the custom Kerosene World API fork (fork addon ABI 1.14, minor 14, rebased on
+the custom Kerosene World API fork (fork addon ABI 1.16, minor 16, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
 unavailable, (before World API 1.9) the world-ped cap falls back to the compiled 48, (before 1.11) Wanted back
 uses `wanted_get` stars only, (before 1.12) vehicle, aircraft and boat crews keep the category models, (before
@@ -35,6 +35,8 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 - Review carry-over: `launcherSavedRounds = -1` on both failed-job-post paths (AA arm post, buster arm post).
 
 ### Fixed
+
+- **Integration review fixes (0.5.13-dev, build-validated only, not verified in-game)**: standalone ally encounters now poll their fighters every 0.5 s and run corpse cleanup from allyAssistPass when no war is active (deaths noticed, positions refreshed, no double polling in a war). Ally-assist uses its own monotonic clock (g_allyNow, advanced every live outer tick) instead of g_elapsed, which startWar resets to 0; g_elapsed is no longer advanced outside a war. startWar always ends an active encounter first and stopWar ends it before its idle early return (in-flight-only case included). The auto-offer refreshes the player handle standalone at its 1 Hz cadence. An encounter ends when all stages are done, nothing is in flight and no ally is alive (note and warning when nothing could be spawned). startTruce skips ally fighters. Early spawn side (spawnOne) is allowed for an ally generation matching g_allyGen even with g_cancelSpawn set (war guard unchanged). Per-encounter reset of spawned/short/law-seen counters; active telemetry logs alive/spawned; ally blip uses the companion style/teal colour (index 2), not faction 5; spawnRoom subtracts g_allyInFlight so in-flight allies count against every room check (stage no longer double-subtracts). Docs: CHANGELOG preamble ABI 1.16, INSTALL trains sentence repaired, garbled "Target center" tooltip text removed, README updated.
 
 - **Fixed-at-start free-camera zone centre (0.5.13-dev, build-validated only, not verified in-game; needs Kerosene ABI 1.16 header f06957f)**: at war start in Fixed at start mode with `freecam_pos` present, the creator/free camera X/Y is used as the zone centre when it answers OK, keeping the player Z (camera height is ignored so anchors, spawn centre and clampToZone stay at ground level), logged once as coming from the creator/free camera X/Y; NOT_FOUND (no free camera) silently keeps the player position, any other rc logs a warning once and falls back. Follow player mode, moving war and every other player read stay on `player_pos`; snapshot at start only. Header re-vendored from ker-wide145 f06957f (ABI 1.16).
 

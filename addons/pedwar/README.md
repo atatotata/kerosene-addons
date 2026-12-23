@@ -643,6 +643,8 @@ enforcement. The aim is assistance for the player character, not a police factio
 - **Logs**: `ally assist: called ...`, `ally: active ...` every 5 s while running, `ally: offer ...`,
   `ally assist: ended (...)`; telemetry is unchanged when the feature is off.
 
+- **Standalone and clocks**: with no war running the pass polls allies every 0.5 s and runs corpse cleanup itself, and the ally encounter uses its own monotonic clock (not `g_elapsed`, which a war start resets). A war start ends an active encounter first (Stop War too, before its idle early return). Auto-offer refreshes the player handle standalone. An encounter also ends when every stage finished, nothing is in flight and no ally is alive (clear note if nothing could spawn). Ally blips use the companion/teal style. In-flight ally peds count against `spawnRoom` for every spawn.
+
 - **War isolation and limits**: allies are flagged `allyAssist` and kept out of every war fighter loop (alive/total/
   HP/telemetry counts, centroids, enemy queries, chooseTarget/target resolution, vehicle target collection,
   catch-up/relocate, push/pursuit, escalation upgrades, AA picker, wanted backup/buster loops, recruit/truce
