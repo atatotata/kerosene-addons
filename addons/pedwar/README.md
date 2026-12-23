@@ -573,7 +573,7 @@ Addons > Ped War
   retaliation window, and it does not touch weapons or the finite-ammo tracker. The crosshair effect of the
   one-way relation is intended but untested. This holds for unprovoked attacks; when the player shoots a friendly fighter first, the
   recommended default leaves that one fighter uncorrected for 15 s (one window only), then corrects him normally -
-  no window during the wanted alliance. Fighters in a vehicle, AA gunners,
+  no window during the wanted alliance. While a non-alliance retaliation window is open on a non-busy on-foot fighter, retargetAll, the stalemate push and pursuit skip him so he keeps fighting back, and he gets a normal order when it ends. An ammo-melee order on the player is released like any other player order; orders after a clear always go out on a later tick and those fighters are skipped by the passes until then; unsafe-moment retries are not counted as new detections and a failed target read is not a clean probe. Moving war (which needs the real player handle) is effectively newly active with ABI 1.15 player_ped. Fighters in a vehicle, AA gunners,
   empty fighters running back and fighters with a pending arm/resupply are counted, keep their side and player
   relation re-applied, and are never cleared or re-tasked; the same holds for a `ped_clear_tasks` before the hold
   order when a role change or the wanted alliance makes an ordered player invalid. The host's `ped_fight` is

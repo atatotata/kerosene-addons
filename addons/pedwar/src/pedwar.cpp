@@ -382,6 +382,7 @@ int ammoMeleeTries = 0;            // bat give attempts queued this empty episod
     double playerBackoffUntil = 0.0;
     int playerBackoffStep = 0;
     bool pendingReissue = false;
+    double pendingReissueAt = -1.0;  // 0.5.13 review 2: g_elapsed when pendingReissue was set (issue only later)
     int hurtByPlayerLast = -1;
     bool hurtCounted = false;
     double retaliationUntil = 0.0;
@@ -443,6 +444,7 @@ KeroHandle chooseTarget(const Fighter& f, bool withPlayer);  // defined with ret
 void retargetAll();  // 0.5.13 review M3: updateAntiAir re-tasks released gunners right away
 int clearFighterTasks(Fighter& f, bool playerAlive);  // 0.5.13 ABI 1.15: ped_forget_player/ped_clear_tasks wrapper (non-const: forget OK resets hurtByPlayerLast)
 bool hasForgetPlayerApi();  // 0.5.13 ABI 1.15: ped_forget_player present (once-per-war API line reads it)
+bool retaliationWindowOpen(const Fighter& f);  // 0.5.13 review 6: open non-alliance retaliation window on foot
 bool isPartnerFaction(int i);  // defined with the recruit classifier; used by the truce matrix, enemy test and side helper
 void releaseTruceCop(Fighter& f, const char* why, bool died);
 int releaseAllTrucePolice(const char* why, bool erase = true);
@@ -2565,6 +2567,9 @@ void ammoEmptyPass() {
             }
             g_api->ped_combat_style(g_api->context, f.h, KEROSENE_COMBAT_CHASE);
             const KeroHandle target = chooseTarget(f, g_havePlayer);
+            // 0.5.13 review 1: a melee order on the player is remembered so retargetAll releases him (clear + new
+            // order) when the player stops being a valid target; the melee state and weapon are untouched.
+            f.orderedPlayer = handleValid(target) && sameHandle(target, g_player);
             if (handleValid(target)) g_api->ped_fight(g_api->context, f.h, target);
             continue;
         }
@@ -9100,7 +9105,9 @@ void retargetAll() {
         if (!f.configured) configureFighter(f);
         if (f.animal) continue;
         if (f.aaRole) continue;  // anti-air crews keep the target set by updateAntiAir
-        if (ammoWalkingBack(f)) continue;  // 0.5.5: empty and walking to the anchor (retreat/resupply)
+        // 0.5.5: empty and walking to the anchor (retreat/resupply). 0.5.13 review 3/6: a fighter waiting for the
+        // order after a clear, or inside his open retaliation window, is left to that one order / window.
+        if (ammoWalkingBack(f) || f.pendingReissue || retaliationWindowOpen(f)) continue;
         // 0.5.13 review low: a fighter whose role targets the player (Target, Join A) keeps the player as target;
         // the vehicle pass only runs when the player is not the chosen target.
         if (!(g_havePlayer && wantsPlayer(f.faction)) && launcherVehicleOrderPass(f, vehTargets)) continue;
@@ -9300,6 +9307,9 @@ void processPlayerReissues() {
     int done = 0;
     for (Fighter& f : g_fighters) {
         if (!f.pendingReissue) continue;
+        // 0.5.13 review 2: only on a tick AFTER the clear was issued (g_elapsed strictly later). If the clock stalls
+        // (elapsed unchanged for 1 s) the order goes out anyway, so pendingReissue can never stick.
+        if (g_elapsed <= f.pendingReissueAt && g_elapsed - f.pendingReissueAt < 1.0) continue;
         f.pendingReissue = false;
         if (!f.alive || f.despawned || f.animal || f.inVehicle || !handleValid(f.h)) continue;
         if (f.aaRole || ammoWalkingBack(f)) continue;
@@ -9330,6 +9340,7 @@ void refreshPlayerHandle() {
                 f.orderedPlayer = false;
                 clearFighterTasks(f, false);  // player lost/dead: ped_clear_tasks only
                 f.pendingReissue = true;
+                f.pendingReissueAt = g_elapsed;
             }
             if (!g_playerLostLogged) {
                 g_playerLostLogged = true;
@@ -9353,6 +9364,7 @@ void refreshPlayerHandle() {
         f.orderedPlayer = false;
         clearFighterTasks(f, true);  // new living player: ped_forget_player (clears the old damage record too)
         f.pendingReissue = true;
+        f.pendingReissueAt = g_elapsed;
     }
     if (hadOld)
         logLine(KEROSENE_LOG_INFO, "alliance: player ped changed (respawn/swap); relations re-applied, fighters ordered at the player re-ordered");
@@ -9390,6 +9402,17 @@ bool retaliationWindowHolds(Fighter& f, int hurt, bool allowWindow, bool countTh
         return true;
     }
     return false;
+}
+// 0.5.13 review 6: an open retaliation window on a non-busy on-foot friendly fighter (not during the wanted
+// alliance, not AA, not in a vehicle, not running back or empty, no arm/resupply pending). retargetAll, the
+// stalemate push and pursuit skip him while this holds so he can fight back without being re-tasked at a gang
+// member; when the window ends (or on any detection after it) the normal passes order him again.
+bool retaliationWindowOpen(const Fighter& f) {
+    if (!g_retaliationEnabled || g_wantedAllyActive) return false;
+    if (f.retaliationUntil <= 0.0 || g_elapsed >= f.retaliationUntil) return false;
+    if (f.inVehicle || f.aaRole || ammoWalkingBack(f) || f.ammoEmptyAction != -1) return false;
+    if (f.ammoMeleePending || f.ammoResupplyPending || f.ammoResupplyCounting || f.launcherEquipPending) return false;
+    return true;
 }
 // Back-off after a correction that did not hold: 4, 8, 16, then 30 s. Step advances only on a repeat detection
 // after a correction; a clean probe resets it.
@@ -9431,7 +9454,9 @@ void hostilePlayerPass() {
         if (g_elapsed < f.playerFixUntil || g_elapsed < f.playerBackoffUntil) continue;
         ++checked;
         int32_t out = 0;
-        if (g_api->ped_targets_player(g_api->context, f.h, &out) != KEROSENE_OK || out != 1) {
+        const int32_t probeRc = g_api->ped_targets_player(g_api->context, f.h, &out);
+        if (probeRc != KEROSENE_OK) continue;  // 0.5.13 review 5: a failed read is unknown: not clean, not a detection
+        if (out != 1) {
             // Clean probe after the back-off expired: the correction held; reset to the 4 s step for a later slip.
             if (f.playerBackoffUntil > 0.0) ++g_hostileHeldOk;
             f.forgetRetries = 0;
@@ -9514,6 +9539,10 @@ void hostilePlayerPass() {
             if (f.forgetRetries < kForgetUnsafeRetries) {
                 ++f.forgetRetries;
                 f.playerFixUntil = g_elapsed + 1.0;
+                // 0.5.13 review 4: an unsafe-moment retry is the same detection, not a new detection/recurrence.
+                --g_hostileDetected;
+                if (g_role >= 0 && g_role < 3) --g_hostileByRole[g_role];
+                if (recur) --g_hostileRecur;
                 if (g_elapsed - g_hostileBusyLogAt >= 10.0) {
                     g_hostileBusyLogAt = g_elapsed;
                     logf(KEROSENE_LOG_INFO,
@@ -9528,6 +9557,7 @@ void hostilePlayerPass() {
         f.forgetRetries = 0;
         const bool cleared = crc == CLEAR_RESULT_OK;
         f.pendingReissue = true;
+        f.pendingReissueAt = g_elapsed;
         if (recur) f.playerBackoffStep = std::min(f.playerBackoffStep + 1, 3);
         f.playerBackoffUntil = g_elapsed + std::max(hostileBackoffFor(f.playerBackoffStep), kHostileProbeCooldownS);
         f.playerFixUntil = f.playerBackoffUntil;
@@ -9782,7 +9812,7 @@ void pushFaction(int faction) {
         for (size_t k = 0; k < members.size(); k += 2) {
             Fighter& f = g_fighters[members[k]];
             if (f.pursuing) continue;  // pursuit already moved it; the stalemate push skips it
-            if (ammoWalkingBack(f)) continue;  // 0.5.5: an empty fighter walks to its anchor, not to the push
+            if (ammoWalkingBack(f) || f.pendingReissue || retaliationWindowOpen(f)) continue;  // 0.5.5; 0.5.13 review 3/6
             KeroVec3 point{};
             point.x = f.pos.x + (target.x - f.pos.x) * 0.6f;
             point.y = f.pos.y + (target.y - f.pos.y) * 0.6f;
@@ -9944,7 +9974,9 @@ void pursuitPass(double dt) {
                 if (f.faction != faction || f.holdout != holdout || !f.alive || f.despawned || f.inVehicle ||
                     f.aaRole)
                     continue;
-                if (ammoWalkingBack(f)) continue;  // 0.5.5: empty fighters retreat to the anchor instead of pursuing
+                // 0.5.5: empty fighters retreat to the anchor instead of pursuing; 0.5.13 review 3/6: pending re-order
+                // or an open retaliation window also leaves the fighter alone until it ends.
+                if (ammoWalkingBack(f) || f.pendingReissue || retaliationWindowOpen(f)) continue;
                 members[memberCount++] = int(i);
             }
             if (memberCount == 0) continue;
@@ -12615,7 +12647,7 @@ void buildMenus() {
     }
 
     if (g_youMenu) {
-        saveItem(g_api->add_list(ctx, g_youMenu, "Role", "Watching keeps you out of the fight; Target makes you the enemy. While you have any wanted level, every gang faction is your companion in every role, Target and Join faction A included. With Kerosene ABI 1.15 the player is really found (Target and Join A are harder) and gangs are shootable; see the README.",
+        saveItem(g_api->add_list(ctx, g_youMenu, "Role", "Watching keeps you out of the fight; Target makes you the enemy. While you have any wanted level, every gang faction is your companion in every role, Target and Join faction A included. With Kerosene ABI 1.15 the player is really found (Target and Join A are harder) and gangs are expected to be shootable; see the README.",
                                  kRoleOptions, 3, g_role, onRole, nullptr));
         saveItem(g_api->add_toggle(ctx, g_youMenu, "Keep wanted down",
                                    "Clear the wanted level about once a second, only if it was 0 when the war began. "
