@@ -38,7 +38,7 @@ detection; ABI 1.15 adds ped_clear_tasks, ped_forget_player, player_ped, ped_hur
 task clear before the new order, the real player handle, the hurt-by-player probe and the
 one-way friendly relation believed to make gangs shootable; the alliance works on older hosts that
 have wanted_state_get); all under
-Addons > Ped War in the Kerosene menu. ABI 1.16 adds freecam_pos: in Fixed at start mode the zone centre can be the active creator/free camera position (expected, unverified in game), else the player position. Trains are disabled (since 0.5.4): the game
+Addons > Ped War in the Kerosene menu. ABI 1.16 adds freecam_pos: in Fixed at start mode the zone centre can be the active creator/free camera X/Y with the player Z kept (expected, unverified in game), else the player position. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
 Ped War is MIT-licensed. Source and releases:
