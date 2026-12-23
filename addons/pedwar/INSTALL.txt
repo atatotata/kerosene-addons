@@ -34,7 +34,7 @@ core behaviour (always on, no setting): while the player has any wanted state (w
 score or heat) every gang faction and holdout is the player's companion in every role, Target and
 Join faction A included, and friendly fighters that still target the player are detected through
 World API 1.14 (ped_targets_player) and re-tasked (needs Kerosene with World API 1.14 for the
-detection; ABI 1.15 adds ped_clear_tasks, player_ped, ped_hurt_by_player and player_side_relation_ex:
+detection; ABI 1.15 adds ped_clear_tasks, ped_forget_player, player_ped, ped_hurt_by_player and player_side_relation_ex:
 task clear before the new order, the real player handle, the hurt-by-player probe and the
 one-way friendly relation believed to make gangs shootable; the alliance works on older hosts that
 have wanted_state_get); all under

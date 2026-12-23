@@ -553,14 +553,27 @@ Addons > Ped War
   alliance also applies to target selection: while it is active no gang fighter chooses the player as a target.
 - **Friendly fighters attacking the player (0.5.13-dev).** With World API 1.14 (`ped_targets_player`) a
   round-robin probe checks a couple of living fighters per tick (UI fiber) for every fighter who should be friendly
-  under the current role and alliance (Watching, Join faction A's partners, every gang during the wanted alliance;
+  under the current role and alliance (Watching, Join faction A's partners, and every partner gang in every role
+  while the wanted alliance is active - `wantsPlayer` is false for them, so they are probed and corrected too;
   animals and AA gunners are skipped). On a hit the side and the side's player relation are re-applied, and with
-  World API 1.15 (`ped_clear_tasks`) the old fight task is cleared and the new order (normal new target, or a
+  World API 1.15 (`ped_forget_player` when present and the player is alive: immediate clear, forget the player as
+  target, clear the damage record; `ped_clear_tasks` otherwise and for the player lost/dead path) the old fight task
+  is cleared and the new order (normal new target, or a
   `ped_go_to` hold order at his own position when there is none) goes out on the next tick, so the game has
   dropped the old task first. Per-fighter back-off after a correction that did not hold: 4 s, 8 s, 16 s, then 30 s,
-  reset by a clean probe. This holds for unprovoked attacks; when the player shoots a friendly fighter first, the
-  recommended default leaves that one fighter uncorrected for 15 s (one window only, since `ped_hurt_by_player` is
-  sticky), then corrects him normally - no window during the wanted alliance. Fighters in a vehicle, AA gunners,
+  checked before probing so a fighter who keeps returning to the player is not probed again until it expires; only
+  a clean probe after the back-off resets the step to 4 s. Busy (vehicle, AA, ammo, pending arm) and
+  retaliation-window detections wait 4 s before the same fighter is probed again, so the counts stay comparable;
+  hurt-by-player is counted once per fighter (the same flag, so `ped_forget_player` clearing the game's damage
+  record does not recount him); the 15 s window rests on its own timer, not on the sticky flag staying 1, so it
+  cannot reopen even though the flag drops back to 0 after a correction. `ped_forget_player` BAD_ARG (unsafe
+  moment: climbing, vaulting, downed, more than 1.5 m above ground) is never replaced by a plain clear: the probe
+  retries 1 s later, up to 5 times, without counting a correction or raising the back-off step, then uses
+  `ped_clear_tasks` and the normal back-off. It is never used on police, animals, busy fighters or during the
+  retaliation window, and it does not touch weapons or the finite-ammo tracker. The crosshair effect of the
+  one-way relation is intended but untested. This holds for unprovoked attacks; when the player shoots a friendly fighter first, the
+  recommended default leaves that one fighter uncorrected for 15 s (one window only), then corrects him normally -
+  no window during the wanted alliance. Fighters in a vehicle, AA gunners,
   empty fighters running back and fighters with a pending arm/resupply are counted, keep their side and player
   relation re-applied, and are never cleared or re-tasked; the same holds for a `ped_clear_tasks` before the hold
   order when a role change or the wanted alliance makes an ordered player invalid. The host's `ped_fight` is
@@ -1373,7 +1386,8 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   `hurt by player yes|no|unknown`, the correction says `tasks cleared`/`clear failed`/`no task clear` + `order next
   tick`, a retaliation window logs `retaliation window, not corrected`, each war logs `api 1.15 missing: ...` or
   the present calls, and the summary adds `hostile follow-up: hurt by player N, retaliation windows N, retaliation
-  holds N, clears ok N, failed N, re-orders next tick N`. New wave/relocate fighters get their army side (or truce holdout side) right after spawn on the worker, so they never wait in the game's default group for a UI tick. Summary line: `pedwar:
+  holds N, clears ok N, failed N, re-orders next tick N; forget ok N, refused (unsafe) N, failed N`; the alliance line ends `correction did not hold N, held
+  after correction N` (the second counts corrections whose back-off expired and the next probe was clean). New wave/relocate fighters get their army side (or truce holdout side) right after spawn on the worker, so they never wait in the game's default group for a UI tick. Summary line: `pedwar:
   player alliance: on N, off N; hostile to player: detected N (Watching N, Join faction A N, Target N), corrected N,
   hold orders N, not corrected (vehicle/aa/ammo busy) N, correction did not hold N`. The telemetry line carries
   `ally 0/1 hostile D/C`.

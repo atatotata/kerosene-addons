@@ -18,8 +18,8 @@
  * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
  * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
  * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
- * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player and player_side_relation_ex
- * after ped_targets_player). Check KEROSENE_API_HAS(api, field)
+ * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
+ * ped_forget_player after ped_targets_player). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -1592,9 +1592,11 @@ typedef struct KeroseneApiV1 {
     /* ped_hurt_by_player (fork ABI 1.15, minor 15): appended after player_ped. UI fiber only, read-only. Sets *out to
      * 1 when the game records that `ped` has been damaged by the player's ped (guarded
      * HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(ped, player, TRUE, FALSE)), else 0; *out is zero on every failure when out
-     * is not NULL. The game's damage record is never cleared here. The answer is sticky until the game clears that
-     * record itself (it does not say when the hit happened), and it may not cover near misses or splash damage the
-     * game does not attribute to the player. Returns KEROSENE_OK, KEROSENE_BAD_ARG (out is NULL), KEROSENE_BAD_HANDLE
+     * is not NULL. Kerosene never clears the game's damage record here, but core code does clear damage records itself
+     * (the guard reclaim in Bodyguards, the sandbox helpers), and a dead or downed ped gives KEROSENE_BAD_HANDLE, so
+     * a lethal hit cannot be read back. The answer is sticky until the game clears the record (it does not say when
+     * the hit happened), and it may not cover near misses or splash damage the game does not attribute to the
+     * player. Returns KEROSENE_OK, KEROSENE_BAD_ARG (out is NULL), KEROSENE_BAD_HANDLE
      * (gone, dead, not a ped or the player's own ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (no player ped, or the
      * native faulted / is not available in this build). */
     int32_t(KEROSENE_CALL* ped_hurt_by_player)(void* ctx, KeroHandle ped, int32_t* out);
@@ -1604,12 +1606,28 @@ typedef struct KeroseneApiV1 {
      * about the player's relationship group, `player_to_side` how the player's group feels about your side. Same
      * validation and ownership as player_side_relation (your own side only; each level is KEROSENE_REL_*;
      * KEROSENE_BAD_ARG for a bad level, a side you do not own, or the player's own group). Writing the player's
-     * side NEUTRAL while the side stays RESPECT/COMPANION lets the sides stay friendly towards the player without
-     * the game treating them as friendly targets for the player. player_side_relation still writes both ways with
-     * one level. Returns KEROSENE_OK when both writes succeed, KEROSENE_ERROR when either write fails (for example
-     * the relation native is unavailable or faulted). */
+     * side NEUTRAL while the side stays RESPECT/COMPANION is intended to let the player aim at and shoot the
+     * side's peds while they stay friendly towards the player; that crosshair effect is intended but untested in
+     * game (no Kerosene code reads either direction for its friendly-target checks). player_side_relation still
+     * writes both ways with one level. Returns KEROSENE_OK when both writes succeed, KEROSENE_ERROR when either
+     * write fails (for example the relation native is unavailable or faulted). On addon stop/reload both directions
+     * with the player's group are set back to KEROSENE_REL_NEUTRAL before the side is removed. */
     int32_t(KEROSENE_CALL* player_side_relation_ex)(void* ctx, uint32_t side, int32_t side_to_player,
                                                     int32_t player_to_side);
+
+    /* ped_forget_player (fork ABI 1.15, minor 15): appended after player_side_relation_ex. UI fiber only. The
+     * reclaim sequence core uses for a guard that turned on the player (bodyguards.cpp reclaim), without the side
+     * reset (the addon owns its sides): guarded CLEAR_PED_TASKS_IMMEDIATELY (not CLEAR_PED_TASKS), guarded
+     * PED::_REMOVE_TARGET(ped, player) and guarded CLEAR_ENTITY_LAST_DAMAGE_ENTITY(ped). After it, an order such as
+     * ped_fight or ped_go_to may follow in the same tick; ped_targets_player reads 0 once combat ends and
+     * ped_hurt_by_player reads 0 (its damage record is cleared). Side effects of the immediate clear: the ped drops
+     * its current task at once (any animation in progress snaps or blends out, a weapon in hand stays in hand, and
+     * nothing is returned to the inventory). Living, non-player, on-foot ped only. Refuses the player's own ped,
+     * any ped in a vehicle, and a ped in an unsafe state for an immediate clear (climbing, vaulting, downed, or
+     * more than 1.5 m above the ground) with KEROSENE_BAD_ARG. Returns KEROSENE_OK, KEROSENE_BAD_ARG,
+     * KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (no living player ped,
+     * or a native faulted or is unavailable). */
+    int32_t(KEROSENE_CALL* ped_forget_player)(void* ctx, KeroHandle ped);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
