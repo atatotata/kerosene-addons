@@ -47,16 +47,20 @@ No setting, menu label or gameplay rule changed.
   hold check so a long scan cannot starve it.
 - Lights debug line: adds the measured duration of the object and vehicle pool reads (average/max ms and
   how many reads were made in the window).
-- Lights at night: map lamps/streetlights are no longer scanned. In a live night session the game's object
-  pool (`VH_WORLD_OBJECTS`) held no streetlights at all (0 lamps found while costing about 4 ms every 2 s),
-  so the object-pool read and its lamp tables are gone; lights come only from vehicle headlights, interiors
-  and gunfire flash.
+- Lights at night: map lamps are scanned from the object pool again, under the same demand gate as
+  vehicles. A live lab probe (65 min) showed the pool does contain building light props after all, though
+  only one kind (`prop_am_walllight_54a`, found in 16 samples near a building); streetlights have still never
+  been seen in the pool. The object snapshot runs at most every 10 s while looks are being scored, backs off
+  the same way as the vehicle snapshot (doubling up to 60 s when the read takes over 4 ms, reset on a fast
+  read or when demand restarts), and is kept at least 0.5 s apart from the vehicle snapshot so one frame never
+  pays both. Pool objects are classified 16 per frame against the compiled table in `src/lamps.cpp`; up to 256
+  lit lamps are kept, dropped when gone, broken or out of range. Broken lamps count as not lit.
 - Lights at night: the light scan is demand-driven. It runs only while looks are being scored (within 10 s
   of the last one); an idle session costs no natives at all. The vehicle pool is read every 10 s instead of
   2 s and the interval backs off (doubling, up to 60 s) when a read itself takes more than 4 ms, resetting
-  on a fast read or when demand restarts. The lights debug line drops the object-pool fields, lamps and last
-  key; it keeps the vehicle pool, cars, vehicle read timing, tick timing and player lit/source, and now also
-  shows the current vehicle scan interval.
+  on a fast read or when demand restarts. The lights debug line shows the lit lamp count, object pool size,
+  object snapshot timing and object scan interval next to the vehicle pool, cars, vehicle read timing,
+  tick timing and player lit/source.
 
 ## 0.1.1 — searches last, peds need a moment to react, no instant re-search
 
