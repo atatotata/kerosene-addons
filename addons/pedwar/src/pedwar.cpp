@@ -19,6 +19,33 @@
 
 namespace {
 
+// 0.5.13 perf: QueryPerformanceCounter / QueryPerformanceFrequency (kernel32.lib) declared directly instead of
+// including <windows.h>, whose near/far/max/min macros and identifiers clash with this file.
+struct QpcCounter {
+    long long QuadPart;
+};
+extern "C" __declspec(dllimport) int __stdcall QueryPerformanceCounter(QpcCounter* counter);
+extern "C" __declspec(dllimport) int __stdcall QueryPerformanceFrequency(QpcCounter* frequency);
+
+// 0.5.13 perf: QueryPerformanceCounter helpers for the war tick section timing (slow-tick line in tickWar).
+double g_qpcInvFreqMs = 0.0;
+long long qpcNow() {
+    QpcCounter c{};
+    QueryPerformanceCounter(&c);
+    return c.QuadPart;
+}
+double qpcMs(long long from, long long to) {
+    if (g_qpcInvFreqMs <= 0.0) {
+        QpcCounter f{};
+        // 0.5.13 perf: QueryPerformanceFrequency is fixed for the process; read it once.
+        g_qpcInvFreqMs = (QueryPerformanceFrequency(&f) && f.QuadPart > 0)
+                             ? 1000.0 / static_cast<double>(f.QuadPart)
+                             : 0.0;
+    }
+    if (g_qpcInvFreqMs <= 0.0) return 0.0;
+    return static_cast<double>(to - from) * g_qpcInvFreqMs;
+}
+
 constexpr int kMaxFactions = 4;
 constexpr int kAnimalFaction = 4;
 constexpr int kPoliceFaction = 5;  // own side for police cars when no law faction is in the war
@@ -810,6 +837,9 @@ int g_pushes = 0;
 int g_wavesSent = 0;
 int g_wantedClears = 0;
 double g_telemetryTimer = 0.0;
+// 0.5.13 perf: slow-tick line rate limit (g_elapsed of the last line) and the wanted-snapshot tick parity.
+double g_perfLogAt = -1e9;
+bool g_wantedPhase = false;
 int g_accuracyOk = 0, g_accuracyFailed = 0;
 int g_blipColourOk = 0, g_blipColourFailed = 0;
 int g_playerRelationCode[kSideCount] = {KEROSENE_OK, KEROSENE_OK, KEROSENE_OK, KEROSENE_OK, KEROSENE_OK};
@@ -2202,8 +2232,9 @@ int armSpawnedFighter(KeroHandle ped, int type, uint32_t* gunHashOut = nullptr) 
 //                 restarts the 10 s hold, so a resupply that leaves reads at 0/UNSUPPORTED is retried.
 // Any non-OK read (BAD_HANDLE, UNSUPPORTED = untracked, BAD_ARG = nothing in hand) is "unknown", never "empty".
 // A fighter that reads above 0 again clears its empty state (resupply landed, picked a weapon up).
-const int kAmmoChecksPerTick = 3;
-// at most this many ped_ammo_get calls per tick (UI fiber, cheap)
+const int kAmmoChecksPerTick = 2;
+// at most this many ped_ammo_get calls per tick (UI fiber, cheap). 0.5.13 perf: was 3; the cursor and the 2 s
+// recheck mean the steady-state rate is one check per fighter per 2 s either way, this only caps the catch-up burst.
 const double kAmmoRecheckS = 2.0;
 // at most one check per fighter every 2 s
 const float kAmmoResupplyRange = 15.f;  // "within 15 m of the anchor"
@@ -2641,7 +2672,8 @@ void applyAmmoResults() {
 
 void ammoEmptyPass() {
     if (!g_warActive || !g_warFiniteAmmo || !hasAmmoGet()) return;
-    applyAmmoResults();  // worker outcomes first: pending flags, resupply counts, melee retry
+    // 0.5.13 perf: applyAmmoResults() already ran this tick (tickWar calls it right before ammoEmptyPass); the second
+    // call here drained nothing.
     const size_t n = g_fighters.size();
     if (n == 0) return;
     if (g_ammoCursor >= n) g_ammoCursor = 0;
@@ -3185,6 +3217,11 @@ void armJob(void* user) {
 // items (keepRounds) always queue behind new spawns, resupply and empty-hand repairs and never hold them back.
 const int kUpgradeBatch = 3;
 const double kUpgradeGapS = 0.5;
+// 0.5.13 perf: items per "Ped War: re-arm" worker job (was 6). A job's gives all land on the core in the same
+// frame(s) ("give item ... frame 0/1 status ..." lines share a tick with the UI tick that follows), so a smaller
+// batch caps how many give-item frames one tick can carry. Order, results and how a fighter ends up armed are
+// unchanged; the remaining items stay queued for the next job.
+constexpr int kArmBatchMax = 3;
 double g_upgradeNextAt = 0.0;  // steady_clock seconds before which no upgrade batch is started
 void pumpArmQueue() {
     if (!(hasGiveWeapon() || warAmmoOn()) || g_armBusy.load() || !g_api) return;
@@ -3198,7 +3235,7 @@ void pumpArmQueue() {
         const double now = steadyNowSeconds();
         std::lock_guard<std::mutex> lock(g_armMutex);
         // Pass 1: everything that is not a tier-rise upgrade item.
-        for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < 6;) {
+        for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < kArmBatchMax;) {
             const ArmItem& it = g_armPending[i];
             if (it.notBefore > now || (it.keepRounds && it.kind == ARM_ARM) || it.kind == ARM_RESTORE) {
                 ++i;
@@ -3210,8 +3247,9 @@ void pumpArmQueue() {
             g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
         }
         // Pass 2: upgrade items, only in the room left and only in small paced batches.
-        if (ctx->items.size() < 6 && now >= g_upgradeNextAt) {
-            for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < 6 && upgrades < kUpgradeBatch;) {
+        if (int(ctx->items.size()) < kArmBatchMax && now >= g_upgradeNextAt) {
+            for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < kArmBatchMax &&
+                                        upgrades < kUpgradeBatch;) {
                 const ArmItem& it = g_armPending[i];
                 if (it.notBefore > now || !((it.keepRounds && it.kind == ARM_ARM) || it.kind == ARM_RESTORE)) {
                     ++i;
@@ -8456,11 +8494,13 @@ void startWar() {
     g_elapsed = 0.0;
     g_pollTimer = 0.0;
     g_pollCycle = 0;
-    g_retargetTimer = 0.0;
-    g_animalTimer = 0.0;
+    // 0.5.13 perf: staggered first-due offsets for the periodic passes (see pickPeriodicPass). A timer that starts
+    // negative becomes due that many seconds later, so the 2/3/5 s passes do not land on the 1 s ticks.
+    g_retargetTimer = -0.22;
+    g_animalTimer = -0.05;
     g_wantedTimer = 0.0;
     g_waveTimer = 0.0;
-    g_stalemateTimer = 0.0;
+    g_stalemateTimer = -0.10;
     g_zoneTimer = 0.0;
     g_stalemateDeaths = 0;
     g_stalemateHp = -1.f;
@@ -8478,7 +8518,9 @@ void startWar() {
     g_pushes = 0;
     g_wavesSent = 0;
     g_wantedClears = 0;
-    g_telemetryTimer = 0.0;
+    g_telemetryTimer = -0.05;  // 0.5.13 perf: staggered first due (see pickPeriodicPass)
+    g_perfLogAt = -1e9;
+    g_wantedPhase = false;
     g_accuracyOk = g_accuracyFailed = 0;
     g_blipColourOk = g_blipColourFailed = 0;
     g_spawnLimitHit = false;
@@ -8527,7 +8569,7 @@ void startWar() {
     g_recruitsAdopted = g_recruitsReleased = g_recruitsDied = 0;
     g_recruitAdoptedHandles.clear();
     g_recruitsLaw = g_recruitsGang = 0;
-    g_recruitTimer = 0.0;
+    g_recruitTimer = -0.12;  // 0.5.13 perf: staggered first due (see pickPeriodicPass)
     g_recruitLogTimer = -1e9;
     g_recruitBudgetLogged = false;
     g_recruitLimitedLogged = false;
@@ -8605,7 +8647,7 @@ void startWar() {
     g_hostileHeldOk = 0;
     g_forgetOk = g_forgetRefused = g_forgetFailed = 0;
     g_playerLostLogged = false;
-    g_backupOrderTimer = 0.0;
+    g_backupOrderTimer = -0.33;  // 0.5.13 perf: staggered first due (see pickPeriodicPass)
     g_backupOrderCursor = 0;
     g_backupStarts = 0;
     g_backupCopsAdopted = 0;
@@ -8632,7 +8674,7 @@ void startWar() {
     // 0.5.12 review: every faction tries its explicit (gender-pool) crew model again this war.
     for (int i = 0; i < kSideCount; ++i) g_crewModelFailed[i].store(false);
     clearAaRoles();
-    g_aaTimer = 0.0;
+    g_aaTimer = -0.30;  // 0.5.13 perf: staggered first due (see pickPeriodicPass)
     g_aaDowned = 0;
     g_launcherConfirmed = g_launcherAirOrders = g_launcherVehicleOrders = g_launcherFootOrders = 0;
     g_launcherEquipOrders = g_launcherResupplies = g_launcherDrySkips = g_launcherAssigns = 0;
@@ -8647,7 +8689,7 @@ void startWar() {
         g_pursueMemo[i] = PursuitMemo{};
         g_pursueEpisode[i] = PursuitEpisode{};
     }
-    g_pursueTimer = 0.0;
+    g_pursueTimer = -0.10;  // 0.5.13 perf: staggered first due, in step with g_stalemateTimer (see pickPeriodicPass)
     g_pursuitCursor = 0;
     g_pursuitOrders = 0;
     g_pursuitFights = 0;
@@ -9430,7 +9472,9 @@ void animalPass() {
 // their crew). On a hit: re-apply the side and that side's player relation, then give a normal new target or a
 // hold order (ped_go_to to the fighter's own position replaces the old TASK_COMBAT_PED), with a per-fighter
 // cooldown. A fighter in a vehicle (crew/pilot/driver) is counted and logged but never re-tasked.
-constexpr int kHostileProbePerTick = 2;
+constexpr int kHostileProbePerTick = 1;
+// 0.5.13 perf: was 2. Each ped_targets_player is a chain of natives; one probe per tick keeps a full sweep of a
+// 30-40 fighter war inside ~1.1-1.4 s, well inside the 4 s per-fighter probe cooldown that actually paces it.
 bool hasPedTargetsPlayer() {
 #if defined(KEROSENE_ADDON_ABI_MINOR) && KEROSENE_ADDON_ABI_MINOR >= 14u
     return g_api && KEROSENE_API_HAS(g_api, ped_targets_player);
@@ -12058,70 +12102,59 @@ void recruitPass() {
     }
 }
 
-// 0.5.12: take the cycle's single peds_near at the largest radius the scans due in this tick need, so the passes
-// below reuse it instead of each paying a wider rescan. The due tests mirror the early-outs of the passes; dt is
-// added here because recruit/truce/backup advance their timers inside the g_warActive block below.
-void prewarmNearSnapshot(double dt) {
-    if (!g_api || !g_warActive || !g_world) return;
-    struct Req {
-        KeroVec3 c;
-        float r;
-        int cap;
-    };
-    Req req[3] = {};
-    int n = 0;
-    if (g_ambientRecruits > 0 && g_recruitTimer + dt >= 2.0) {
-        const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
-        const int limit = clampInt(g_ambientRecruits, 0, 24);
-        if (std::max(1, g_waveSize) <= spawnRoom(cap) && recruitCount() < limit) {  // 0.5.13 review M1: shared formula
-            req[n].c = g_zoneCentre;
-            req[n].r = float(recruitRadius());
-            req[n].cap = 64;
-            ++n;
-        }
-    }
-    if (g_warPoliceTruce && hasAdopt() && g_truceTimer + dt >= 1.0 &&
-        !KEROSENE_API_HAS(g_api, peds_near_wide)) {  // 0.5.13 review low: no truce-area scan when trucePass
-                                                     // reads the wider API itself
-        req[n].c = g_zoneCentre;
-        req[n].r = truceAreaRadius();  // 0.5.13: truce area (max of warzone radius and the Truce area setting)
-        req[n].cap = kTruceScanCap;
-        ++n;
-    }
-    if (g_warWantedBackup && g_backupEpisode && !g_truceActive && hasAdopt() &&
-        g_backupTimer + dt >= 1.0 && wantedCopsAlive() < kBackupMaxCops) {
-        KeroVec3 at{};
-        if (g_api->player_pos(g_api->context, &at) != KEROSENE_OK) at = g_zoneCentre;
-        req[n].c = at;
-        req[n].r = float(g_warBackupRadius);
-        req[n].cap = kBackupScanCap;
-        ++n;
-    }
-    if (n < 2) return;
-    // Pick the widest disc; skip the pre-scan unless it covers every other due request (otherwise each pass still
-    // scans for itself).
-    int widest = 0;
-    for (int i = 1; i < n; ++i)
-        if (req[i].r > req[widest].r) widest = i;
-    for (int i = 0; i < n; ++i) {
-        if (i == widest) continue;
-        if (req[widest].cap < req[i].cap) return;
-        if (dist3(req[widest].c, req[i].c) + req[i].r > req[widest].r + 0.01f) return;
-    }
-    nearSnapshot(req[widest].c, req[widest].r, req[widest].cap);
+// 0.5.13 perf (war ticks): staggered periodic passes. Each periodic pass keeps its own timer and nominal interval
+// (0.5/1/2/3/5 s); the old tick ran every due pass on the same tick (all timers started at 0, so the 2/3/5 s passes
+// piled onto the same second), and its 0.5.12 pre-scan (prewarmNearSnapshot) tried to share one peds_near across
+// them. Now at most ONE periodic pass runs per tick, picked by due time with a fixed priority: poll, truce, wanted,
+// pursuit/stalemate+relocate, anti-air, retarget, animal, recruit, backup order, telemetry. A pass that is due but
+// not picked keeps its timer and runs on the next free tick: its nominal interval is unchanged and it can only be
+// delayed by the few ticks the other due passes take (never skipped). Each scan pass takes its own fresh nearby
+// snapshot in its own tick (beginNearCycle below), so the pre-scan is gone.
+// Ordering kept: truce before wanted (wantedPass skips adoption while g_truceActive, so it must see a truce that
+// starts in the same second; both are 1 s and start at phase 0, so the wanted run lands one tick after the truce
+// run), and pursuit in the same unit as the stalemate block (the push reads f.pursuing, which pursuitPass sets).
+// startWar starts the timers with small negative offsets so the 2/3/5 s passes do not line up with the 1 s ones.
+enum PeriodicPass {
+    PP_NONE = 0,
+    PP_POLL,
+    PP_TRUCE,
+    PP_WANTED,
+    PP_PURSUIT,
+    PP_ANTIAIR,
+    PP_RETARGET,
+    PP_ANIMAL,
+    PP_RECRUIT,
+    PP_BACKUP_ORDER,
+    PP_TELEMETRY
+};
+int pickPeriodicPass() {
+    if (g_pollTimer >= 0.5) return PP_POLL;
+    if (g_warPoliceTruce && hasAdopt() && g_truceTimer >= 1.0) return PP_TRUCE;
+    if (g_warWantedBackup && hasAdopt() && g_backupTimer >= 1.0) return PP_WANTED;
+    if ((g_pursue && g_pursueTimer >= 1.0) || g_stalemateTimer >= 1.0) return PP_PURSUIT;
+    if (g_aaTimer >= 3.0) return PP_ANTIAIR;
+    if (g_retargetTimer >= 3.0) return PP_RETARGET;
+    if (g_animalTimer >= 2.0) return PP_ANIMAL;
+    if (g_ambientRecruits > 0 && g_recruitTimer >= 2.0) return PP_RECRUIT;
+    if (g_warWantedBackup && g_backupOrderTimer >= kBackupOrderInterval) return PP_BACKUP_ORDER;
+    if (g_telemetryTimer >= 5.0) return PP_TELEMETRY;
+    return PP_NONE;
 }
 
 void tickWar(double dt) {
-    // 0.5.12: fresh nearby snapshot for this tick, prewarmed at the widest radius the due scans need.
+    const long long tickStart = qpcNow();
+    struct TickMs {
+        double fighters = 0, ammo = 0, hostile = 0, pursuit = 0, relocate = 0, truce = 0, wanted = 0, recruit = 0,
+               retarget = 0, antiair = 0, telemetry = 0;
+    } tms;
+    // 0.5.13 perf: fresh nearby snapshot for this tick's scan (each periodic scan pass runs, and scans, in its own
+    // tick; the old shared pre-scan for several passes in one tick is gone).
     beginNearCycle();
-    prewarmNearSnapshot(dt);
     // One road-spawn query per tick across all car jobs; the next frame tops it up.
     g_carRoadBudget.store(1);
-    // 0.5.12: per-tick wanted snapshot on the UI fiber: wantedPass, the keep-wanted-down check, the wanted
-    // alliance state machine and the telemetry line all read this snapshot. 0.5.13: wanted_state_get (wanted
-    // stars, law score, red heat) runs every war when the API has it, also with Wanted backup off; only
-    // wanted_get is the fallback on older Kerosene.
-    refreshWantedState();
+    // 0.5.13 perf: advance every periodic timer, then pick at most one periodic pass for this tick (pickPeriodicPass
+    // above). A timer only resets when its pass actually runs, so a due pass that is not picked this tick lands on
+    // the next free tick.
     g_elapsed += dt;
     g_pollTimer += dt;
     g_retargetTimer += dt;
@@ -12129,6 +12162,27 @@ void tickWar(double dt) {
     g_wantedTimer += dt;
     g_stalemateTimer += dt;
     g_zoneTimer += dt;
+    g_recruitTimer += dt;
+    g_aaTimer += dt;
+    g_truceTimer += dt;
+    g_backupTimer += dt;
+    if (g_warWantedBackup) g_backupOrderTimer += dt;
+    if (g_pursue) g_pursueTimer += dt;
+    g_telemetryTimer += dt;
+    const int sched = pickPeriodicPass();
+    if (!g_pursue) {
+        // Auto-pursuit off: flags cleared every tick as before (pure CPU); with it on, pursuitPass sets them.
+        for (Fighter& f : g_fighters) f.pursuing = false;
+        g_pursuingCount = 0;
+        g_engagedCount = 0;
+    }
+    // 0.5.12/0.5.13: wanted snapshot on the UI fiber: wantedPass, the keep-wanted-down check, the wanted alliance
+    // state machine and the telemetry line all read this snapshot. wanted_state_get (wanted stars, law score, red
+    // heat) runs whenever the API has it, also with Wanted backup off; wanted_get is the fallback on older Kerosene.
+    // 0.5.13 perf: read every other tick (about 15 Hz at 30 ticks/s) and always on a tick that runs wantedPass or
+    // telemetry, so the snapshot a pass reads is at most one tick (~33 ms) old.
+    g_wantedPhase = !g_wantedPhase;
+    if (g_wantedPhase || sched == PP_WANTED || sched == PP_TELEMETRY) refreshWantedState();
 
     if (g_zoneMode == 1 && g_zoneTimer >= 0.5) {
         g_zoneTimer = 0.0;
@@ -12139,17 +12193,21 @@ void tickWar(double dt) {
         }
     }
 
-    if (g_pollTimer >= 0.5) {
+    if (sched == PP_POLL) {
         g_pollTimer = 0.0;
+        const long long t0 = qpcNow();
         pollFighters();
         despawnCorpses();
+        tms.fighters = qpcMs(t0, qpcNow());
     }
 
-    if (g_retargetTimer >= 3.0) {
+    if (sched == PP_RETARGET) {
         g_retargetTimer = 0.0;
+        const long long t0 = qpcNow();
         retargetAll();
+        tms.retarget = qpcMs(t0, qpcNow());
     }
-    if (g_animalTimer >= 2.0) {
+    if (sched == PP_ANIMAL) {
         g_animalTimer = 0.0;
         if (!g_havePlayer) g_havePlayer = findPlayer(&g_player);
         animalPass();
@@ -12166,45 +12224,54 @@ void tickWar(double dt) {
             g_playerRelTimer = 0.0;
             if (hasPlayerRelation()) applyPlayerRelations();
         }
-        g_recruitTimer += dt;
-        if (g_recruitTimer >= 2.0) {
+        if (sched == PP_RECRUIT) {
             g_recruitTimer = 0.0;
+            const long long t0 = qpcNow();
             recruitPass();
+            tms.recruit = qpcMs(t0, qpcNow());
         }
-        g_aaTimer += dt;
-        if (g_aaTimer >= 3.0) {
+        if (sched == PP_ANTIAIR) {
             g_aaTimer = 0.0;
+            const long long t0 = qpcNow();
             updateAntiAir();
+            tms.antiair = qpcMs(t0, qpcNow());
         }
-        // 0.5.6 police truce: 1 Hz scan/state machine on the UI fiber (before the pursuit pass below).
-        g_truceTimer += dt;
-        if (g_truceTimer >= 1.0) {
+        // 0.5.6 police truce: 1 Hz scan/state machine on the UI fiber; picked before wantedPass (pickPeriodicPass).
+        if (sched == PP_TRUCE) {
             const double truceDt = g_truceTimer;
             g_truceTimer = 0.0;
+            const long long t0 = qpcNow();
             trucePass(truceDt);
+            tms.truce = qpcMs(t0, qpcNow());
         }
         // 0.5.8 wanted backup: 1 Hz wanted pass after the truce pass (a truce starting this tick defers it), and
         // the partner order / buster arm pass every kBackupOrderInterval seconds.
-        g_backupTimer += dt;
-        if (g_backupTimer >= 1.0) {
+        if (sched == PP_WANTED) {
             const double backupDt = g_backupTimer;
             g_backupTimer = 0.0;
+            const long long t0 = qpcNow();
             wantedPass(backupDt);
+            tms.wanted = qpcMs(t0, qpcNow());
         }
-        if (g_warWantedBackup) {
-            g_backupOrderTimer += dt;
-            if (g_backupOrderTimer >= kBackupOrderInterval) {
-                g_backupOrderTimer = 0.0;
-                backupOrderPass();
-            }
+        if (sched == PP_BACKUP_ORDER) {
+            g_backupOrderTimer = 0.0;
+            backupOrderPass();
         }
         // 0.5.12: drain worker arm outcomes every tick, so a fighter's melee-fallback / unarmed flags arrive even
         // when finite ammo is off (armJob posts them for ARM_ARM / ARM_AMMO_ONLY / ARM_RESUPPLY).
-        applyAmmoResults();
-        // 0.5.5 finite ammo: every tick, at most kAmmoChecksPerTick cheap ped_ammo_get calls (round robin).
-        if (g_warFiniteAmmo) ammoEmptyPass();
+        {
+            const long long t0 = qpcNow();
+            applyAmmoResults();
+            // 0.5.5 finite ammo: every tick, at most kAmmoChecksPerTick cheap ped_ammo_get calls (round robin).
+            if (g_warFiniteAmmo) ammoEmptyPass();
+            tms.ammo = qpcMs(t0, qpcNow());
+        }
         // 0.5.13 hostile-to-player probe: at most kHostileProbePerTick ped_targets_player calls per tick.
-        hostilePlayerPass();
+        {
+            const long long t0 = qpcNow();
+            hostilePlayerPass();
+            tms.hostile = qpcMs(t0, qpcNow());
+        }
     }
 
     // 0.5.8: Keep wanted down is suppressed for the whole war when the wanted backup is armed: clearing wanted
@@ -12215,9 +12282,9 @@ void tickWar(double dt) {
         ++g_wantedClears;
     }
 
-    g_telemetryTimer += dt;
-    if (g_telemetryTimer >= 5.0) {
+    if (sched == PP_TELEMETRY) {
         g_telemetryTimer = 0.0;
+        const long long telT0 = qpcNow();
         char per[kSideCount][32];
         char perText[200];
         perText[0] = 0;
@@ -12300,6 +12367,7 @@ void tickWar(double dt) {
         if (g_api->player_pos(g_api->context, &playerAt) == KEROSENE_OK)
             logf(KEROSENE_LOG_INFO, "player at %.0f, %.0f, %.0f (%.0f m from zone)", double(playerAt.x),
                  double(playerAt.y), double(playerAt.z), double(dist3(playerAt, g_zoneCentre)));
+        tms.telemetry = qpcMs(telT0, qpcNow());
     }
 
     updateMoving(dt);  // 0.5.7: rolling detection, skirmish lifecycle and spawn posts (before the wave gates)
@@ -12312,43 +12380,44 @@ void tickWar(double dt) {
     updateAircraft(dt);
     updateTransports(dt);
 
-    // Auto-pursuit runs at 1 Hz after the poll, so its flags are fresh for the stalemate push below.
-    if (g_pursue) {
-        g_pursueTimer += dt;
-        if (g_pursueTimer >= 1.0) {
+    // Auto-pursuit runs at 1 Hz in the pursuit/stalemate unit below (sched == PP_PURSUIT), so its flags are fresh
+    // for the stalemate push in the same tick. 0.5.13 perf: the unit runs in its own scheduled tick.
+    if (sched == PP_PURSUIT) {
+        const long long t0 = qpcNow();
+        if (g_pursue) {
             g_pursueTimer = 0.0;
             pursuitPass(dt);
+            tms.pursuit = qpcMs(t0, qpcNow());
         }
-    } else {
-        for (Fighter& f : g_fighters) f.pursuing = false;
-        g_pursuingCount = 0;
-        g_engagedCount = 0;
-    }
-
-    // Stalemate: no deaths for 15 s and less than a 5% drop in total HP over that window, at most one push every 12 s.
-    if (g_stalemateTimer >= 1.0) {
-        g_stalemateTimer = 0.0;
-        releaseRecruitsBeyond(1.5f);
-        relocatePass();
-        // 0.5.3: follow-mode catch-up every 2 s; only the count goes to telemetry, no log line per pass.
-        g_catchUpTimer += 1.0;
-        if (g_catchUpTimer >= 2.0) {
-            g_catchUpTimer = 0.0;
-            catchUpPass();
-        }
-        maybeRefreshTransportPlaces();
-        const float hp = totalHp();
-        if (g_stalemateHp < 0.f || g_deaths != g_stalemateDeaths) {
-            g_stalemateDeaths = g_deaths;
-            g_stalemateHp = hp;
-        }
-        const double sinceDeath = g_elapsed - g_lastDeathTime;
-        const double sincePush = g_lastPushTime < 0.0 ? 1e9 : g_elapsed - g_lastPushTime;
-        const bool hpStalled = g_stalemateHp > 0.f && (g_stalemateHp - hp) < 0.05f * g_stalemateHp;
-        if (sinceDeath >= 15.0 && sincePush >= 12.0 && hpStalled) {
-            stalematePush();
-            g_stalemateDeaths = g_deaths;
-            g_stalemateHp = hp;
+        // Stalemate: no deaths for 15 s and less than a 5% drop in total HP over that window, at most one push
+        // every 12 s. 0.5.13 perf: this block runs on the same scheduled ticks as before it did (both were 1 s,
+        // both timers start at 0 in startWar), so the push still saw this tick's pursuit flags.
+        if (g_stalemateTimer >= 1.0) {
+            g_stalemateTimer = 0.0;
+            releaseRecruitsBeyond(1.5f);
+            const long long relT0 = qpcNow();
+            relocatePass();
+            tms.relocate = qpcMs(relT0, qpcNow());
+            // 0.5.3: follow-mode catch-up every 2 s; only the count goes to telemetry, no log line per pass.
+            g_catchUpTimer += 1.0;
+            if (g_catchUpTimer >= 2.0) {
+                g_catchUpTimer = 0.0;
+                catchUpPass();
+            }
+            maybeRefreshTransportPlaces();
+            const float hp = totalHp();
+            if (g_stalemateHp < 0.f || g_deaths != g_stalemateDeaths) {
+                g_stalemateDeaths = g_deaths;
+                g_stalemateHp = hp;
+            }
+            const double sinceDeath = g_elapsed - g_lastDeathTime;
+            const double sincePush = g_lastPushTime < 0.0 ? 1e9 : g_elapsed - g_lastPushTime;
+            const bool hpStalled = g_stalemateHp > 0.f && (g_stalemateHp - hp) < 0.05f * g_stalemateHp;
+            if (sinceDeath >= 15.0 && sincePush >= 12.0 && hpStalled) {
+                stalematePush();
+                g_stalemateDeaths = g_deaths;
+                g_stalemateHp = hp;
+            }
         }
     }
 
@@ -12358,6 +12427,18 @@ void tickWar(double dt) {
         return;
     }
     updateStatusEnd(dt);
+
+    // 0.5.13 perf: slow-tick line: the tick's total and section times when this tick took at least 5 ms, at most one
+    // line every 10 s (g_elapsed is war time, so the window restarts with each war).
+    const double tickMs = qpcMs(tickStart, qpcNow());
+    if (tickMs >= 5.0 && g_elapsed - g_perfLogAt >= 10.0) {
+        g_perfLogAt = g_elapsed;
+        logf(KEROSENE_LOG_INFO,
+             "tick %.1f ms: fighters=%.1f ammo=%.1f hostile=%.1f pursuit=%.1f relocate=%.1f truce=%.1f wanted=%.1f "
+             "recruit=%.1f retarget=%.1f antiair=%.1f telemetry=%.1f",
+             tickMs, tms.fighters, tms.ammo, tms.hostile, tms.pursuit, tms.relocate, tms.truce, tms.wanted, tms.recruit,
+             tms.retarget, tms.antiair, tms.telemetry);
+    }
 }
 
 // ---- menu text ----------------------------------------------------------------------------------
