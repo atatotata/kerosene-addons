@@ -13946,7 +13946,7 @@ void buildMenus() {
     if (g_zoneMenu) {
         saveItem(g_api->add_list(ctx, g_zoneMenu, "Mode",
                                  "Keep the zone where it started, or move it with you. Fixed at start uses the "
-                                 "active creator or free camera position when one is on (unverified in game).",
+                                 "creator or free camera's map position, at your height, when one is on (unverified in game).",
                                  kZoneOptions, 2, g_zoneMode, onZoneMode, nullptr));
         saveItem(g_api->add_list(ctx, g_zoneMenu, "End condition",
                                  "What finishes the war: the timer, the last side standing, or endless.",
@@ -14056,7 +14056,7 @@ void buildMenus() {
                                 1, "%d", onEscStartTier, nullptr));
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Upgrade existing fighters",
                                    "Re-arm living fighters with the new tier's weapons when the tier rises. With "
-                                   "Finite Ammo on, a fighter whose tracked gun is still tracked keeps that old gun.",
+                                   "Finite Ammo on, fighters that still have their gun keep it.",
                                    g_escUpgrade, onEscUpgrade, nullptr));
         addHeader(ctx, g_escMenu, "Aircraft");
         if (hasAircraft()) {
@@ -14068,7 +14068,7 @@ void buildMenus() {
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
             saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft behaviour",
                                      "Circle & shoot: orbit the fight and fire. Land & rappel: drop fighters off. "
-                                     "Firing from the seats is unverified in game.",
+                                     "Firing from the seats needs a newer Kerosene and is unverified in game.",
                                      kAirModeOptions, 2, g_escAirMode, onEscAirMode, nullptr));
         } else {
             g_api->add_info(ctx, g_escMenu, "Aircraft",
@@ -14076,8 +14076,8 @@ void buildMenus() {
         }
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Anti-air (gangs)",
                                    "Gang factions put rocket gunners on incoming aircraft while Escalation is on and "
-                                   "Max tier is 3 or more. A gunner without a launcher in hand goes back to normal "
-                                   "orders; a dry gunner follows When Empty.",
+                                   "Max tier is 3 or more. A gunner without a launcher in hand is re-armed (up to "
+                                   "3 tries), then returns to normal orders. A dry gunner follows When Empty.",
                                    g_aaGangs, onAaGangs, nullptr));
     }
 
@@ -14197,7 +14197,8 @@ void buildMenus() {
                    "How far around you police are adopted and partners engage them. Takes effect next war.",
                    kBackupRadiusOptions, 3, g_backupRadiusIdx, onBackupRadius, nullptr);
         syncedList(ctx, g_factionsMenu, g_policeMenu, "Vehicle busters",
-                   "Share of partner gang fighters that carry a launcher for police cars. Takes effect next war.",
+                   "Share of partner gang fighters that carry a launcher for police cars. They may also fire it at "
+                   "people on foot. Takes effect next war.",
                    kBusterOptions, 3, g_bustersIdx, onBusters, nullptr);
     }
 
@@ -14224,8 +14225,8 @@ void buildMenus() {
                                  kAllyCountNames, 3, g_allyCountIdx, onAllyCount, nullptr));
         saveItem(g_api->add_toggle(ctx, g_allyMenu, "Keep allies in the search circle",
                                    "While you are inside a police search area, spawn allies near you inside it when "
-                                   "possible. Spawning only: allies may leave while fighting. The circle reading is "
-                                   "unverified in game and needs a newer Kerosene.",
+                                   "possible. Some may still land outside it, and they may leave while fighting. "
+                                   "Unverified in game; needs a newer Kerosene.",
                                    g_allyHeatCircle, onAllyHeatCircle, nullptr));
     }
 

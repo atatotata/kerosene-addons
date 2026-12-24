@@ -31,7 +31,8 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   visible row mirrors it and writes changes back into the owner with item_set_toggle/int/list; the host still
   saves and restores hidden items, so values.ini is read exactly as before on the first start, and no second key
   exists that an old value could overwrite. On a host without item_set_visible (before addon ABI 1.1) the moved
-  rows fall back to saving under the new key. README menu tree and locators, INSTALL and CHANGELOG updated.
+  rows fall back to saving under the new key. Favourites on the moved rows are
+  matched by page and row, so add those again. README menu tree and locators, INSTALL and CHANGELOG updated.
 
 - **War-tick cost (0.5.13-dev, compiled only, not yet tested in game)**: staggered the periodic war passes so at most
   one runs per tick (`pickPeriodicPass`: poll+corpses 0.5 s, truce 1 s, wanted 1 s one tick after truce,
