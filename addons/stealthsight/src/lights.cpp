@@ -3,10 +3,13 @@
 //   lamps       world objects whose model is in lamps.cpp's table; lit until HAS_OBJECT_BEEN_BROKEN says otherwise
 //   headlights  a car with a living driver at night is ASSUMED to have its lights on; forward cone
 //   interior    GET_INTERIOR_FROM_ENTITY(who) != 0: indoors, assumed lit
-//   flash       IS_PED_SHOOTING, sampled every frame for the recently asked peds and the player
+//   flash       IS_PED_SHOOTING, every frame for the player and in turn (round-robin) for recently asked peds
 // tick() keeps bounded tables by reading the pools a few objects per frame under a QPC cap; lit() only
 // reads those tables and never calls a native. No rays (that budget belongs to core), rain changes
 // nothing, and an unknown (no answer) counts as 0 (dark). Never call GET_CURRENT_TARGET_FOR_PED.
+// Cost (0.2.0 perf): pool snapshots are timed with QPC and reported on the 5 s debug line, sized to the
+// measured pools, spread so a snapshot frame never also runs a classification slice, and kept off each
+// other's frame; IS_PED_SHOOTING for the recently asked peds runs round-robin, not for all of them per frame.
 #include "sight.h"
 #include "native.h"   // guarded natives; brings windows.h (NOMINMAX) and ViceHook's main.h
 #include "lamps.h"
@@ -34,7 +37,8 @@ constexpr uint64_t kShooting = 0x32F80E5ECB9E97D7ull;  // IS_PED_SHOOTING(ped) -
 
 // ---- tuning constants: named guesses, none measured in the game yet ----
 constexpr double kLampScanEvery     = 2.0;    // s between object-pool snapshots
-constexpr int    kObjBufCap         = 4096;   // object handles held per snapshot; a larger pool is logged once
+constexpr int    kObjBufCap         = 1024;   // object handles held per snapshot (measured 177-243 in one night runtime);
+                                              // a larger pool is logged once and only its first kObjBufCap are checked
 constexpr int    kObjPerFrame       = 256;    // pool objects classified per frame at most
 constexpr double kObjMsCap          = 0.3;    // ms per frame the lamp classification may take (QPC)
 constexpr float  kLampKeepRange     = 150.f;  // m from the player: lamps farther away are not kept
@@ -44,8 +48,12 @@ constexpr double kWorldRetry        = 5.0;    // s before asking again when Vice
 constexpr double kNoLampTtl         = 10.0;   // s a "not a lamp" memory is trusted before it is checked again
 constexpr float  kLampSameLevel     = 12.f;   // m: a lamp this far above or below pos does not light pos
 constexpr float  kLampFullFrac      = 0.4f;   // full brightness inside this fraction of a lamp's radius
-constexpr double kCarScanEvery      = 0.5;    // s between vehicle-pool snapshots
-constexpr int    kCarBufCap         = 768;    // vehicle handles held per snapshot (pool documented max: 700)
+constexpr double kCarScanEvery      = 2.0;    // s between vehicle-pool snapshots (was 0.5). A car already in cars_
+                                              // keeps following the road: its position and forward vector are
+                                              // refreshed every kCarFwdEvery from the stored handle. A car not seen
+                                              // yet (new in range, new driver) is picked up up to this much later.
+constexpr int    kCarBufCap         = 256;    // vehicle handles held per snapshot (measured 80-131 at night; pool max
+                                              // 700); a larger pool is logged once and only its first kCarBufCap are checked
 constexpr int    kCarPerFrame       = 16;     // pool vehicles classified per frame at most
 constexpr float  kCarKeepRange      = 80.f;   // m from the player: farther vehicles are not kept
 constexpr int    kCarMax            = 64;     // cars with a living driver kept at once
@@ -58,7 +66,12 @@ constexpr double kInteriorEvery     = 1.0;    // s a ped's interior answer is ca
 constexpr float  kInteriorLit       = 0.8f;   // brightness assumed inside any interior (named guess)
 constexpr int    kInteriorPerFrame  = 2;      // interior lookups per frame at most
 constexpr int    kRecentMax         = 48;     // recently asked peds sampled for flash and interior (the player is extra)
+constexpr int    kRecentPerFrame    = 12;     // recent peds given exists + IS_PED_SHOOTING per frame, round-robin.
+                                              // kRecentMax / kRecentPerFrame = 4 frames per turn: ~0.13 s at 30 Hz,
+                                              // so a shot is caught within ~0.13 s and still gets its full flash.
 constexpr double kRecentTtl         = 2.0;    // s without a lit() ask before a ped is forgotten
+constexpr double kSnapStagger       = 0.5;    // s: object and vehicle snapshots are kept at least this far apart, so
+                                              // one frame never pays both worldGetAll walks
 constexpr double kFlashFull         = 0.5;    // s a shot lights the shooter at 1.0
 constexpr double kFlashFade         = 0.5;    // s over which the flash then fades to 0
 constexpr double kDebugEvery        = 5.0;    // s between debug lines (g_set.debug)
@@ -193,13 +206,13 @@ double   vehNextAt_ = 0.0;
 struct Recent {
     H      h{};
     double askedAt = -1e9;      // last lit() ask (now_ clock)
-    double shotAt = -1e9;       // last frame IS_PED_SHOOTING answered TRUE
-    float  flash = 0.f;         // 0..1, from shotAt vs now_
+    double shotAt = -1e9;       // last sampled frame IS_PED_SHOOTING answered TRUE; the flash shows for 1 s from it
     double interiorAt = -1e9;   // last GET_INTERIOR_FROM_ENTITY answer (or attempt)
     float  interior = 0.f;      // 0 or kInteriorLit
 };
 Recent   recents_[kRecentMax];
 int      recentN_ = 0;
+int      recentCursor_ = 0;     // round-robin cursor into recents_: one slice per frame (kRecentPerFrame)
 Recent   playerRec_;            // the player's permanent slot (never evicted, sampled every frame)
 int      interiorLeft_ = 0;     // interior lookup budget left this frame
 
@@ -214,6 +227,9 @@ int      lastPlayerSrc_ = kSrcNone;
 double   dbgNextAt_ = -1.0;     // negative: window not running (g_set.debug off)
 double   dbgTickSum_ = 0.0, dbgTickMax_ = 0.0;
 long long dbgTicks_ = 0, dbgObjsWin_ = 0, dbgHitsWin_ = 0;
+double   dbgObjSnapSum_ = 0.0, dbgObjSnapMax_ = 0.0;   // ms spent inside worldGetAll(objects) in this window
+double   dbgVehSnapSum_ = 0.0, dbgVehSnapMax_ = 0.0;   // ms spent inside worldGetAll(vehicles) in this window
+long long dbgObjSnapsWin_ = 0, dbgVehSnapsWin_ = 0;    // snapshot calls in this window (for the averages)
 
 void clearState() {
     lampN_ = 0;
@@ -221,7 +237,7 @@ void clearState() {
     objSnapN_ = 0; objPool_ = 0; objCursor_ = 0; objPassOpen_ = false; objNextAt_ = 0.0;
     carN_ = 0; carRefCursor_ = 0;
     vehSnapN_ = 0; vehPool_ = 0; vehCursor_ = 0; vehPassOpen_ = false; vehNextAt_ = 0.0;
-    recentN_ = 0;
+    recentN_ = 0; recentCursor_ = 0;
     for (int i = 0; i < kRecentMax; ++i) recents_[i] = Recent{};
     playerRec_ = Recent{};
     playerPos_ = {};
@@ -231,6 +247,8 @@ void clearState() {
     lastPlayerLit_ = -1.f;
     lastPlayerSrc_ = kSrcNone;
     dbgNextAt_ = -1.0; dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;
+    dbgObjSnapSum_ = 0.0; dbgObjSnapMax_ = 0.0; dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0;
+    dbgObjSnapsWin_ = 0; dbgVehSnapsWin_ = 0;
     cleared_ = true;
     // worldOff_ and the poolLogged_ flags are ViceHook session facts and log-once guards: they survive stop().
 }
@@ -267,7 +285,16 @@ void finishObjPass() {
 void lampsStep(double now) {
     if (worldOff_) return;
     if (!objPassOpen_ && now >= objNextAt_) {
+        // One pool snapshot per frame: keep the vehicle snapshot off this frame (kSnapStagger), and do not also
+        // run the classification slice below on it: the next frame starts the slice.
+        if (!vehPassOpen_ && vehNextAt_ < now + kSnapStagger) vehNextAt_ = now + kSnapStagger;
+        const double ts = perfNow();
         const int n = worldAll(VH_WORLD_OBJECTS, objSnap_, kObjBufCap);
+        if (g_set.debug) {
+            const double ms = (perfNow() - ts) * 1000.0;
+            dbgObjSnapSum_ += ms; ++dbgObjSnapsWin_;
+            if (ms > dbgObjSnapMax_) dbgObjSnapMax_ = ms;
+        }
         if (n < 0) { if (worldOff_) dropWorldLists(); objNextAt_ = now + kWorldRetry; return; }
         objPool_ = n;
         objSnapN_ = n > kObjBufCap ? kObjBufCap : n;
@@ -283,8 +310,8 @@ void lampsStep(double now) {
         if (objSnapN_ == 0) {
             finishObjPass();
             objPassOpen_ = false;
-            return;
         }
+        return;   // snapshot frame: the slice starts on the next frame
     }
     if (!objPassOpen_) return;
 
@@ -359,7 +386,14 @@ void finishVehPass() {
 void carsStep(double now) {
     if (worldOff_) return;
     if (!vehPassOpen_ && now >= vehNextAt_) {
+        if (!objPassOpen_ && objNextAt_ < now + kSnapStagger) objNextAt_ = now + kSnapStagger;
+        const double ts = perfNow();
         const int n = worldAll(VH_WORLD_VEHICLES, vehSnap_, kCarBufCap);
+        if (g_set.debug) {
+            const double ms = (perfNow() - ts) * 1000.0;
+            dbgVehSnapSum_ += ms; ++dbgVehSnapsWin_;
+            if (ms > dbgVehSnapMax_) dbgVehSnapMax_ = ms;
+        }
         if (n < 0) { if (worldOff_) dropWorldLists(); vehNextAt_ = now + kWorldRetry; return; }
         vehPool_ = n;
         vehSnapN_ = n > kCarBufCap ? kCarBufCap : n;
@@ -375,8 +409,8 @@ void carsStep(double now) {
         if (vehSnapN_ == 0) {
             finishVehPass();
             vehPassOpen_ = false;
-            return;
         }
+        return;   // snapshot frame: the slice starts on the next frame
     }
     if (!vehPassOpen_) return;
 
@@ -476,7 +510,7 @@ Recent* recentSlot(H h) {
 
 void playerLost() {
     havePlayer_ = false;
-    playerRec_.shotAt = -1e9; playerRec_.flash = 0.f;
+    playerRec_.shotAt = -1e9;
     playerRec_.interiorAt = -1e9; playerRec_.interior = 0.f;
 }
 void refreshPlayer() {
@@ -489,13 +523,13 @@ void refreshPlayer() {
     havePlayer_ = true;
 }
 
-// One ped: exists check, IS_PED_SHOOTING (every frame), and its interior when the 1 s cache is due.
+// One ped, on the frame it is sampled: exists check, IS_PED_SHOOTING, and its interior when the 1 s cache is due.
+// The player is sampled every frame; recently asked peds take turns (sampleRecent).
 // False when the ped is gone (or stopped existing).
 bool samplePed(Recent& r, H h, double now) {
     if (!existsH(h)) return false;
     BOOL shooting = FALSE;
     if (nat::call<BOOL>(kShooting, "IS_PED_SHOOTING", &shooting, toEntity(h)) && shooting != FALSE) r.shotAt = now;
-    r.flash = flashValue(r.shotAt, now);
     if (interiorLeft_ > 0 && (now - r.interiorAt) >= kInteriorEvery) {
         --interiorLeft_;
         int id = 0;
@@ -509,14 +543,23 @@ bool samplePed(Recent& r, H h, double now) {
 void sampleRecent(double now) {
     interiorLeft_ = kInteriorPerFrame;
     if (havePlayer_ && !samplePed(playerRec_, playerRec_.h, now)) playerLost();
-    for (int i = 0; i < recentN_;) {
-        Recent& r = recents_[i];
+    // Recently asked peds: a rotating slice of at most kRecentPerFrame per frame instead of all of them every
+    // frame. 48 slots / 12 per frame = every slot is looked at once per 4 frames, ~0.13 s at 30 Hz and ~0.07 s
+    // at 60: a shot is caught within that delay, and its flash still runs its full 1 s (kFlashFull + kFlashFade)
+    // from the frame it was caught. Entries past kRecentTtl or gone are dropped when the rotation reaches them
+    // (at most one turn late).
+    int done = 0;
+    while (recentN_ > 0 && done < kRecentPerFrame) {
+        if (recentCursor_ >= recentN_) recentCursor_ = 0;
+        Recent& r = recents_[recentCursor_];
+        ++done;
         if ((now - r.askedAt) > kRecentTtl || !samplePed(r, r.h, now)) {
-            recents_[i] = recents_[--recentN_];   // not asked lately, or gone: forget it (handle may be reused)
-            continue;
+            recents_[recentCursor_] = recents_[--recentN_];   // not asked lately, or gone: forget it (handle may be reused)
+            continue;                                         // the swapped-in entry is looked at next
         }
-        ++i;
+        ++recentCursor_;
     }
+    if (recentN_ == 0) recentCursor_ = 0;
 }
 
 float lampBrightness(const LampLit& l, const KeroVec3& pos) {
@@ -547,6 +590,8 @@ void debugStep(double now, double tickMs) {
     if (dbgNextAt_ < 0.0) {   // switched on: a fresh window starts here
         dbgNextAt_ = now + kDebugEvery;
         dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;
+        dbgObjSnapSum_ = 0.0; dbgObjSnapMax_ = 0.0; dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0;
+        dbgObjSnapsWin_ = 0; dbgVehSnapsWin_ = 0;
     }
     dbgTickSum_ += tickMs;
     ++dbgTicks_;
@@ -560,12 +605,20 @@ void debugStep(double now, double tickMs) {
     if (lastPlayerLit_ < 0.f) std::snprintf(pbuf, sizeof pbuf, "n/a (not asked yet)");
     else std::snprintf(pbuf, sizeof pbuf, "%.2f (%s)", double(lastPlayerLit_), srcName(lastPlayerSrc_));
     const double avg = dbgTicks_ > 0 ? dbgTickSum_ / double(dbgTicks_) : 0.0;
+    // objsnap/vehsnap: time spent inside the worldGetAll calls themselves (not the slices): average/max ms per
+    // call and how many calls were made in this window. A window can have 2-3 object and vehicle snapshots.
+    const double objSnapAvg = dbgObjSnapsWin_ > 0 ? dbgObjSnapSum_ / double(dbgObjSnapsWin_) : 0.0;
+    const double vehSnapAvg = dbgVehSnapsWin_ > 0 ? dbgVehSnapSum_ / double(dbgVehSnapsWin_) : 0.0;
     logf("stealthsight: lights: obj pool %d snap %d/%d, veh pool %d snap %d/%d, objs %lld cached %lld, last key %016llX, "
+         "objsnap avg %.3f max %.3f ms (%lld), vehsnap avg %.3f max %.3f ms (%lld), "
          "lamps %d on of %d, cars %d, recent %d, tick avg %.3f ms worst %.3f ms (%lld), player lit %s",
          objPool_, objSnapN_, kObjBufCap, vehPool_, vehSnapN_, kCarBufCap, dbgObjsWin_, dbgHitsWin_, (unsigned long long)dbgKey_,
+         objSnapAvg, dbgObjSnapMax_, dbgObjSnapsWin_, vehSnapAvg, dbgVehSnapMax_, dbgVehSnapsWin_,
          on, lampN_, carN_, recentN_, avg, dbgTickMax_, dbgTicks_, pbuf);
 
     dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;
+    dbgObjSnapSum_ = 0.0; dbgObjSnapMax_ = 0.0; dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0;
+    dbgObjSnapsWin_ = 0; dbgVehSnapsWin_ = 0;
 }
 
 }  // namespace
@@ -605,7 +658,10 @@ float lit(KeroHandle who, KeroVec3 pos) {
         if (v > best) { best = v; src = kSrcHead; }
     }
     if (r) {
-        if (r->flash > best) { best = r->flash; src = kSrcFlash; }
+        // Flash is computed from the last sampled shot (shotAt is set when the ped is sampled, every frame for
+        // the player and in turn for the recently asked), so the decay stays exact between samples.
+        const float flash = flashValue(r->shotAt, now_);
+        if (flash > best) { best = flash; src = kSrcFlash; }
         if (r->interior > best) { best = r->interior; src = kSrcInterior; }
     }
     if (!cleared_ && sight::valid(playerRec_.h) && sight::same(who, playerRec_.h)) {

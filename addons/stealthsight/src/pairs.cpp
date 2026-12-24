@@ -11,7 +11,10 @@ namespace sight::pairs {
 namespace {
 
 constexpr double kScanInterval = 0.5;      // seconds between snapshots around the player
-constexpr int    kScanPerFrame = 4;        // ped_info calls per frame while a snapshot is spread out
+constexpr int    kScanPerFrame = 2;        // ped_info calls per frame while a snapshot is spread out (was 4; a full
+                                           // 128-ped snapshot now takes ~64 frames, about 2.1 s at 30 Hz, before the
+                                           // new observer list swaps in: new in-combat peds are adopted that much later;
+                                           // peds already tracked as observers keep their state meanwhile)
 constexpr int    kSnapCap = 128;           // handles kept from one peds_near call (nearest first)
 constexpr int    kCandCap = 64;            // living humans kept as possible opponents
 constexpr int    kObsCap = 32;             // observer slots (pairsMax is clamped to this)

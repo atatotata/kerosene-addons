@@ -32,7 +32,12 @@ constexpr uint64_t kInAnyVeh   = 0xE2DA35F466854298ull;  // IS_PED_IN_ANY_VEHICL
 
 // ---- tuning constants: untested guesses --------------------------------------------------------------------------
 constexpr double kScanGap          = 0.5;   // seconds between scan starts
-constexpr int    kScanInfoMax      = 4;     // ped_info calls per frame at most (scan reads + hold verification)
+constexpr int    kScanInfoMax      = 2;     // ped_info calls per frame at most for the scan (was 4; a 48-ped scan now
+                                            // takes ~0.8 s at 30 Hz, so with more than ~30 peds near the next scan starts
+                                            // right after the last one instead of resting until kScanGap)
+constexpr int    kHoldInfoMax      = 1;     // ped_info calls per frame at most for hold verification (tryHold).
+                                            // Separate from the scan budget so a back-to-back scan cannot starve holds;
+                                            // calm's ped_info total stays <= 3 a frame.
 constexpr int    kSnapCap          = 64;    // peds_near buffer (nearest first)
 constexpr int    kScanMax          = 48;    // nearest snapshot entries read per scan pass (scan data)
 constexpr int    kScanPedsCap      = 48;    // scan rows kept per pass (position + flags for nearby-fight checks)
@@ -103,7 +108,8 @@ Cand    cands_[kCandCap];         int candN_ = 0;
 Held    held_[kHeldCap];
 H       pl_ = KEROSENE_HANDLE_NONE;  // the player ped this state belongs to
 bool    on_ = false;                 // tick has run active since the last clear (for the one-time clear)
-int     infoLeft_ = 0;               // ped_info calls left this frame (kScanInfoMax)
+int     infoLeft_ = 0;               // ped_info calls left this frame for the scan (kScanInfoMax)
+int     holdInfoLeft_ = 0;           // ped_info calls left this frame for tryHold (kHoldInfoMax)
 double  lastShotAt_ = -1e9;          // last frame IS_PED_SHOOTING answered TRUE (or did not answer)
 double  lastWantedAt_ = -1e9;        // last frame wanted_get was non-zero (wanted, or an error code)
 double  windowStart_ = 0.0; bool windowInit_ = false;
@@ -185,6 +191,7 @@ void clearState() {
     pl_ = KEROSENE_HANDLE_NONE;
     on_ = false;
     infoLeft_ = 0;
+    holdInfoLeft_ = 0;
     lastShotAt_ = -1e9; lastWantedAt_ = -1e9;
     windowStart_ = 0.0; windowInit_ = false;
     holdsWin_ = 0;
@@ -346,14 +353,16 @@ void heldStep(double t, H pl, bool firedRelease, bool wantedRelease) {
 
 // ---- hold ----------------------------------------------------------------------------------------------------------
 bool tryHold(Cand& c, double t, H pl, const core::Look& lk) {
+    // Hold verification has its own ped_info slot (kHoldInfoMax), separate from the scan budget, so a long or
+    // back-to-back scan cannot starve holds.
+    if (holdInfoLeft_ <= 0) return false;   // checked first: no natives for a hold attempt we cannot afford
     // Exists check first, then the getter: only a clean FALSE (nobody else owns the flag) lets us hold.
     if (existsState(c.h) != 1) return false;
     BOOL other = TRUE;
     if (!call<BOOL>(kGetBlock, "GET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &other, toEntity(c.h))) return false;
     if (other != FALSE) return false;   // answered TRUE: someone else owns this ped, leave it alone
     // Fresh ped state right before we change anything (the scan row can be up to kScanGap old).
-    if (infoLeft_ <= 0) return false;
-    --infoLeft_;
+    --holdInfoLeft_;
     KeroPedInfoV1 info{};
     if (!pedInfoOf(c.h, info)) return false;   // unknown: no hold
     if (!info.alive || info.kind != KEROSENE_KIND_PED) return false;
@@ -540,6 +549,7 @@ void tick() {
     const bool noHold = (t - lastShotAt_) <= kNoHoldAfter || (t - lastWantedAt_) <= kNoHoldAfter;
 
     infoLeft_ = kScanInfoMax;
+    holdInfoLeft_ = kHoldInfoMax;
     scanStep(t, pl);
     heldStep(t, pl, firedRelease, wantedRelease);
     candStep(t, pl, noHold);
