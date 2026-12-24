@@ -1365,6 +1365,7 @@ constexpr float kAirSpawnMin = 150.f, kAirSpawnMax = 250.f;
 constexpr float kAirSpawnAlt = 70.f;
 constexpr float kAirCircleAlt = 40.f;      // host air_task: maxHeight = int(altitude) with a fixed minHeight 40; 26 broke that
 constexpr float kAirCircleRadius = 50.f;   // restored: the host's own task sets the circle, the addon does not fly lower
+constexpr double kAirCombatRefreshS = 15.0; // 0.5.13 review 5: forced re-order of an unchanged target while in combat (staggered)
 constexpr double kAirOrderRefreshS = 4.0;  // 0.5.13 air combat: passenger re-order interval (ped_fight no longer restarts every tick)
 constexpr float kAirCloserSwap = 12.f;     // 0.5.13 air combat: swap a valid target early when the new one is this much closer
 constexpr double kAirTaskSeconds = 10.0;
@@ -1941,7 +1942,9 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
     if (!hasGiveWeapon()) return KEROSENE_ERROR;
     // 0.5.5 finite ammo: this war's snapshot budget replaces the game's big gives (300, explosives 10). Tier-scale:
     // T0-T2: budget; T3: budget; T4 explosive: budget/12 (min 3) so launchers are precious, not the budget.
-    const bool finite = warAmmoOn();
+    // 0.5.13 review 1: seated aircraft passengers stay uncapped: normal non-finite give amounts (300 / 60) on
+    // every give path (initial give, deferred recheck, repair); postAmmoResult also untracks them.
+    const bool finite = warAmmoOn() && !isAircrewPed(ped);
     const int sideAmmo = finite ? std::max(10, ammoBudget() / 4) : 60;
     const int32_t carry = (finite && carryRounds >= 0) ? carryRounds : -1;  // 0 is kept: an explicitly empty gun (When Empty)
     bool any = false;
@@ -2106,7 +2109,7 @@ const char* fallbackGiveName(int tier) {
 int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bool countSeen, uint32_t* gunHashOut = nullptr,
                      int32_t carryRounds = -1) {
     if (countSeen) g_armNoWeaponSeen.fetch_add(1);
-    const int giveTier = fallbackGiveTier();
+    const int giveTier = isAircrewPed(ped) ? std::min(fallbackGiveTier(), 2) : fallbackGiveTier();  // review 3: T2 cap for seated aircrew
     if (ammoWarnDue(AMMO_WARN_NOWEAPON)) {
         if (!hasGiveWeapon())
             logf(KEROSENE_LOG_INFO, "armed: no weapon in hand after %s; no ped_give_weapon to fall back on, normal fight orders stay", why);
@@ -2473,6 +2476,9 @@ void failLauncherRole(Fighter& f, const char* why) {
 // worker result comes back; if that takes over 4 s (lost item) one retry is queued.
 bool queueLauncherEquip(Fighter& f) {
     if (!f.launcherHash || !hasGiveWeapon()) return false;
+    // 0.5.13 review 4: an in-flight re-equip is left to finish before the total cap is checked, so the 8th
+    // (last allowed) re-equip is not cancelled by its own pending flag.
+    if (f.launcherEquipPending && g_elapsed - f.launcherEquipAt < 4.0) return false;
     // 0.5.13 review 8: per-fighter, per-war total re-equip cap (kLauncherEquipTotalMax = 8). It is NOT reset by a
     // confirmed in-hand read, so a gunner who keeps dropping his launcher cannot add one untracked round every
     // ~12 s for the whole war; reaching it ends the launcher role (saved rifle rounds restored, not picked again).
@@ -2487,7 +2493,6 @@ bool queueLauncherEquip(Fighter& f) {
         failLauncherRole(f, "re-equip attempts exhausted");
         return false;
     }
-    if (f.launcherEquipPending && g_elapsed - f.launcherEquipAt < 4.0) return false;
     ArmItem it;
     it.h = f.h;
     it.kind = ARM_LAUNCHER_EQUIP;
@@ -5651,6 +5656,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         if (g_api->ped_info(g_api->context, a.crew[i], &info) != KEROSENE_OK || !info.alive) {
             // Dead/vanished passengers never become fighters; free their Kerosene slot here, because the
             // converted aircraft now skips crew despawn and would otherwise leak it.
+            airSeatMark(a.crew[i], false);  // 0.5.13 review 2: a dead seat passenger is unmarked too
             g_api->despawn(g_api->context, a.crew[i]);
             a.crew[i] = KEROSENE_HANDLE_NONE;
             continue;
@@ -5701,6 +5707,7 @@ void despawnAircraft(AircraftRun& a, int* blipsOut, bool lost) {
 // Every stop path includes aircraft: runs, their unconverted crew and blips, plus any spawn still queued.
 int cleanupAircraft(int* blipsOut) {
     int n = 0;
+    airSeatClear();  // 0.5.13 review 2: no stale seated-passenger marks survive an aircraft cleanup
     if (!g_api) {
         g_aircraft.clear();
         return 0;
@@ -5931,6 +5938,8 @@ void updateAircraft(double dt) {
                         }
                     } else if (!inCombat && now >= a.crewOrderAt[c]) {
                         order = true;  // unchanged target: only re-order when he is NOT in combat and 4 s passed
+                    } else if (inCombat && now >= a.crewLastOrderAt[c] + kAirCombatRefreshS + 0.35 * double(c)) {
+                        order = true;  // 0.5.13 review 5: in combat on an unchanged target, re-order after 15 s (staggered)
                     }
                 }
                 if (!order) continue;
@@ -13334,40 +13343,51 @@ void allySpawnStage(const KeroVec3& pp) {
                 mode = "kept";  // the normal away-from-police point already fits inside
                 areaUsed = true;
             } else if (fitR > 0.f) {
-                // rotate the bearing around the player at 16 m, prefer the fitting point farthest from the law centroid
+                // 0.5.13 review 6: rotate around the player at 16 m; among fitting points prefer those clear of law
+                // (8 m from any current law target) and farthest from the law centroid; if none is clear, fall back
+                // to the old centroid-only choice and say so in the log.
                 const float base = std::atan2(away.y, away.x);
-                float bestX = 0.f, bestY = 0.f, bestScore = -1.f;
-                for (int step = 1; step <= 24; ++step) {
-                    const float ang = base + float(step) * (2.f * kPi / 24.f);
-                    const float px = pp.x + std::cos(ang) * kAllySpawnDist;
-                    const float py = pp.y + std::sin(ang) * kAllySpawnDist;
-                    if (!fits(px, py)) continue;
-                    const float sc = allyLawCentroidDist2D(px, py);  // farther from police = better
-                    if (sc > bestScore) { bestScore = sc; bestX = px; bestY = py; }
-                }
-                if (bestScore >= 0.f) {
-                    sp.x = bestX; sp.y = bestY; sp.z = pp.z;
+                auto nearLaw = [&](float x, float y) {
+                    for (const AllyTarget& t : g_allyTargets) {
+                        const float dx = x - t.pos.x, dy = y - t.pos.y;
+                        if (std::sqrt(dx * dx + dy * dy) < 8.f) return true;
+                    }
+                    return false;
+                };
+                struct Pick { float x = 0.f, y = 0.f, score = -1.f; };
+                auto scanRing = [&](float dist, int firstStep, Pick& clear, Pick& any) {
+                    for (int step = firstStep; step < 24; ++step) {
+                        const float ang = base + float(step) * (2.f * kPi / 24.f);
+                        const float px = pp.x + std::cos(ang) * dist;
+                        const float py = pp.y + std::sin(ang) * dist;
+                        if (!fits(px, py)) continue;
+                        const float sc = allyLawCentroidDist2D(px, py);
+                        if (sc > any.score) { any.x = px; any.y = py; any.score = sc; }
+                        if (!nearLaw(px, py) && sc > clear.score) { clear.x = px; clear.y = py; clear.score = sc; }
+                    }
+                };
+                Pick clear, any;
+                scanRing(kAllySpawnDist, 1, clear, any);
+                if (any.score < 0.f) {
+                    // shorten the distance step by step down to kAllyCircleMinDist
+                    for (float dist = 12.f; dist >= kAllyCircleMinDist - 0.01f; dist -= 2.f) {
+                        Pick c2, a2;
+                        scanRing(dist, 0, c2, a2);
+                        if (a2.score >= 0.f) { clear = c2; any = a2; break; }
+                    }
+                    if (any.score >= 0.f) mode = "shortened";
+                } else {
                     mode = "rotated";
+                }
+                if (any.score >= 0.f) {
+                    if (clear.score < 0.f)
+                        why = "no fitting point clear of law within 8 m; used the farthest from the law centroid";
+                    const Pick& p = clear.score >= 0.f ? clear : any;
+                    sp.x = p.x; sp.y = p.y; sp.z = pp.z;
                     areaUsed = true;
                 } else {
-                    // shorten the distance step by step down to kAllyCircleMinDist
-                    for (float dist = 12.f; dist >= kAllyCircleMinDist - 0.01f && bestScore < 0.f; dist -= 2.f) {
-                        for (int step = 0; step < 24; ++step) {
-                            const float ang = base + float(step) * (2.f * kPi / 24.f);
-                            const float px = pp.x + std::cos(ang) * dist;
-                            const float py = pp.y + std::sin(ang) * dist;
-                            if (!fits(px, py)) continue;
-                            const float sc = allyLawCentroidDist2D(px, py);
-                            if (sc > bestScore) { bestScore = sc; bestX = px; bestY = py; }
-                        }
-                    }
-                    if (bestScore >= 0.f) {
-                        sp.x = bestX; sp.y = bestY; sp.z = pp.z;
-                        mode = "shortened";
-                        areaUsed = true;
-                    } else {
-                        why = "no point fits (circle too small for the spawn spread)";
-                    }
+                    why = "no point fits (circle too small for the spawn spread)";
+                    mode = "none";
                 }
             } else {
                 why = "no point fits (circle too small for the spawn spread)";
@@ -13379,7 +13399,7 @@ void allySpawnStage(const KeroVec3& pp) {
              g_allyStage, have ? double(ha.centre.x) : 0.0, have ? double(ha.centre.y) : 0.0,
              have ? double(ha.radius) : 0.0, have ? double(ha.player_distance) : 0.0,
              areaUsed ? mode : "normal spawn",
-             areaUsed ? "" : " - ", areaUsed ? "" : why);
+             (why[0] != 0) ? " - " : "", why);
     }
     AllySpawnCtx* c = new AllySpawnCtx;
     {
@@ -13801,7 +13821,7 @@ void buildMenus() {
         saveItem(g_api->add_list(ctx, g_allyMenu, "Ally number", "How many locals one call spawns (spawn what fits the ped cap and reserves).",
                                  kAllyCountNames, 3, g_allyCountIdx, onAllyCount, nullptr));
         saveItem(g_api->add_toggle(ctx, g_allyMenu, "Keep allies in the search circle",
-                                   "Off by default. When you are inside the police search circle (needs Kerosene ABI 1.18 heat_area_get; the circle reading is a hypothesis, unverified in game), allies spawn near you and still inside the circle: the normal away-from-police point if it fits, else a rotated point about 16 m from you, else a shorter distance, else normal spawning (logged). Spawning only: allies may leave the circle while fighting.",
+                                   "Off by default. When you are inside the police search circle (needs Kerosene ABI 1.18 heat_area_get; the circle reading is a hypothesis, unverified in game), the addon tries to keep allies inside the circle: they spawn near you, with the normal away-from-police point if it fits, else a rotated point about 16 m from you, else a shorter distance, else normal spawning (logged); fitting also avoids points within 8 m of law when possible. The host does not strictly keep spawns within max_radius, so some may land outside - inside/outside counts are in the log. Spawning only: allies may leave the circle while fighting.",
                                    g_allyHeatCircle, onAllyHeatCircle, nullptr));
         g_api->add_action(ctx, g_allyMenu, "Call local allies", "Spawn the local ally group around you to fight surrounding ambient law. Same as the hotkey.",
                           onAllyCallAction, nullptr);
