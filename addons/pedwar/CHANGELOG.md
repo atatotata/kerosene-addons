@@ -12,6 +12,21 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ## [Unreleased] - 0.5.13-dev
 
+### Changed
+
+- **War-tick cost (0.5.13-dev, compiled only, not yet tested in game)**: staggered the periodic war passes so at most
+  one runs per tick (`pickPeriodicPass`: poll+corpses 0.5 s, truce 1 s, wanted 1 s one tick after truce,
+  pursuit+stalemate/relocate 1 s, anti-air 3 s, retarget 3 s, animal 2 s, recruit 2 s, backup order 2 s, telemetry
+  5 s), with negative first-due offsets in `startWar`; the old multi-pass `peds_near` pre-scan
+  (`prewarmNearSnapshot`) is removed because no two scan passes share a tick. Wanted snapshot read every other tick
+  (and always on wanted/telemetry ticks); at most 2 `ped_ammo_get` checks per tick (was 3, and the duplicate
+  `applyAmmoResults` call in `ammoEmptyPass` is gone); at most 1 `ped_targets_player` probe per tick (was 2); re-arm
+  worker jobs carry at most 3 items (was 6) so fewer give-item frames land on one tick. New slow-tick log line
+  `tick N ms: fighters= ammo= hostile= pursuit= relocate= truce= wanted= recruit= retarget= antiair= telemetry=` at
+  most once per 10 s when a tick took at least 5 ms. Intervals, in-tick ordering (truce before wanted, pursuit
+  before the stalemate push) and gameplay behaviour are unchanged; only the tick each pass lands on moved. Not yet
+  verified in game.
+
 ### Added
 
 - **Ally assist - player-defence standoff (0.5.13-dev, build-validated only, not verified in-game; off by default, feature fully inert until enabled)**: a standalone encounter (not a Role, independent of startWar) where the player calls 3/5/7 local allies from the plan's gang model pools (staged 1+1+1 / 2+2+1 / 2+2+3 at 16 m on the side away from the law centroid) to fight ambient law enforcement surrounding them, wanted or not. Trigger: menu action Call local allies / Stop ally assist or a rebindable hotkey (default F9); optional off-by-default Auto-offer from a 1 Hz peds_near_wide heuristic (3+ law peds, 3 of 4 quadrants, mean 8-60 m, pre-engagement, 4 s hold), never auto-spawns. Allies get their own lazily created pedwar_ally side (COMPANION to the player with player-side NEUTRAL via player_side_relation_ex when present, HATE to law sides, NEUTRAL to gangs/holdouts; reset on end/shutdown), use the existing spawn/configure/arm/blip path and the finite-ammo snapshot (war snapshot during a war, else the Finite Ammo setting; no When Empty pass standalone), and are skipped by every war pass (retarget, probe, relocate, catch-up, pursuit, push, AA picker, escalation upgrade, wanted backup/buster loops) with deaths not counted in war totals. Targets are only ambient law peds found by the 1 Hz scan (never adopted, never player/civilians/wanted cops), ordered ped_fight every 3 s. Ends on no law target 8 s, player lost, >90 m away or in a vehicle 3 s, 180 s timeout, manual stop, Stop War/Clean up now, police truce or wanted backup starting, or disabling the feature; cleanup despawns allies via a worker job and resets relations; summary log. Limits: no interior/aiming signal (distance/ring/hysteresis heuristic), game law AI reaction to addon NPCs unverified, 1 Hz wide scan cost on the 5 ms budget unverified. README section, menu page tooltips, INSTALL note.
