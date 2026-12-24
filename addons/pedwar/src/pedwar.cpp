@@ -1432,6 +1432,8 @@ std::atomic<int> g_airReserve{0};  // crew of air spawns in flight
 int g_airSerial = 0;
 int g_airSent = 0, g_airLost = 0, g_airRappelled = 0;
 int g_airAttackOrders = 0, g_airAttackFailed = 0;  // 0.5.13 air combat orders (ped_fight issued / failed)
+int g_airSeatCombatEnabled = 0, g_airSeatCombatFailed = 0;  // 0.5.13 ABI 1.17: passengers with ped_vehicle_combat on
+bool g_airSeatCombatMissingLogged = false, g_airSeatCombatFailLogged = false;  // once per war each
 double g_truceLastDeathAt = 0.0, g_truceNoDeathWarnAt = -1e9;  // 0.5.13 C: 60 s no-death diagnostic during a truce
 int g_airWavesSent = 0;
 
@@ -5546,10 +5548,8 @@ void airSpawnJob(void* user) {
     delete ctx;  // the job counters are released when the tick drains the result
 }
 
-// 0.5.13 air combat: one place where a seated passenger's attack order is issued. The host's ped_fight for a
-// passenger currently sends TASK_COMBAT_PED at the target ped; when the parallel host lane exposes ped_vehicle_combat
-// (and maybe ped_drive_by) and its header is vendored, branch on KEROSENE_API_HAS(g_api, ped_vehicle_combat) HERE
-// and pass the aircraft + target instead; nothing else in updateAircraft needs to change.
+// 0.5.13 air combat: one place where a seated passenger's attack order is issued (ped_fight, TASK_COMBAT_PED at
+// the target ped). Seat firing is enabled separately through ped_vehicle_combat (ABI 1.17, airSetSeatCombat).
 bool airOrderPassenger(AircraftRun& a, int c, const KeroHandle& target) {
     const int32_t rc = g_api->ped_fight(g_api->context, a.crew[c], target);
     if (rc == KEROSENE_OK) {
@@ -5588,6 +5588,7 @@ void airLandingTask(AircraftRun& a) {
     a.taskTimer = 0.0;
 }
 
+void airSetSeatCombat(KeroHandle ped, int on, int airIndex);  // 0.5.13 ABI 1.17 (defined before drainAircraft)
 void rappelAircraftPassengers(AircraftRun& a) {
     for (int i = 1; i < a.crewCount && i < kAirCrewCap; ++i) {
         if (!handleValid(a.crew[i])) continue;
@@ -5601,6 +5602,9 @@ void rappelAircraftPassengers(AircraftRun& a) {
             continue;
         }
         if (g_api->ped_rappel(g_api->context, a.crew[i]) == KEROSENE_OK) ++g_airRappelled;
+        // 0.5.13 ABI 1.17: a passenger leaving the aircraft becomes an ordinary fighter: vehicle combat is
+        // turned off BEFORE his first ground order (LeaveVehicles stays at the game default for him again).
+        airSetSeatCombat(a.crew[i], 0, a.index);
         Fighter f{};
         f.spawnKind = 2;  // 0.5.13 review g: creation kind for hostile-probe diagnostics
         f.h = a.crew[i];
@@ -5667,6 +5671,32 @@ int cleanupAircraft(int* blipsOut) {
     return n;
 }
 
+// 0.5.13 ABI 1.17: turn vehicle combat on/off for an aircraft passenger (ped_vehicle_combat: DoDrivebys +
+// UseVehicle on, LeaveVehicles off; merges with ped_combat_style). NEVER called for the pilot (index 0), so his
+// flight task is not disturbed. Firing from a helicopter seat is unverified in game. Gated with KEROSENE_API_HAS:
+// a host without the call (or a failure) is logged once per war and passengers keep plain ped_fight orders.
+void airSetSeatCombat(KeroHandle ped, int on, int airIndex) {
+    if (!handleValid(ped) || !g_api) return;
+    if (!KEROSENE_API_HAS(g_api, ped_vehicle_combat) || !g_api->ped_vehicle_combat) {
+        if (!g_airSeatCombatMissingLogged) {
+            g_airSeatCombatMissingLogged = true;
+            logLine(KEROSENE_LOG_WARNING, "air: this Kerosene has no ped_vehicle_combat (ABI 1.17); passengers keep ped_fight only (firing from the seat unverified)");
+        }
+        return;
+    }
+    const int32_t rc = g_api->ped_vehicle_combat(g_api->context, ped, on ? 1 : 0);
+    if (rc == KEROSENE_OK) {
+        if (on) ++g_airSeatCombatEnabled;
+        else if (g_airSeatCombatEnabled > 0) --g_airSeatCombatEnabled;
+        return;
+    }
+    ++g_airSeatCombatFailed;
+    if (!g_airSeatCombatFailLogged) {
+        g_airSeatCombatFailLogged = true;
+        logf(KEROSENE_LOG_WARNING, "air %d: ped_vehicle_combat(%s) failed rc %d; the passenger keeps ped_fight (firing from the seat unverified)",
+             airIndex, on ? "on" : "off", int(rc));
+    }
+}
 void drainAircraft() {
     std::vector<AirSpawnResult> spawned;
     {
@@ -5703,6 +5733,9 @@ void drainAircraft() {
             const uint32_t side = fighterSideFor(a.faction, a.crewHoldout[i]);
             if (side) g_api->ped_set_side(g_api->context, a.crew[i], side);
             g_api->ped_combat_style(g_api->context, a.crew[i], combatPreset());
+            // 0.5.13 ABI 1.17: passengers (not the pilot) get vehicle combat on, after side and combat style, so
+            // the game enables DoDrivebys + UseVehicle for them; firing from the seat is unverified in game.
+            if (i >= 1) airSetSeatCombat(a.crew[i], 1, a.index);
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy());
             armOrQueue(a.crew[i], a.type, true);  // 0.5.13 air combat: T2-capped seat weapon (no launcher/sniper)
             // 0.5.13 air combat: initial passenger order times are staggered (was: every passenger every tick).
@@ -8813,6 +8846,8 @@ void startWar() {
     // the next war does not spend three failed gives rediscovering a bad hash. addonInit clears it on reload.
     g_airSent = g_airLost = g_airRappelled = 0;
     g_airAttackOrders = g_airAttackFailed = 0;  // 0.5.13 air combat counters
+    g_airSeatCombatEnabled = g_airSeatCombatFailed = 0;
+    g_airSeatCombatMissingLogged = g_airSeatCombatFailLogged = false;
     g_truceLastDeathAt = 0.0;
     g_truceNoDeathWarnAt = -1e9;
     g_airJobs = 0;
@@ -9079,6 +9114,7 @@ void stopWar(const char* reason) {
     const int carsGaveUp = g_carsGaveUp, carsUnloaded = g_carsUnloaded;
     const int airSent = g_airSent, airLost = g_airLost, airRappelled = g_airRappelled;
     const int airAttackOrd = g_airAttackOrders, airAttackFail = g_airAttackFailed;  // 0.5.13 air combat summary
+    const int airSeatOn = g_airSeatCombatEnabled, airSeatFail = g_airSeatCombatFailed;  // ABI 1.17 seat combat
     int trSent[5], trArrived[5], trUnloaded[5], trGaveUp[5], trFall[5];
     for (int i = 0; i < 5; ++i) {
         trSent[i] = g_trSent[i];
@@ -9223,6 +9259,8 @@ void stopWar(const char* reason) {
          carsUnloaded);
     logf(KEROSENE_LOG_INFO, "aircraft sent %d, lost %d, rappelled %d", airSent, airLost, airRappelled);
     logf(KEROSENE_LOG_INFO, "aircraft attack orders %d issued, %d failed", airAttackOrd, airAttackFail);
+    logf(KEROSENE_LOG_INFO, "aircraft seat combat: %d passenger(s) with ped_vehicle_combat on at end, %d call(s) failed (firing from the seat unverified in game)",
+         airSeatOn, airSeatFail);
     for (int i = 1; i < 5; ++i) {
         if (trSent[i] > 0 || trArrived[i] > 0 || trGaveUp[i] > 0 || trFall[i] > 0)
             logf(KEROSENE_LOG_INFO, "transport %s: sent %d, arrived %d, unloaded %d, gave up %d, fall deaths %d",
@@ -13694,7 +13732,7 @@ void buildMenus() {
             saveItem(g_api->add_int(ctx, g_escMenu, "Max aircraft", "How many aircraft may be alive at once (1-2).",
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
             saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft behaviour",
-                                     "Circle & shoot: orbit the fight and fire (passengers keep one target each, re-ordered every ~4 s; circle 32 m / 26 m altitude so seat weapons can reach; T2-capped seat weapons). Land & rappel: drop fighters off.",
+                                     "Circle & shoot: orbit the fight and fire (passengers keep one target each, re-ordered every ~4 s; circle 32 m / 26 m altitude so seat weapons can reach; T2-capped seat weapons; on Kerosene ABI 1.17 ped_vehicle_combat is turned on for passengers - firing from the seat is unverified in game, pilot untouched). Land & rappel: drop fighters off.",
                                      kAirModeOptions, 2, g_escAirMode, onEscAirMode, nullptr));
         } else {
             g_api->add_info(ctx, g_escMenu, "Aircraft",

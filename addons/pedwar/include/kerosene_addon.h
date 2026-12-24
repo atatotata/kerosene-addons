@@ -11,7 +11,7 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.16, minor 16) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.17, minor 17) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
@@ -19,7 +19,8 @@
  * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
  * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
  * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
- * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player). Check KEROSENE_API_HAS(api, field)
+ * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player; 1.17 appends
+ * ped_vehicle_combat after freecam_pos). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -34,7 +35,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 16u
+#define KEROSENE_ADDON_ABI_MINOR 17u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1638,6 +1639,16 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_NOT_ACTIVE when the addon context is not yours. *out is zeroed on every failure when out is not
      * NULL. */
     int32_t(KEROSENE_CALL* freecam_pos)(void* ctx, KeroVec3* out);
+    /* ped_vehicle_combat (fork ABI 1.17, minor 17): appended after freecam_pos. UI fiber; an owned-style ped that is
+     * not the player's own ped. Sets the game's combat attributes behind firing from a vehicle: on != 0 turns
+     * DoDrivebys and UseVehicle on and LeaveVehicles off; on == 0 turns DoDrivebys and UseVehicle off and
+     * LeaveVehicles on. Only those three SET_PED_COMBAT_ATTRIBUTES flags are written (fault-guarded, through the
+     * build's own attribute ids); the ped's combat style from ped_combat_style is not disturbed, and the two calls
+     * can be made in either order because ped_combat_style does not touch these three flags. Whether the game then
+     * actually fires from a vehicle seat (a helicopter passenger seat in particular) is unverified in game.
+     * Returns KEROSENE_OK; KEROSENE_BAD_HANDLE when ped is gone, dead or not a ped; KEROSENE_BAD_ARG for the
+     * player's own ped; KEROSENE_NOT_ACTIVE; KEROSENE_ERROR when the attribute native is unusable or faults. */
+    int32_t(KEROSENE_CALL* ped_vehicle_combat)(void* ctx, KeroHandle ped, int32_t on);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */

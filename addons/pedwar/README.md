@@ -604,7 +604,7 @@ Addons > Ped War
   launcher warning throttle hiding attempts 2/3 and 3/3.
 - The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
   a truce with no deaths for 60 s logs a diagnostic line.
-- `airOrderPassenger` is the hook where host `ped_vehicle_combat`/`ped_drive_by` will go once exposed.
+- Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints passengers with seat combat on at end and failed calls.
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
 Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). The pass runs from the addon's outer tick, so it works standalone with no war running and during a war. It is a small
