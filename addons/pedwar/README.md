@@ -610,26 +610,27 @@ Addons > Ped War
 
 Saved toggle **Manhunt** on the Factions page (default off; off = the old behaviour, no extra orders or logs). On:
 
-- **Police truce**: partner gang fighters, truce police and law plan fighters actively hunt their enemies through `areEnemiesEx` (truce police, wanted cops,
+- **Police truce**: partner gang fighters, truce police and law plan fighters actively hunt their enemies through `areEnemiesEx` (truce police,
   law war factions, and holdouts where the truce rules already make them hostile) plus the unadopted ambient law
   handles the 1 Hz truce scan already found with their positions (the chosen ambient target is validated with one `ped_info`, no extra scan; wanted cops stay with the wanted backup pass and are not hunted here). Gangs still do not fight each
   other and no relation or holdout rule changes; truce police and law fighters hunt back.
 - **Ally assist**: the 1 Hz law scan widens to 150 m; allies hunt hostile law, and the no-law end waits 45 s (search
   time) instead of 8 s. The 180 s timeout and the player-left/drove-off ends stay. A police truce still ends an ally
   encounter at once (unchanged).
-- **Movement**: with hysteresis, a hunter enters the fight at 35 m and goes back to running beyond 55 m; far from the target he runs (`ped_go_to` 4 m/s), re-issued only when the target moved 8 m or after
-  5 s; the `ped_fight` order is issued once on entering combat and only re-issued when the fighter is not in combat for 8 s (then he closes in to 12 m first). A hunter stuck (7 s without closing 3 m and without own movement over 3 m or target movement) gets one
-  `ped_fight` fallback, that target is avoided for 8 s and he re-picks. A fighter standing still for 15 s away from his
+- **Movement**: with hysteresis, a hunter enters the fight at 35 m and goes back to running beyond 55 m; far from the target he runs (`ped_go_to` 4 m/s), re-issued after 5 s, or once the target moved 8 m
+  (at most every 1.5 s); the `ped_fight` order is issued once on entering combat and only re-issued when the fighter is not in combat for 8 s (then he closes in to 12 m first). A hunter stuck (7 s without closing 3 m and without own movement over 3 m or target movement) fights
+  from where he is for 8 s, then takes another target if one is known, or the same one again. A fighter standing still for 15 s away from his
   target also closes in. Hunters are spread with at most `max(4, ceil(hunters / targets))` per target, counted per side;
   when every target is full he joins the nearest one. Only with no known target do they search, in small groups: first
   near that side's last known enemy position, then different points inside the truce area (or within 130 m of the player
   for allies). A search point is kept until reached (6 m), stuck or 25 s. Never the player, bodyguards, allies or neutral
-  civilians; AA gunners, empty/walking-back fighters, pending arm/resupply, open retaliation windows, pending
-  re-issues, vehicle crews, animals and seated aircrew are left alone by their existing systems.
+  civilians; unarmed fighters, fighters with a launcher, AA gunners, empty/walking-back fighters, pending arm/resupply, open retaliation windows, pending
+  re-issues, vehicle crews, animals and seated aircrew are left alone by their existing systems. Factions that are after the player (Target role, hostile factions in
+  Join faction A) keep attacking the player and do not hunt while his position is known.
 - **Limits / cost**: work is sliced (at most 2 war hunters + 1 ally hunter per tick, round robin, one O(n) claim scan
   per tick while serving). Toggle off, truce end, war stop, ally end and shutdown clear hunt state and normal orders
   resume immediately.
-- **Logs**: `manhunt: on/off`, every 10 s `manhunt: moving M, fighting F, searching S, stuck K, hunters H, targets T,
+- **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
   avg dist D m, orders N`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
 
