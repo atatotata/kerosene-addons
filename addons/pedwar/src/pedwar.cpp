@@ -12960,6 +12960,12 @@ const char* const kBusterOptions[] = {"0%", "25%", "50%"};
 // non-law armed NPCs is unverified in game, and the 1 Hz scan + 3 s retarget cost one wide nearby walk + one
 // ped_info per officer while active (and only the offer scan while enabled).
 int g_allyAssistEnabled = 0;  // default off: fully inert
+int g_allyHeatCircle = 0;  // 0.5.13 ABI 1.18: "Keep allies in the search circle" (default OFF; off = old behaviour)
+constexpr float kAllySpawnJitterMax = 8.f;  // spawnOne jitterRadius 3..8 m around the anchor
+constexpr float kAllySpawnRingMax = 5.f;    // allySpawnJob passes spawnOne maxRadius 5 m around the jittered centre
+constexpr float kAllyCircleMargin = 5.f;    // small margin
+constexpr float kAllyCircleSpread = 18.f;   // full spawn uncertainty: 8 + 5 + 5
+constexpr float kAllyCircleMinDist = 6.f;   // shortest fallback distance from the player when 16 m does not fit
 int g_allyAutoOffer = 0;
 // default off
 int g_allyCountIdx = 1;
@@ -12990,11 +12996,16 @@ struct AllySpawnCtx {
     SpawnSide ss;
     int count = 0;
     unsigned gen = 0;
+    // 0.5.13 ABI 1.18: search circle snapshot of this stage (valid only when the circle governed the placement).
+    bool areaValid = false;
+    float areaCx = 0.f, areaCy = 0.f, areaR = 0.f;
 };
 struct AllySpawnResult {
     std::vector<Fighter> fs;
     int asked = 0;
     unsigned gen = 0;
+    bool areaValid = false;
+    float areaCx = 0.f, areaCy = 0.f, areaR = 0.f;
 };
 struct AllyCleanCtx {
     std::vector<KeroHandle> handles;
@@ -13017,6 +13028,8 @@ std::vector<AllyTarget> g_allyTargets;
 int g_allyCalls = 0, g_allySpawned = 0, g_allyShort = 0, g_allyLawSeen = 0, g_allyEnds = 0, g_allyEngaged = 0;
 // auto-offer heuristic state
 double g_allyOfferTimer = 0.0, g_allyOfferHold = 0.0, g_allyOfferLogAt = -1e9;
+double g_allyHeatPollTimer = 0.0;  // 0.5.13 ABI 1.18 warm-up poll (~2 s) while the toggle is on
+int g_allySpawnInCircle = 0, g_allySpawnOutCircle = 0;  // per encounter: actual spawn positions in / out of the circle
 bool g_allyOffered = false;
 int g_allyOffers = 0;
 
@@ -13090,6 +13103,10 @@ void allySpawnJob(void* user) {
         r.fs.swap(out);
         r.asked = ctx->count;
         r.gen = ctx->gen;
+        r.areaValid = ctx->areaValid;
+        r.areaCx = ctx->areaCx;
+        r.areaCy = ctx->areaCy;
+        r.areaR = ctx->areaR;
         g_allySpawnedQ.push_back(std::move(r));
     }
     delete ctx;
@@ -13223,6 +13240,35 @@ void allyPickPlan() {
         }
     }
 }
+bool hasHeatAreaApi() {
+    return g_api && KEROSENE_API_HAS(g_api, heat_area_get) && g_api->heat_area_get != nullptr;
+}
+// 0.5.13 ABI 1.18: fresh read of the police search circle. UI fiber only. The centre/radius are a host hypothesis
+// (expected to match the minimap search circle) and unverified in game; Z is never used.
+bool allyReadHeatArea(KeroHeatAreaV1& out, const char*& why) {
+    why = "";
+    if (!hasHeatAreaApi()) { why = "host has no heat_area_get"; return false; }
+    KeroHeatAreaV1 a{};
+    a.size = sizeof a;
+    const int32_t rc = g_api->heat_area_get(g_api->context, &a);
+    if (rc == KEROSENE_NOT_FOUND) {
+        why = (a.flags & KEROSENE_HEAT_AREA_LOOKING) ? "circle not known yet (look under way)" : "circle not known";
+        return false;
+    }
+    if (rc == KEROSENE_UNSUPPORTED) { why = "heat unsupported on this game build"; return false; }
+    if (rc != KEROSENE_OK) { why = "heat_area_get failed"; return false; }
+    if (!(a.radius > 0.f)) { why = "circle radius invalid"; return false; }
+    out = a;
+    return true;
+}
+float allyLawCentroidDist2D(float x, float y) {
+    if (g_allyTargets.empty()) return 0.f;
+    float cx = 0.f, cy = 0.f;
+    for (const AllyTarget& t : g_allyTargets) { cx += t.pos.x; cy += t.pos.y; }
+    cx /= float(g_allyTargets.size());
+    cy /= float(g_allyTargets.size());
+    return std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
+}
 void allySpawnStage(const KeroVec3& pp) {
     if (g_allyStage >= 3 || !g_api) return;
     const int want = g_allyStages[g_allyStage++];
@@ -13256,6 +13302,83 @@ void allySpawnStage(const KeroVec3& pp) {
     }
     away.z = 0.f;
     const float lateral = (g_allyStage % 2 == 0) ? 5.f : -5.f;
+    // 0.5.13 ABI 1.18: optional "Keep allies in the search circle" (default off: the block below does nothing and
+    // the placement is exactly the old away-from-police point). Reads heat_area_get fresh per stage; only an OK
+    // with player_inside and our own 2D player check uses the circle. Everything else is the old behaviour + log.
+    KeroVec3 sp{};
+    sp.x = pp.x + away.x * kAllySpawnDist - away.y * lateral;
+    sp.y = pp.y + away.y * kAllySpawnDist + away.x * lateral;
+    sp.z = pp.z;
+    bool areaUsed = false;
+    KeroHeatAreaV1 ha{};
+    if (g_allyHeatCircle) {
+        const char* why = "";
+        const bool have = allyReadHeatArea(ha, why);
+        bool inside = false;
+        if (have) {
+            const float dxp = pp.x - ha.centre.x, dyp = pp.y - ha.centre.y;
+            const float dp = std::sqrt(dxp * dxp + dyp * dyp);
+            inside = ha.player_inside == 1 && dp <= ha.radius;
+            if (!inside) why = ha.player_inside != 1 ? "player outside (host)" : "player outside (own 2D check)";
+        }
+        const char* mode = "none";
+        if (have && inside) {
+            const float fitR = ha.radius - kAllyCircleSpread;  // radius minus full spawn spread (13 m) minus 5 m margin
+            auto fits = [&](float x, float y) {
+                const float dx = x - ha.centre.x, dy = y - ha.centre.y;
+                return std::sqrt(dx * dx + dy * dy) <= fitR;
+            };
+            if (fitR > 0.f && fits(sp.x, sp.y)) {
+                mode = "kept";  // the normal away-from-police point already fits inside
+                areaUsed = true;
+            } else if (fitR > 0.f) {
+                // rotate the bearing around the player at 16 m, prefer the fitting point farthest from the law centroid
+                const float base = std::atan2(away.y, away.x);
+                float bestX = 0.f, bestY = 0.f, bestScore = -1.f;
+                for (int step = 1; step <= 24; ++step) {
+                    const float ang = base + float(step) * (2.f * kPi / 24.f);
+                    const float px = pp.x + std::cos(ang) * kAllySpawnDist;
+                    const float py = pp.y + std::sin(ang) * kAllySpawnDist;
+                    if (!fits(px, py)) continue;
+                    const float sc = allyLawCentroidDist2D(px, py);  // farther from police = better
+                    if (sc > bestScore) { bestScore = sc; bestX = px; bestY = py; }
+                }
+                if (bestScore >= 0.f) {
+                    sp.x = bestX; sp.y = bestY; sp.z = pp.z;
+                    mode = "rotated";
+                    areaUsed = true;
+                } else {
+                    // shorten the distance step by step down to kAllyCircleMinDist
+                    for (float dist = 12.f; dist >= kAllyCircleMinDist - 0.01f && bestScore < 0.f; dist -= 2.f) {
+                        for (int step = 0; step < 24; ++step) {
+                            const float ang = base + float(step) * (2.f * kPi / 24.f);
+                            const float px = pp.x + std::cos(ang) * dist;
+                            const float py = pp.y + std::sin(ang) * dist;
+                            if (!fits(px, py)) continue;
+                            const float sc = allyLawCentroidDist2D(px, py);
+                            if (sc > bestScore) { bestScore = sc; bestX = px; bestY = py; }
+                        }
+                    }
+                    if (bestScore >= 0.f) {
+                        sp.x = bestX; sp.y = bestY; sp.z = pp.z;
+                        mode = "shortened";
+                        areaUsed = true;
+                    } else {
+                        mode = "fell back (circle too small for the spawn spread)";
+                    }
+                }
+            } else {
+                mode = "fell back (circle too small for the spawn spread)";
+            }
+        }
+        // One line per stage: centre, radius, player distance and what happened (kept/rotated/shortened/fallback).
+        logf(KEROSENE_LOG_INFO,
+             "ally: spawn stage %d circle: centre %.0f,%.0f radius %.0f m, player %.0f m from centre, %s%s%s",
+             g_allyStage, have ? double(ha.centre.x) : 0.0, have ? double(ha.centre.y) : 0.0,
+             have ? double(ha.radius) : 0.0, have ? double(ha.player_distance) : 0.0,
+             areaUsed ? mode : "normal spawn",
+             areaUsed ? "" : " - ", areaUsed ? "" : why);
+    }
     AllySpawnCtx* c = new AllySpawnCtx;
     {
         const FactionPlan& src = g_plans[clampInt(g_allyPlanIdx, 0, kMaxFactions - 1)];
@@ -13268,10 +13391,11 @@ void allySpawnStage(const KeroVec3& pp) {
     }
     c->planIdx = g_allyPlanIdx;
     c->gen = g_allyGen.load();
-    c->anchor = pp;
-    c->anchor.x += away.x * kAllySpawnDist - away.y * lateral;
-    c->anchor.y += away.y * kAllySpawnDist + away.x * lateral;
-    c->anchor.z = pp.z;
+    c->anchor = sp;  // 0.5.13 ABI 1.18: circle-fitted point when used, else the old away-from-police point
+    c->areaValid = areaUsed;
+    c->areaCx = ha.centre.x;
+    c->areaCy = ha.centre.y;
+    c->areaR = ha.radius;
     for (int i = 0; i < kMaxFactions; ++i) c->anchors[i] = (g_anchor[i].x == 0.f && g_anchor[i].y == 0.f) ? c->anchor : g_anchor[i];
     c->epoch = g_warEpoch.load();
     c->ss.base = g_allySide;  // early side right after spawn
@@ -13341,9 +13465,11 @@ void endAllyAssist(const char* why) {
     logf(KEROSENE_LOG_INFO, "ally assist: ended (%s) after %.0f s: calls total %d, this encounter spawned %d (short %d), law seen %d, last engaged %d, allies cleaned %d",
          why ? why : "end", double(g_allyNow - g_allyStartAt), g_allyCalls, g_allySpawned, g_allyShort, g_allyLawSeen,
          g_allyEngaged, int(hs.size()));
+    logf(KEROSENE_LOG_INFO, "ally assist: search-circle spawns inside %d, outside %d (counts of actual positions)",
+         g_allySpawnInCircle, g_allySpawnOutCircle);
     note("Ped War: ally assist ended.");
 }
-void allyAdoptSpawnBatch(std::vector<Fighter>& got);
+void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid = false, float acx = 0.f, float acy = 0.f, float ar = 0.f);
 void allyDrainSpawnResults(bool adopt) {
     std::deque<AllySpawnResult> got;
     {
@@ -13364,10 +13490,10 @@ void allyDrainSpawnResults(bool adopt) {
             allyQueueCleanup(hs, fin);
             continue;
         }
-        allyAdoptSpawnBatch(r.fs);
+        allyAdoptSpawnBatch(r.fs, r.areaValid, r.areaCx, r.areaCy, r.areaR);
     }
 }
-void allyAdoptSpawnBatch(std::vector<Fighter>& got) {
+void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid, float acx, float acy, float ar) {
     for (Fighter& nf : got) {
         if (!handleValid(nf.h)) continue;
         nf.allyAssist = true;
@@ -13386,6 +13512,13 @@ void allyAdoptSpawnBatch(std::vector<Fighter>& got) {
         nf.wantedCop = false;
         g_fighters.push_back(nf);
         Fighter& f = g_fighters.back();
+        // 0.5.13 ABI 1.18: compare each ally's actual spawn position with the circle (counts only; strays are
+        // never moved or despawned - the option governs spawning only).
+        if (areaValid && ar > 0.f) {
+            const float dx = f.pos.x - acx, dy = f.pos.y - acy;
+            if (std::sqrt(dx * dx + dy * dy) <= ar) ++g_allySpawnInCircle;
+            else ++g_allySpawnOutCircle;
+        }
         configureFighter(f);
         if (g_allyFinite && !g_warFiniteAmmo && hasAmmoGet() && hasAmmoSet()) {
             if (applyFiniteAmmo(f.h, ammoBudget(), 0) == KEROSENE_OK) f.ammoFinite = true;
@@ -13435,6 +13568,9 @@ void startAllyAssist(const char* how) {
     g_allyShort = 0;
     g_allyLawSeen = 0;
     g_allyEngaged = 0;
+    g_allySpawnInCircle = 0;
+    g_allySpawnOutCircle = 0;
+    g_allyHeatPollTimer = 0.0;
     g_allyPollTimer = 0.0;
     g_allyCooldownUntil = 0.0;
     g_allyActive = true;
@@ -13468,6 +13604,24 @@ int allyAliveCount() {
 }
 void allyAssistPass(double dt) {
     if (!g_api || !g_live) return;
+    // 0.5.13 ABI 1.18: while the circle toggle is on and Ally assist is enabled, warm the host look with a ~2 s
+    // heat_area_get only when wanted/score/heat is positive or an encounter is active (nothing when the toggle is off).
+    if (g_allyHeatCircle && g_allyAssistEnabled) {
+        g_allyHeatPollTimer += dt;
+        if (g_allyHeatPollTimer >= 2.0) {
+            g_allyHeatPollTimer = 0.0;
+            if (!g_warActive) refreshWantedState();
+            const WantedSnapshot& ws = g_wantedSnap;
+            const bool positive = ws.wanted > 0 || ws.score > 0 || (ws.state && !ws.unsupported && ws.heat > 0);
+            if (positive || g_allyActive) {
+                KeroHeatAreaV1 a{};
+                a.size = sizeof a;
+                if (hasHeatAreaApi()) g_api->heat_area_get(g_api->context, &a);
+            }
+        }
+    } else {
+        g_allyHeatPollTimer = 0.0;
+    }
     allyDrainSpawnResults(g_allyActive && g_allyAssistEnabled);
     // 0.5.13 review 1: standalone (no war) allies are polled here every 0.5 s like tickWar does in a war:
     // alive/pos/hp refresh, deaths, and corpse cleanup. No double polling in a war (tickWar polls).
@@ -13551,6 +13705,7 @@ void KEROSENE_CALL onAllyEnable(void*, int32_t value) {
     g_allyAssistEnabled = value ? 1 : 0;
     if (!g_allyAssistEnabled) endAllyAssist("disabled");
 }
+void KEROSENE_CALL onAllyHeatCircle(void*, int32_t value) { g_allyHeatCircle = value ? 1 : 0; }
 void KEROSENE_CALL onAllyAutoOffer(void*, int32_t value) { g_allyAutoOffer = value ? 1 : 0; }
 void KEROSENE_CALL onAllyCount(void*, int32_t value) { g_allyCountIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onAllyHotkey(void*, KeroHotkey hotkey, uint32_t event) {
@@ -13642,6 +13797,9 @@ void buildMenus() {
                                    g_allyAutoOffer, onAllyAutoOffer, nullptr));
         saveItem(g_api->add_list(ctx, g_allyMenu, "Ally number", "How many locals one call spawns (spawn what fits the ped cap and reserves).",
                                  kAllyCountNames, 3, g_allyCountIdx, onAllyCount, nullptr));
+        saveItem(g_api->add_toggle(ctx, g_allyMenu, "Keep allies in the search circle",
+                                   "Off by default. When you are inside the police search circle (needs Kerosene ABI 1.18 heat_area_get; the circle reading is a hypothesis, unverified in game), allies spawn near you and still inside the circle: the normal away-from-police point if it fits, else a rotated point about 16 m from you, else a shorter distance, else normal spawning (logged). Spawning only: allies may leave the circle while fighting.",
+                                   g_allyHeatCircle, onAllyHeatCircle, nullptr));
         g_api->add_action(ctx, g_allyMenu, "Call local allies", "Spawn the local ally group around you to fight surrounding ambient law. Same as the hotkey.",
                           onAllyCallAction, nullptr);
         g_api->add_action(ctx, g_allyMenu, "Stop ally assist", "End the ally encounter now and clean up the allies.", onAllyStopAction, nullptr);

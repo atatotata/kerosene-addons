@@ -11,7 +11,7 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.17, minor 17) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.18, minor 18) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
@@ -20,7 +20,7 @@
  * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
  * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
  * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player; 1.17 appends
- * ped_vehicle_combat after freecam_pos). Check KEROSENE_API_HAS(api, field)
+ * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -35,7 +35,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 17u
+#define KEROSENE_ADDON_ABI_MINOR 18u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -790,6 +790,30 @@ typedef struct KeroBodyModelInfoV1 {
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
 
 /* Pass api->context as the first argument of every call. Callbacks run on the UI fiber and must not wait. */
+/* Flags for KeroHeatAreaV1.flags and heat_area_get (fork ABI 1.18, minor 18).
+ * KEROSENE_HEAT_AREA_LOOKING: no area is known yet; the police-record look is under way or comes next.
+ * KEROSENE_HEAT_AREA_UNSUPPORTED: heat is not available on this game build (heat_area_get returns KEROSENE_UNSUPPORTED). */
+enum {
+    KEROSENE_HEAT_AREA_LOOKING = 1,
+    KEROSENE_HEAT_AREA_UNSUPPORTED = 2
+};
+/* What the police (heat) records currently say about the police search area (fork ABI 1.18, minor 18). This is read
+ * from fields of the game's heat records that no game observation has confirmed yet: the centre is read from
+ * record+0x100 (x, y, z; the notes' copy+0xD0) and the radius from record+0x110 (copy+0xE0). It is EXPECTED TO MATCH
+ * THE SEARCH CIRCLE the minimap draws, UNVERIFIED IN GAME; treat it as a hypothesis. The z value is range-checked but
+ * its meaning is not evidenced and it is not used for the inside test (2D distance only). */
+typedef struct KeroHeatAreaV1 {
+    uint32_t size;            /* sizeof(KeroHeatAreaV1); in: 0 or at least the struct size */
+    KeroVec3 centre;          /* x, y from record+0x100; z from record+0x108 (checked finite/in range, unused) */
+    float radius;             /* metres, record+0x110; plausible range 20..2000 */
+    int32_t tier;             /* heat tier 1..6 of the chosen record; 0 when no area is known */
+    int32_t records;          /* police records known now; valid_records = those holding a plausible area */
+    int32_t valid_records;
+    int32_t player_inside;    /* 1 when the player is within radius of the centre, 2D distance; else 0 */
+    float player_distance;    /* 2D metres from the player to the centre; 0 when no area is known */
+    uint32_t flags;           /* KEROSENE_HEAT_AREA_LOOKING / KEROSENE_HEAT_AREA_UNSUPPORTED */
+} KeroHeatAreaV1;
+
 typedef struct KeroseneApiV1 {
     uint32_t size;
     uint32_t abi_major;
@@ -1649,6 +1673,21 @@ typedef struct KeroseneApiV1 {
      * Returns KEROSENE_OK; KEROSENE_BAD_HANDLE when ped is gone, dead or not a ped; KEROSENE_BAD_ARG for the
      * player's own ped; KEROSENE_NOT_ACTIVE; KEROSENE_ERROR when the attribute native is unusable or faults. */
     int32_t(KEROSENE_CALL* ped_vehicle_combat)(void* ctx, KeroHandle ped, int32_t on);
+    /* heat_area_get (fork ABI 1.18, minor 18): appended after ped_vehicle_combat. UI fiber only; read-only. *out is
+     * zeroed first (size filled in), then filled from the police heat records the wanted_state_get watch already
+     * knows (no new scan, no writes, no memory search; each record is re-checked with the same record test and a
+     * fault-guarded read of record+0x100..0x117). It keeps the same record look going as wanted_state_get (the
+     * watch is stamped with the wanted level and score read now). The centre and radius are EXPECTED TO MATCH THE
+     * SEARCH CIRCLE the minimap draws, UNVERIFIED IN GAME (z is read and range-checked only). Records with
+     * non-finite values, coordinates outside the world bounds, a centre at (0,0) or a radius outside 20..2000 m are
+     * ignored; with several usable records the one containing the player wins, else the nearest centre; the chosen
+     * area is logged (at most every 10 s, or when it changes) with the offsets read, x/y/z, radius, tier, player
+     * distance, inside yes/no and any usable records that disagree.
+     * Returns KEROSENE_OK with a usable area; KEROSENE_NOT_FOUND when no record holds a usable area (flags say
+     * whether a look is under way: KEROSENE_HEAT_AREA_LOOKING); KEROSENE_UNSUPPORTED on a game build without heat
+     * (flags KEROSENE_HEAT_AREA_UNSUPPORTED); KEROSENE_BAD_ARG (null out, or a non-zero size smaller than the
+     * struct; nothing written); KEROSENE_NOT_ACTIVE. *out is otherwise zeroed except size and flags on failure. */
+    int32_t(KEROSENE_CALL* heat_area_get)(void* ctx, KeroHeatAreaV1* out);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
