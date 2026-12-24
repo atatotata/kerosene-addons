@@ -469,6 +469,7 @@ int ammoMeleeTries = 0;
     double playerBackoffUntil = 0.0;
     int playerBackoffStep = 0;
     bool pendingReissue = false;
+    bool pendingAirReissue = false;  // 0.5.13 B: a corrected friendly AA gunner gets his aircraft order next tick
     double pendingReissueAt = -1.0;  // 0.5.13 review 2: g_elapsed when pendingReissue was set (issue only later)
     int hurtByPlayerLast = -1;
     bool hurtCounted = false;
@@ -1301,6 +1302,7 @@ struct ArmItem {
     bool giveTried = false;
     bool recheckTick = false;
     bool keepRounds = false;  // 0.5.13 L2: tier-rise upgrade item; a finite fighter still holding a tracked gun is left as is
+    bool aircrew = false;     // 0.5.13 air combat: seated aircrew get a weapon usable from a seat (tier capped at T2)
     double notBefore = 0.0;
     uint32_t gunHash = 0;  // 0.5.13 (A): the fighter's last known primary hash (0 = unknown), for hash reads
     unsigned epoch = 0;
@@ -1360,8 +1362,10 @@ constexpr int kAirCrewCap = 4;
 constexpr int kAirCrewWanted = 3;
 constexpr float kAirSpawnMin = 150.f, kAirSpawnMax = 250.f;
 constexpr float kAirSpawnAlt = 70.f;
-constexpr float kAirCircleAlt = 40.f;
-constexpr float kAirCircleRadius = 50.f;
+constexpr float kAirCircleAlt = 26.f;     // 0.5.13 air combat: lower (was 40) so SMGs/rifles in a passenger seat can reach
+constexpr float kAirCircleRadius = 32.f;  // 0.5.13 air combat: tighter (was 50); host adds the altitude above the target
+constexpr double kAirOrderRefreshS = 4.0; // 0.5.13 air combat: passenger re-order interval (ped_fight no longer restarts every tick)
+constexpr float kAirCloserSwap = 12.f;    // 0.5.13 air combat: swap a valid target early when the new one is this much closer
 constexpr double kAirTaskSeconds = 10.0;
 constexpr double kAirLandSeconds = 15.0;
 constexpr double kAirLowSeconds = 10.0;
@@ -1386,6 +1390,13 @@ struct AircraftRun {
     KeroVec3 pos{};
     int blip = 0;
     char model[32] = {};
+    // 0.5.13 air combat: per-passenger target kept between orders (staggered), so TASK_COMBAT_PED is not restarted
+    // every tick before anyone fires; cached target distance; rate-limited combat log stamp.
+    KeroHandle crewTarget[kAirCrewCap]{};
+    double crewOrderAt[kAirCrewCap] = {};
+    float crewTargetDist[kAirCrewCap] = {};
+    double airLogAt = -1e9;
+    int attackOrders = 0, attackFailed = 0;
 };
 
 struct AirSpawnResult {
@@ -1420,6 +1431,8 @@ std::atomic<int> g_airJobs{0};
 std::atomic<int> g_airReserve{0};  // crew of air spawns in flight
 int g_airSerial = 0;
 int g_airSent = 0, g_airLost = 0, g_airRappelled = 0;
+int g_airAttackOrders = 0, g_airAttackFailed = 0;  // 0.5.13 air combat orders (ped_fight issued / failed)
+double g_truceLastDeathAt = 0.0, g_truceNoDeathWarnAt = -1e9;  // 0.5.13 C: 60 s no-death diagnostic during a truce
 int g_airWavesSent = 0;
 
 void refreshStartLabel();
@@ -2808,24 +2821,25 @@ void ammoEmptyPass() {
 }
 
 // UI-fiber sites (car crews, rappelled passengers) cannot call ped_give_weapon, so they queue a batched job.
-void queueArm(KeroHandle ped, int type, bool keepRounds = false, uint32_t gunHash = 0) {
+void queueArm(KeroHandle ped, int type, bool keepRounds = false, uint32_t gunHash = 0, bool aircrew = false) {
     if (!handleValid(ped)) return;
     ArmItem it{ped, type};
     it.keepRounds = keepRounds;
     it.gunHash = gunHash;
+    it.aircrew = aircrew;
     std::lock_guard<std::mutex> lock(g_armMutex);
     it.seq = ++g_armItemSeq;
     g_armPending.push_back(it);
 }
 
-void armOrQueue(KeroHandle ped, int type) {
+void armOrQueue(KeroHandle ped, int type, bool aircrew = false) {
     if (!g_api) return;
     if (!g_escalation) {
         // 0.5.13 (H1): escalation off with Finite Ammo and ped_give_weapon: the worker gives the Heavy-equivalent
         // loadout and caps it (armHeavyGive); ped_arm_set is only its fallback when every give fails, so the UI
         // fiber does not set the Heavy collection here and the T0 fallback is not reached.
         if (warAmmoOn() && hasGiveWeapon()) {
-            queueArm(ped, type);
+            queueArm(ped, type, false, 0, aircrew);
             return;
         }
         g_api->ped_arm_set(g_api->context, ped, 2);
@@ -2841,7 +2855,7 @@ void armOrQueue(KeroHandle ped, int type) {
         if (warAmmoOn()) queueAmmoOnly(ped, type);
         return;
     }
-    queueArm(ped, type);
+    queueArm(ped, type, false, 0, aircrew);
 }
 
 struct ArmJobCtx {
@@ -3168,11 +3182,13 @@ void armJob(void* user) {
                     int32_t rc = KEROSENE_OK;
                     int w = WPN_UNKNOWN;
                     bool gaveRan = false;
-                    if (g_escalation && hasGiveWeapon()) {
+                    if ((g_escalation || it.aircrew) && hasGiveWeapon()) {
                         bool gave = false;
                         // 0.5.13 (A): the tier current at processing time (g_escTier), not a tier captured when the
                         // item was queued, so coalesced tier rises give the latest tier.
-                        const int giveTier = std::max(ctx->tier, fallbackGiveTier());
+                        // 0.5.13 air combat: seated aircrew are capped at T2 (no launcher, MG or marksman).
+                        const int baseTier = std::max(ctx->tier, fallbackGiveTier());
+                        const int giveTier = it.aircrew ? std::min(baseTier, 2) : baseTier;
                         rc = giveWeaponsFor(it.h, it.type, giveTier, &gave, &gh);
                         gaveRan = true;
                         if (gave) {
@@ -3393,7 +3409,11 @@ int aliveWithin(float factor) {
     int n = 0;
     const float r = float(g_radius) * factor;
     for (const Fighter& f : g_fighters)
-    if (!f.allyAssist && f.alive && !f.despawned && dist3(f.pos, g_zoneCentre) <= r) ++n;
+        // 0.5.13 C: adopted truce police / wanted cops hold world-ped slots (the total cap still counts them) but
+        // are not the war factions' fighting strength: they no longer count against the Max alive wave gate.
+        if (!f.allyAssist && !f.truceCop && !f.wantedCop && f.alive && !f.despawned &&
+            dist3(f.pos, g_zoneCentre) <= r)
+            ++n;
     return n;
 }
 float totalHp() {
@@ -5526,6 +5546,31 @@ void airSpawnJob(void* user) {
     delete ctx;  // the job counters are released when the tick drains the result
 }
 
+// 0.5.13 air combat: one place where a seated passenger's attack order is issued. The host's ped_fight for a
+// passenger currently sends TASK_COMBAT_PED at the target ped; when the parallel host lane exposes ped_vehicle_combat
+// (and maybe ped_drive_by) and its header is vendored, branch on KEROSENE_API_HAS(g_api, ped_vehicle_combat) HERE
+// and pass the aircraft + target instead; nothing else in updateAircraft needs to change.
+bool airOrderPassenger(AircraftRun& a, int c, const KeroHandle& target) {
+    const int32_t rc = g_api->ped_fight(g_api->context, a.crew[c], target);
+    if (rc == KEROSENE_OK) {
+        ++a.attackOrders;
+        ++g_airAttackOrders;
+        return true;
+    }
+    ++a.attackFailed;
+    ++g_airAttackFailed;
+    return false;
+}
+// Distance from the aircraft to a live enemy ped handle (false when it is gone / no longer an enemy).
+bool airEnemyDist(const AircraftRun& a, int c, const KeroHandle& h, float& distOut) {
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned || o.allyAssist || !sameHandle(o.h, h)) continue;
+        if (!areEnemiesEx(a.faction, a.crewHoldout[c], o.faction, o.holdout)) return false;
+        distOut = dist3(a.pos, o.pos);
+        return true;
+    }
+    return false;
+}
 void airIssueCircle(AircraftRun& a) {
     KeroVec3 at{};
     if (!enemyCentroid(a.faction, at)) at = a.pos;
@@ -5659,7 +5704,9 @@ void drainAircraft() {
             if (side) g_api->ped_set_side(g_api->context, a.crew[i], side);
             g_api->ped_combat_style(g_api->context, a.crew[i], combatPreset());
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy());
-            armOrQueue(a.crew[i], a.type);
+            armOrQueue(a.crew[i], a.type, true);  // 0.5.13 air combat: T2-capped seat weapon (no launcher/sniper)
+            // 0.5.13 air combat: initial passenger order times are staggered (was: every passenger every tick).
+            a.crewOrderAt[i] = 0.25 * double(i);
         }
         ++g_airSent;
         logf(KEROSENE_LOG_INFO, "air %d (%s, faction %d) spawned at %.0f m, alt %.0f m", a.index, a.model,
@@ -5752,10 +5799,66 @@ void updateAircraft(double dt) {
             }
         } else {  // AIR_CIRCLE
             if (a.taskTimer >= kAirTaskSeconds) airIssueCircle(a);
+            // 0.5.13 air combat: keep one target per passenger and re-order only when it is gone / no longer an
+            // enemy, a clearly closer enemy exists (early swap, at least 1 s after the last order), or the
+            // staggered kAirOrderRefreshS interval elapsed. Previously ped_fight ran for every passenger on every
+            // tick, restarting TASK_COMBAT_PED before anyone fired.
             for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
                 if (!handleValid(a.crew[c])) continue;
-                const KeroHandle target = nearestEnemyPed(a.faction, a.crewHoldout[c], a.pos);
-                if (handleValid(target)) g_api->ped_fight(g_api->context, a.crew[c], target);
+                float nearDist = 1e9f;
+                const KeroHandle near = nearestEnemyPed(a.faction, a.crewHoldout[c], a.pos, nullptr);
+                if (handleValid(near)) {
+                    for (const Fighter& o : g_fighters) {
+                        if (o.alive && !o.despawned && !o.allyAssist && sameHandle(o.h, near)) {
+                            nearDist = dist3(a.pos, o.pos);
+                            break;
+                        }
+                    }
+                }
+                const double now = g_elapsed;
+                KeroHandle& cur = a.crewTarget[c];
+                float curDist = 1e9f;
+                const bool curOk = handleValid(cur) && airEnemyDist(a, c, cur, curDist);
+                if (!curOk) { cur = KEROSENE_HANDLE_NONE; a.crewOrderAt[c] = 0.0; }
+                bool order = false;
+                if (handleValid(near)) {
+                    if (!curOk) {
+                        order = true;
+                    } else if (now < a.crewOrderAt[c]) {
+                        // refresh interval not reached: only a clearly closer enemy may swap early (1 s min gap)
+                        if (!sameHandle(near, cur) && nearDist + kAirCloserSwap < curDist &&
+                            now >= a.crewOrderAt[c] - kAirOrderRefreshS + 1.0)
+                            order = true;
+                    } else {
+                        order = true;  // staggered refresh (same target or the current nearest)
+                    }
+                }
+                if (!order) continue;
+                const KeroHandle tgt = handleValid(near) ? near : cur;
+                if (!handleValid(tgt)) continue;
+                airOrderPassenger(a, c, tgt);
+                cur = tgt;
+                a.crewOrderAt[c] = now + kAirOrderRefreshS + 0.35 * double(c);  // stagger per passenger
+                a.crewTargetDist[c] = nearDist;
+            }
+            // Rate-limited per-aircraft combat log: target, distance, orders/failed, crew armed / in combat.
+            if (g_elapsed - a.airLogAt >= 10.0) {
+                a.airLogAt = g_elapsed;
+                int armed = 0, inCombat = 0;
+                for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
+                    if (!handleValid(a.crew[c])) continue;
+                    KeroPedInfoV1 pi{};
+                    pi.size = sizeof pi;
+                    if (g_api->ped_info(g_api->context, a.crew[c], &pi) != KEROSENE_OK) continue;
+                    if (pi.flags & KEROSENE_PEDFLAG_ARMED) ++armed;
+                    if (pi.flags & KEROSENE_PEDFLAG_IN_COMBAT) ++inCombat;
+                }
+                const KeroHandle t0 = a.crewCount > 1 ? a.crewTarget[1] : KeroHandle{};
+                logf(KEROSENE_LOG_INFO,
+                     "air %d combat: target %s, dist %.0f m, orders %d/%d failed (war %d/%d), crew armed %d, in combat %d, alt %.0f m",
+                     a.index, handleValid(t0) ? "yes" : "none", double(a.crewTargetDist[1]),
+                     a.attackOrders, a.attackFailed, g_airAttackOrders, g_airAttackFailed, armed, inCombat,
+                     double(a.altitude));
             }
         }
         ++i;
@@ -8709,6 +8812,9 @@ void startWar() {
     // 0.5.4: counters are per war; the learned hash blacklist is not. It stays for the whole addon session so
     // the next war does not spend three failed gives rediscovering a bad hash. addonInit clears it on reload.
     g_airSent = g_airLost = g_airRappelled = 0;
+    g_airAttackOrders = g_airAttackFailed = 0;  // 0.5.13 air combat counters
+    g_truceLastDeathAt = 0.0;
+    g_truceNoDeathWarnAt = -1e9;
     g_airJobs = 0;
     g_airReserve = 0;
     g_airTimer = double(g_carInterval) * 0.5;
@@ -8972,6 +9078,7 @@ void stopWar(const char* reason) {
     const int carsSent = g_carsSent, carsArrived = g_carsArrived;
     const int carsGaveUp = g_carsGaveUp, carsUnloaded = g_carsUnloaded;
     const int airSent = g_airSent, airLost = g_airLost, airRappelled = g_airRappelled;
+    const int airAttackOrd = g_airAttackOrders, airAttackFail = g_airAttackFailed;  // 0.5.13 air combat summary
     int trSent[5], trArrived[5], trUnloaded[5], trGaveUp[5], trFall[5];
     for (int i = 0; i < 5; ++i) {
         trSent[i] = g_trSent[i];
@@ -9115,6 +9222,7 @@ void stopWar(const char* reason) {
     logf(KEROSENE_LOG_INFO, "cars sent %d, arrived %d, gave up %d, unloaded %d", carsSent, carsArrived, carsGaveUp,
          carsUnloaded);
     logf(KEROSENE_LOG_INFO, "aircraft sent %d, lost %d, rappelled %d", airSent, airLost, airRappelled);
+    logf(KEROSENE_LOG_INFO, "aircraft attack orders %d issued, %d failed", airAttackOrd, airAttackFail);
     for (int i = 1; i < 5; ++i) {
         if (trSent[i] > 0 || trArrived[i] > 0 || trGaveUp[i] > 0 || trFall[i] > 0)
             logf(KEROSENE_LOG_INFO, "transport %s: sent %d, arrived %d, unloaded %d, gave up %d, fall deaths %d",
@@ -9579,6 +9687,32 @@ void processPlayerReissues() {
         if (g_elapsed <= f.pendingReissueAt && g_elapsed - f.pendingReissueAt < 1.0) continue;
         f.pendingReissue = false;
         if (!f.alive || f.despawned || f.animal || f.inVehicle || !handleValid(f.h)) continue;
+        // 0.5.13 B: a corrected friendly AA gunner gets his aircraft order back next tick (instead of a ground
+        // order); when no valid enemy aircraft exists his role ends through the non-failure path.
+        if (f.pendingAirReissue) {
+            f.pendingAirReissue = false;
+            if (f.aaRole) {
+                const AircraftRun* air = nullptr;
+                if (f.faction >= 0 && f.faction < kMaxFactions) {
+                    const int wantIdx = g_aa[f.faction].airIndex;
+                    for (const AircraftRun& a : g_aircraft)
+                        if (a.exists && a.index == wantIdx) { air = &a; break; }
+                }
+                const KeroHandle pilot = air ? aircraftPilot(*air) : KeroHandle{};
+                if (air && handleValid(pilot) && g_api->ped_fight(g_api->context, f.h, pilot) == KEROSENE_OK) {
+                    ++g_reissued;
+                    if (done++ < 4 && ammoWarnDue(AMMO_WARN_FIGHTS))
+                        logf(KEROSENE_LOG_INFO, "hostile: faction %d AA gunner re-ordered after a clear -> aircraft %d",
+                             f.faction, air->index);
+                    continue;
+                }
+                f.aaRole = false;
+                f.launcherInHand = false;
+                dropAaGunner(f.h);
+                endLauncherRole(f, "no aircraft for corrected AA gunner");
+            }
+            // role ended: fall through to the normal order below
+        }
         if (f.aaRole || ammoWalkingBack(f)) continue;
         if (!wantsPlayer(f.faction) && f.ammoMeleePending) continue;
         const char* how = issueFighterOrder(f);
@@ -9747,7 +9881,10 @@ void hostilePlayerPass() {
         const uint32_t actualSide = hasGetSide ? g_api->ped_get_side(g_api->context, f.h) : 0u;
         const char* busy = nullptr;
         if (f.inVehicle) busy = "in a vehicle";
-        else if (f.aaRole) busy = "aa gunner";
+        // 0.5.13 B: an AA gunner on foot is NOT skipped as busy any more. A friendly gunner who targets the
+        // player goes through the normal correction (clear/forget via clearFighterTasks, same back-off) and gets
+        // his aircraft order re-issued next tick in processPlayerReissues (or the role ends via the non-failure
+        // path when no valid aircraft). Vehicle, ammo and pending-arm/resupply exclusions stay unchanged.
         else if (ammoWalkingBack(f) || f.ammoEmptyAction != -1) busy = "ammo walk-back";
         else if (f.ammoMeleePending || f.ammoResupplyPending || f.ammoResupplyCounting || f.launcherEquipPending)
             busy = "pending arm/resupply";
@@ -9828,6 +9965,7 @@ void hostilePlayerPass() {
         const bool cleared = crc == CLEAR_RESULT_OK;
         f.pendingReissue = true;
         f.pendingReissueAt = g_elapsed;
+        if (f.aaRole) f.pendingAirReissue = true;  // 0.5.13 B: re-issue his aircraft order next tick
         if (recur) f.playerBackoffStep = std::min(f.playerBackoffStep + 1, 3);
         f.playerBackoffUntil = g_elapsed + std::max(hostileBackoffFor(f.playerBackoffStep), kHostileProbeCooldownS);
         f.playerFixUntil = f.playerBackoffUntil;
@@ -9856,6 +9994,7 @@ void recordDeath(int faction) {
     if (faction >= 0 && faction < kSideCount) ++g_deathsByFaction[faction];
     if (g_firstDeathTime < 0.0) g_firstDeathTime = g_elapsed;
     g_lastDeathTime = g_elapsed;
+    if (g_truceActive) g_truceLastDeathAt = g_elapsed;  // 0.5.13 C: diagnostic only (no behaviour change)
 }
 
 // A death this close means these fighters were in the fight: reset their idle clock so pursuit does not
@@ -11003,6 +11142,8 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
     }
     g_truceActive = true;
     g_truceStartAt = g_elapsed;
+    g_truceLastDeathAt = g_elapsed;  // 0.5.13 C: 60 s no-death diagnostic counts from truce start
+    g_truceNoDeathWarnAt = -1e9;
     g_truceNoPoliceSec = 0.0;
     ++g_truceStarts;
     int holdouts = 0, gangs = 0;
@@ -11118,6 +11259,13 @@ void trucePass(double sinceLast) {
     // (at most kTruceScanCap = 128 at 1 Hz), never per frame. On a Kerosene without peds_near_wide the truce falls
     // back to peds_near (shared snapshot) and only reaches what that short list holds; one line per war says so.
     const float area = truceAreaRadius();
+    // 0.5.13 C: diagnostic only (no behaviour change): note a truce that has had no deaths for 60 s.
+    if (g_truceActive && g_elapsed - std::max(g_truceStartAt, g_truceLastDeathAt) >= 60.0 &&
+        g_elapsed - g_truceNoDeathWarnAt >= 60.0) {
+        g_truceNoDeathWarnAt = g_elapsed;
+        logf(KEROSENE_LOG_INFO, "truce: no deaths for %.0f s while active (truce police %d alive, need %d)",
+             double(g_elapsed - std::max(g_truceStartAt, g_truceLastDeathAt)), trucePoliceAlive(), g_warTruceNeed);
+    }
     KeroHandle near[kTruceScanCap] = {};
     int found = 0;
     KeroHandle ambient[kTruceScanCap] = {};
@@ -13546,7 +13694,7 @@ void buildMenus() {
             saveItem(g_api->add_int(ctx, g_escMenu, "Max aircraft", "How many aircraft may be alive at once (1-2).",
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
             saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft behaviour",
-                                     "Circle & shoot: orbit the fight and fire. Land & rappel: drop fighters off.",
+                                     "Circle & shoot: orbit the fight and fire (passengers keep one target each, re-ordered every ~4 s; circle 32 m / 26 m altitude so seat weapons can reach; T2-capped seat weapons). Land & rappel: drop fighters off.",
                                      kAirModeOptions, 2, g_escAirMode, onEscAirMode, nullptr));
         } else {
             g_api->add_info(ctx, g_escMenu, "Aircraft",

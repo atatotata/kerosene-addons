@@ -590,6 +590,21 @@ Addons > Ped War
     that were on the player. Each ABI 1.15 call is gated: without it the addon falls back (old scan, two-way
     relation, no task clear, no hurt probe) and logs the missing set once per war.
 
+## Air combat (0.5.13-dev, build-validated only)
+
+- Circle & shoot passengers keep one target each and are re-ordered only when it is gone/no longer an enemy, a
+  clearly closer enemy exists, or after ~4 s (staggered per passenger), so the combat task is not restarted
+  every tick. The orbit is 32 m radius and 26 m above the target's ground position (altitude is added by the
+  host above the target, not counted twice). Seated aircrew get T2-capped seat weapons from the arm queue.
+- Targets: enemy gangs, plan police, truce police and wanted cops (when backup is active); never allies, the
+  player, bodyguards or ambient unadopted police (not Fighters). Aircrew are not Fighters: no When Empty or
+  resupply for seated crew; finite rounds still apply when Finite Ammo is on.
+- A friendly AA gunner on foot who targets the player is cleared with the normal wrapper and re-ordered at his
+  aircraft next tick (role ends if no valid aircraft). The "queued re-equip 1/3" repetition is the 10 s
+  launcher warning throttle hiding attempts 2/3 and 3/3.
+- The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
+  a truce with no deaths for 60 s logs a diagnostic line.
+- `airOrderPassenger` is the hook where host `ped_vehicle_combat`/`ped_drive_by` will go once exposed.
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
 Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). The pass runs from the addon's outer tick, so it works standalone with no war running and during a war. It is a small
