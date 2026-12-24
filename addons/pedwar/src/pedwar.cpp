@@ -470,6 +470,7 @@ int ammoMeleeTries = 0;
     int playerBackoffStep = 0;
     bool pendingReissue = false;
     bool pendingAirReissue = false;  // 0.5.13 B: a corrected friendly AA gunner gets his aircraft order next tick
+    int launcherEquipTotal = 0;      // 0.5.13 review 8: launcher re-equips this war (never reset by a confirmation)
     double pendingReissueAt = -1.0;  // 0.5.13 review 2: g_elapsed when pendingReissue was set (issue only later)
     int hurtByPlayerLast = -1;
     bool hurtCounted = false;
@@ -1362,10 +1363,10 @@ constexpr int kAirCrewCap = 4;
 constexpr int kAirCrewWanted = 3;
 constexpr float kAirSpawnMin = 150.f, kAirSpawnMax = 250.f;
 constexpr float kAirSpawnAlt = 70.f;
-constexpr float kAirCircleAlt = 26.f;     // 0.5.13 air combat: lower (was 40) so SMGs/rifles in a passenger seat can reach
-constexpr float kAirCircleRadius = 32.f;  // 0.5.13 air combat: tighter (was 50); host adds the altitude above the target
-constexpr double kAirOrderRefreshS = 4.0; // 0.5.13 air combat: passenger re-order interval (ped_fight no longer restarts every tick)
-constexpr float kAirCloserSwap = 12.f;    // 0.5.13 air combat: swap a valid target early when the new one is this much closer
+constexpr float kAirCircleAlt = 40.f;      // host air_task: maxHeight = int(altitude) with a fixed minHeight 40; 26 broke that
+constexpr float kAirCircleRadius = 50.f;   // restored: the host's own task sets the circle, the addon does not fly lower
+constexpr double kAirOrderRefreshS = 4.0;  // 0.5.13 air combat: passenger re-order interval (ped_fight no longer restarts every tick)
+constexpr float kAirCloserSwap = 12.f;     // 0.5.13 air combat: swap a valid target early when the new one is this much closer
 constexpr double kAirTaskSeconds = 10.0;
 constexpr double kAirLandSeconds = 15.0;
 constexpr double kAirLowSeconds = 10.0;
@@ -1394,6 +1395,8 @@ struct AircraftRun {
     // every tick before anyone fires; cached target distance; rate-limited combat log stamp.
     KeroHandle crewTarget[kAirCrewCap]{};
     double crewOrderAt[kAirCrewCap] = {};
+    double crewLastOrderAt[kAirCrewCap] = {};
+    bool crewSeatCombat[kAirCrewCap] = {};  // 0.5.13 ABI 1.17: ped_vehicle_combat on for this passenger
     float crewTargetDist[kAirCrewCap] = {};
     double airLogAt = -1e9;
     int attackOrders = 0, attackFailed = 0;
@@ -1796,10 +1799,36 @@ struct AmmoJobResult {
 };
 std::vector<AmmoJobResult> g_ammoJobResults;
 std::mutex g_ammoResultMutex;
+// 0.5.13 review: seated aircraft passengers are NOT Fighters and When Empty/resupply never reaches them, so they
+// must stay uncapped (normal game ammo) after every arm step. The UI records the seated passenger handles here
+// (mutex-guarded: the worker arm jobs read it) and removes them when they rappel/leave; postAmmoResult untracks any
+// handle still in this list, so no arm path (give, deferred recheck, repair) leaves a seated passenger capped.
+std::mutex g_airSeatMutex;
+std::vector<KeroHandle> g_airSeatPeds;
+void airSeatMark(const KeroHandle& h, bool seated) {
+    std::lock_guard<std::mutex> lock(g_airSeatMutex);
+    for (size_t i = 0; i < g_airSeatPeds.size();) {
+        if (sameHandle(g_airSeatPeds[i], h)) g_airSeatPeds.erase(g_airSeatPeds.begin() + std::ptrdiff_t(i));
+        else ++i;
+    }
+    if (seated && handleValid(h)) g_airSeatPeds.push_back(h);
+}
+bool isAircrewPed(const KeroHandle& h) {
+    std::lock_guard<std::mutex> lock(g_airSeatMutex);
+    for (const KeroHandle& x : g_airSeatPeds)
+        if (sameHandle(x, h)) return true;
+    return false;
+}
+void airSeatClear() {
+    std::lock_guard<std::mutex> lock(g_airSeatMutex);
+    g_airSeatPeds.clear();
+}
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
                     int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
                     uint32_t launcherHash = 0, bool launcherOk = false, unsigned seq = 0) {
     if (!g_api || !g_live) return;
+    // 0.5.13 review 1: a seated aircraft passenger is never capped (no When Empty/resupply reaches him).
+    if (isAircrewPed(h)) restoreGameAmmo(h);
     std::lock_guard<std::mutex> lock(g_ammoResultMutex);
     g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc, weapon, gunHash, epochStamp ? epochStamp : g_warEpoch.load(),
                                              upgradeOutcome, gunHashGiven, launcherHash, launcherOk, seq});
@@ -2051,6 +2080,13 @@ int32_t reequipTrackedGun(KeroHandle ped, uint32_t gunHash) {
 // upgrade item gives the tier current when it runs). Escalation off with Finite Ammo and ped_give_weapon: the
 // Heavy-equivalent tier (kHeavyEquivTier, see armHeavyGive). Anything else: T0.
 const int kHeavyEquivTier = 3;  // 0.5.13 (H1)
+// 0.5.13 review 6: tier for an arm item; seated aircrew (flag or recorded seat handle) are capped at T2
+// on every arm path (give, deferred recheck, repair).
+int fallbackGiveTier();
+int armItemTier(const ArmItem& it, int ctxTier) {
+    const int b = std::max(ctxTier, fallbackGiveTier());
+    return (it.aircrew || isAircrewPed(it.h)) ? std::min(b, 2) : b;
+}
 int fallbackGiveTier() {
     if (g_escalation) return clampInt(g_escTier.load(), 0, 4);
     if (warAmmoOn() && hasGiveWeapon()) return kHeavyEquivTier;
@@ -2344,7 +2380,8 @@ void clearLauncherRole(Fighter& f) {
 // own small budget). A dry launcher (0 left) is left to When Empty (Melee/Retreat/Resupply own him). A short
 // cooldown keeps the fighter from being picked for a launcher role again right away.
 constexpr double kLauncherFailCooldownS = 15.0;
-constexpr int kLauncherEquipMax = 3;  // launcher re-equip attempts per role assignment
+constexpr int kLauncherEquipMax = 3;        // launcher re-equip attempts per role assignment
+constexpr int kLauncherEquipTotalMax = 8;   // 0.5.13 review 8: per-fighter, per-war total re-equip cap (never reset)
 void queueArmRestore(KeroHandle ped, int type, int carryRounds) {
     if (!g_api || !g_live || !handleValid(ped)) return;
     ArmItem it;
@@ -2436,6 +2473,16 @@ void failLauncherRole(Fighter& f, const char* why) {
 // worker result comes back; if that takes over 4 s (lost item) one retry is queued.
 bool queueLauncherEquip(Fighter& f) {
     if (!f.launcherHash || !hasGiveWeapon()) return false;
+    // 0.5.13 review 8: per-fighter, per-war total re-equip cap (kLauncherEquipTotalMax = 8). It is NOT reset by a
+    // confirmed in-hand read, so a gunner who keeps dropping his launcher cannot add one untracked round every
+    // ~12 s for the whole war; reaching it ends the launcher role (saved rifle rounds restored, not picked again).
+    if (f.launcherEquipTotal >= kLauncherEquipTotalMax) {
+        if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+            logf(KEROSENE_LOG_WARNING, "launcher: faction %d fighter reached %d re-equips this war; launcher role ended",
+                 f.faction, kLauncherEquipTotalMax);
+        failLauncherRole(f, "re-equip total cap reached");
+        return false;
+    }
     if (f.launcherGives >= kLauncherEquipMax) {
         failLauncherRole(f, "re-equip attempts exhausted");
         return false;
@@ -2449,6 +2496,7 @@ bool queueLauncherEquip(Fighter& f) {
     f.launcherEquipPending = true;
     f.launcherEquipAt = g_elapsed;
     ++f.launcherGives;
+    ++f.launcherEquipTotal;
     ++g_launcherEquipOrders;
     if (ammoWarnDue(AMMO_WARN_LAUNCHER))
         logf(KEROSENE_LOG_INFO,
@@ -2836,6 +2884,13 @@ void queueArm(KeroHandle ped, int type, bool keepRounds = false, uint32_t gunHas
 
 void armOrQueue(KeroHandle ped, int type, bool aircrew = false) {
     if (!g_api) return;
+    // 0.5.13 review 5/6: seated aircrew always take the give path (giveWeaponsFor via armJob, tier capped at T2 and
+    // uncapped ammo restored in postAmmoResult), also with Escalation off and Finite Ammo off, so ped_arm_set's
+    // Heavy collection (which can include a launcher) is never used for them.
+    if (aircrew && hasGiveWeapon()) {
+        queueArm(ped, type, false, 0, true);
+        return;
+    }
     if (!g_escalation) {
         // 0.5.13 (H1): escalation off with Finite Ammo and ped_give_weapon: the worker gives the Heavy-equivalent
         // loadout and caps it (armHeavyGive); ped_arm_set is only its fallback when every give fails, so the UI
@@ -3050,7 +3105,7 @@ void armJob(void* user) {
                     const int32_t carry = it.carryRounds >= 0 ? it.carryRounds : -1;
                     if (g_escalation && hasGiveWeapon()) {
                         bool gave = false;
-                        rc = giveWeaponsFor(it.h, it.type, std::max(ctx->tier, fallbackGiveTier()), &gave, &gh, carry);
+                        rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), &gave, &gh, carry);
                         gaveRan = true;
                         if (gave) {
                             w = WPN_ARMED;
@@ -3126,7 +3181,7 @@ void armJob(void* user) {
                     } else {
                         if (g_escalation && hasGiveWeapon()) {
                             gaveRan = true;
-                            rc = giveWeaponsFor(it.h, it.type, std::max(ctx->tier, fallbackGiveTier()), nullptr, &gh);
+                            rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), nullptr, &gh);
                         } else {
                             g_api->ped_arm_set(g_api->context, it.h, g_escalation ? armSetForTier(ctx->tier) : 2);
                             if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());
@@ -3189,8 +3244,7 @@ void armJob(void* user) {
                         // 0.5.13 (A): the tier current at processing time (g_escTier), not a tier captured when the
                         // item was queued, so coalesced tier rises give the latest tier.
                         // 0.5.13 air combat: seated aircrew are capped at T2 (no launcher, MG or marksman).
-                        const int baseTier = std::max(ctx->tier, fallbackGiveTier());
-                        const int giveTier = it.aircrew ? std::min(baseTier, 2) : baseTier;
+                        const int giveTier = armItemTier(it, ctx->tier);
                         rc = giveWeaponsFor(it.h, it.type, giveTier, &gave, &gh);
                         gaveRan = true;
                         if (gave) {
@@ -5588,7 +5642,7 @@ void airLandingTask(AircraftRun& a) {
     a.taskTimer = 0.0;
 }
 
-void airSetSeatCombat(KeroHandle ped, int on, int airIndex);  // 0.5.13 ABI 1.17 (defined before drainAircraft)
+bool airSetSeatCombat(KeroHandle ped, int on, int airIndex);  // 0.5.13 ABI 1.17 (defined before drainAircraft)
 void rappelAircraftPassengers(AircraftRun& a) {
     for (int i = 1; i < a.crewCount && i < kAirCrewCap; ++i) {
         if (!handleValid(a.crew[i])) continue;
@@ -5604,6 +5658,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         if (g_api->ped_rappel(g_api->context, a.crew[i]) == KEROSENE_OK) ++g_airRappelled;
         // 0.5.13 ABI 1.17: a passenger leaving the aircraft becomes an ordinary fighter: vehicle combat is
         // turned off BEFORE his first ground order (LeaveVehicles stays at the game default for him again).
+        airSeatMark(a.crew[i], false);  // leaving the seat: normal capped, tracked Fighter again
         airSetSeatCombat(a.crew[i], 0, a.index);
         Fighter f{};
         f.spawnKind = 2;  // 0.5.13 review g: creation kind for hostile-probe diagnostics
@@ -5635,8 +5690,10 @@ void despawnAircraft(AircraftRun& a, int* blipsOut, bool lost) {
     }
     // Passengers handed to g_fighters were cleared in rappelAircraftPassengers. Every handle still here (the
     // pilot, plus dead or skipped passengers) is Kerosene-owned and must be freed even after conversion.
-    for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i)
+    for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
+        airSeatMark(a.crew[i], false);
         if (handleValid(a.crew[i])) g_api->despawn(g_api->context, a.crew[i]);
+    }
     if (handleValid(a.veh)) g_api->despawn(g_api->context, a.veh);
     if (lost) ++g_airLost;
 }
@@ -5675,27 +5732,24 @@ int cleanupAircraft(int* blipsOut) {
 // UseVehicle on, LeaveVehicles off; merges with ped_combat_style). NEVER called for the pilot (index 0), so his
 // flight task is not disturbed. Firing from a helicopter seat is unverified in game. Gated with KEROSENE_API_HAS:
 // a host without the call (or a failure) is logged once per war and passengers keep plain ped_fight orders.
-void airSetSeatCombat(KeroHandle ped, int on, int airIndex) {
-    if (!handleValid(ped) || !g_api) return;
+bool airSetSeatCombat(KeroHandle ped, int on, int airIndex) {
+    if (!handleValid(ped) || !g_api) return false;
     if (!KEROSENE_API_HAS(g_api, ped_vehicle_combat) || !g_api->ped_vehicle_combat) {
         if (!g_airSeatCombatMissingLogged) {
             g_airSeatCombatMissingLogged = true;
             logLine(KEROSENE_LOG_WARNING, "air: this Kerosene has no ped_vehicle_combat (ABI 1.17); passengers keep ped_fight only (firing from the seat unverified)");
         }
-        return;
+        return false;
     }
     const int32_t rc = g_api->ped_vehicle_combat(g_api->context, ped, on ? 1 : 0);
-    if (rc == KEROSENE_OK) {
-        if (on) ++g_airSeatCombatEnabled;
-        else if (g_airSeatCombatEnabled > 0) --g_airSeatCombatEnabled;
-        return;
-    }
+    if (rc == KEROSENE_OK) return true;
     ++g_airSeatCombatFailed;
     if (!g_airSeatCombatFailLogged) {
         g_airSeatCombatFailLogged = true;
         logf(KEROSENE_LOG_WARNING, "air %d: ped_vehicle_combat(%s) failed rc %d; the passenger keeps ped_fight (firing from the seat unverified)",
              airIndex, on ? "on" : "off", int(rc));
     }
+    return false;
 }
 void drainAircraft() {
     std::vector<AirSpawnResult> spawned;
@@ -5735,7 +5789,10 @@ void drainAircraft() {
             g_api->ped_combat_style(g_api->context, a.crew[i], combatPreset());
             // 0.5.13 ABI 1.17: passengers (not the pilot) get vehicle combat on, after side and combat style, so
             // the game enables DoDrivebys + UseVehicle for them; firing from the seat is unverified in game.
-            if (i >= 1) airSetSeatCombat(a.crew[i], 1, a.index);
+            if (i >= 1) {
+                airSeatMark(a.crew[i], true);  // seated: uncapped ammo after every arm step (review 1)
+                a.crewSeatCombat[i] = airSetSeatCombat(a.crew[i], 1, a.index);
+            }
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy());
             armOrQueue(a.crew[i], a.type, true);  // 0.5.13 air combat: T2-capped seat weapon (no launcher/sniper)
             // 0.5.13 air combat: initial passenger order times are staggered (was: every passenger every tick).
@@ -5838,6 +5895,12 @@ void updateAircraft(double dt) {
             // tick, restarting TASK_COMBAT_PED before anyone fired.
             for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
                 if (!handleValid(a.crew[c])) continue;
+                // 0.5.13 review 3/5: dead/gone passengers are skipped (no order, no failed count); a failed
+                // ped_info read issues nothing this pass (unknown state).
+                KeroPedInfoV1 cpi{};
+                cpi.size = sizeof cpi;
+                if (g_api->ped_info(g_api->context, a.crew[c], &cpi) != KEROSENE_OK || !cpi.alive) continue;
+                const bool inCombat = (cpi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
                 float nearDist = 1e9f;
                 const KeroHandle near = nearestEnemyPed(a.faction, a.crewHoldout[c], a.pos, nullptr);
                 if (handleValid(near)) {
@@ -5853,17 +5916,21 @@ void updateAircraft(double dt) {
                 float curDist = 1e9f;
                 const bool curOk = handleValid(cur) && airEnemyDist(a, c, cur, curDist);
                 if (!curOk) { cur = KEROSENE_HANDLE_NONE; a.crewOrderAt[c] = 0.0; }
+                const bool sinceLastOk = now - a.crewLastOrderAt[c] >= kAirOrderRefreshS;
                 bool order = false;
                 if (handleValid(near)) {
                     if (!curOk) {
-                        order = true;
-                    } else if (now < a.crewOrderAt[c]) {
-                        // refresh interval not reached: only a clearly closer enemy may swap early (1 s min gap)
-                        if (!sameHandle(near, cur) && nearDist + kAirCloserSwap < curDist &&
-                            now >= a.crewOrderAt[c] - kAirOrderRefreshS + 1.0)
+                        order = true;  // no target yet / old one gone: new order at once
+                    } else if (!sameHandle(near, cur)) {
+                        // changed target: the closer-by-12 m switch at most once per kAirOrderRefreshS, otherwise a
+                        // different nearest is taken on the staggered refresh
+                        if (nearDist + kAirCloserSwap < curDist) {
+                            if (sinceLastOk) order = true;
+                        } else if (now >= a.crewOrderAt[c]) {
                             order = true;
-                    } else {
-                        order = true;  // staggered refresh (same target or the current nearest)
+                        }
+                    } else if (!inCombat && now >= a.crewOrderAt[c]) {
+                        order = true;  // unchanged target: only re-order when he is NOT in combat and 4 s passed
                     }
                 }
                 if (!order) continue;
@@ -5871,6 +5938,7 @@ void updateAircraft(double dt) {
                 if (!handleValid(tgt)) continue;
                 airOrderPassenger(a, c, tgt);
                 cur = tgt;
+                a.crewLastOrderAt[c] = now;
                 a.crewOrderAt[c] = now + kAirOrderRefreshS + 0.35 * double(c);  // stagger per passenger
                 a.crewTargetDist[c] = nearDist;
             }
@@ -9114,7 +9182,15 @@ void stopWar(const char* reason) {
     const int carsGaveUp = g_carsGaveUp, carsUnloaded = g_carsUnloaded;
     const int airSent = g_airSent, airLost = g_airLost, airRappelled = g_airRappelled;
     const int airAttackOrd = g_airAttackOrders, airAttackFail = g_airAttackFailed;  // 0.5.13 air combat summary
-    const int airSeatOn = g_airSeatCombatEnabled, airSeatFail = g_airSeatCombatFailed;  // ABI 1.17 seat combat
+    int airSeatOn = 0;  // 0.5.13 review 7: only living passengers of live aircraft
+    for (const AircraftRun& ar : g_aircraft)
+        for (int ac = 1; ac < ar.crewCount && ac < kAirCrewCap; ++ac) {
+            if (!ar.crewSeatCombat[ac] || !handleValid(ar.crew[ac])) continue;
+            KeroPedInfoV1 api{};
+            api.size = sizeof api;
+            if (g_api && g_api->ped_info(g_api->context, ar.crew[ac], &api) == KEROSENE_OK && api.alive) ++airSeatOn;
+        }
+    const int airSeatFail = g_airSeatCombatFailed;  // ABI 1.17 seat combat
     int trSent[5], trArrived[5], trUnloaded[5], trGaveUp[5], trFall[5];
     for (int i = 0; i < 5; ++i) {
         trSent[i] = g_trSent[i];
@@ -13732,7 +13808,7 @@ void buildMenus() {
             saveItem(g_api->add_int(ctx, g_escMenu, "Max aircraft", "How many aircraft may be alive at once (1-2).",
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
             saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft behaviour",
-                                     "Circle & shoot: orbit the fight and fire (passengers keep one target each, re-ordered every ~4 s; circle 32 m / 26 m altitude so seat weapons can reach; T2-capped seat weapons; on Kerosene ABI 1.17 ped_vehicle_combat is turned on for passengers - firing from the seat is unverified in game, pilot untouched). Land & rappel: drop fighters off.",
+                                     "Circle & shoot: orbit the fight and fire (passengers keep one target each; re-ordered only for a new/changed target or when not in combat after ~4 s; T2-capped seat weapons, uncapped ammo while seated; on Kerosene ABI 1.17 ped_vehicle_combat is turned on for passengers - firing from the seat is unverified in game, pilot untouched). Land & rappel: drop fighters off.",
                                      kAirModeOptions, 2, g_escAirMode, onEscAirMode, nullptr));
         } else {
             g_api->add_info(ctx, g_escMenu, "Aircraft",

@@ -592,19 +592,19 @@ Addons > Ped War
 
 ## Air combat (0.5.13-dev, build-validated only)
 
-- Circle & shoot passengers keep one target each and are re-ordered only when it is gone/no longer an enemy, a
-  clearly closer enemy exists, or after ~4 s (staggered per passenger), so the combat task is not restarted
-  every tick. The orbit is 32 m radius and 26 m above the target's ground position (altitude is added by the
-  host above the target, not counted twice). Seated aircrew get T2-capped seat weapons from the arm queue.
+- Circle & shoot passengers keep one target each and are re-ordered only for a new/changed target (or gone / no longer an enemy),
+  a closer enemy switched early (12 m, at most once per 4 s), or when NOT in combat and the staggered 4 s passed (dead/gone
+  passengers skipped, failed ped_info issues no order). The circle stays 50 m radius / 40 m altitude (host minHeight 40 rule);
+  no claim of flying lower/closer. Seat weapons are T2-capped on every arm path, and seated passengers stay UNCAPPED.
 - Targets: enemy gangs, plan police, truce police and wanted cops (when backup is active); never allies, the
-  player, bodyguards or ambient unadopted police (not Fighters). Aircrew are not Fighters: no When Empty or
-  resupply for seated crew; finite rounds still apply when Finite Ammo is on.
+  player, bodyguards or ambient unadopted police (not Fighters). Aircrew are not Fighters (uncapped while seated; on
+  rappel the seat marker clears before the ground arm item and he is a normally capped Fighter). No API can clear a seated passenger's old order (limit).
 - A friendly AA gunner on foot who targets the player is cleared with the normal wrapper and re-ordered at his
-  aircraft next tick (role ends if no valid aircraft). The "queued re-equip 1/3" repetition is the 10 s
-  launcher warning throttle hiding attempts 2/3 and 3/3.
+  aircraft next tick (role ends if no valid aircraft). Launcher re-equips have a per-fighter, per-war total cap of 8
+  (not reset by confirmation): each cycle added an untracked round; at 8 the role ends via the failure path, once logged.
 - The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
   a truce with no deaths for 60 s logs a diagnostic line.
-- Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints passengers with seat combat on at end and failed calls.
+- Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order (and the seated-uncapped marker is cleared first). Firing from the seat is unverified in game. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints living passengers of live aircraft with seat combat on at end and failed calls. Car, boat and moving-war crews show the same seated-firing symptom in principle (armed the same way without vehicle-combat attributes) but were not changed.
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
 Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). The pass runs from the addon's outer tick, so it works standalone with no war running and during a war. It is a small
