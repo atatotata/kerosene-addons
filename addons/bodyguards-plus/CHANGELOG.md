@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.19] - 2026-12-23
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Automatic re-arm loop stuttered the game.** In the 12/22 22:29 session a Stealth set guard lost its long gun
+  (Vom Feuer VF5C) about 2 s after every give; the 5 s watchdog saw the set incomplete and queued the re-arm
+  job again and again: 90 jobs in 90 s for 7 guards, 250 item-give frames at 45-60 ms each, fps down from ~47
+  to 19-22. Automatic repairs are now paced per guard: first try at once, then after 10, 30 and 90 s, then
+  stopped for that guard with one log line (`auto re-arm stopped for ...: use Rearm in the menu`). The count
+  resets only after 30 s complete and clean, on a new loadout pick, or on Arm Now / Rearm. The pursuit
+  no-weapon trigger uses the same pacing.
+- **A default gun that cannot be stripped was stripped for on every job.** A non-set gun that survives the
+  firearm strip is now remembered per guard (`still carries ... after removing its firearms; leaving that gun
+  alone`) and ignored by the completeness check; a new loadout pick or Rearm forgets it.
+
+### Changed
+
+- Re-arm logs name the job trigger and how long the last clean loadout lasted
+  (`re-armed ... (1 given, 0 removed, watchdog)`, `set ... still incomplete ... (given 1, watchdog, auto try 2,
+  last clean 1.9 s ago)`), so a gun that is lost in use is visible in one line.
+
 ## [0.1.18] - 2026-12-23
 
 Compiled only; not yet tested in game.

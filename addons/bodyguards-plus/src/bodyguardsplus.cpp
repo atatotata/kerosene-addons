@@ -977,10 +977,11 @@ bool inFallbackGuns(uint32_t h) {
 bool setComplete(const Entity& p, int set) { return set >= 0 && set < kSetCount && gunsHeld(p, set) == setSize(set); }
 // A gun that belongs neither to the guard's set nor to the fallback pair: the model's own default guns.
 bool isForeignGun(int set, uint32_t h) { return !inSetGuns(set, h) && !inFallbackGuns(h); }
+bool foreignIsStuck(const Entity& p, uint32_t h);  // 0.1.19: defined after guardOf (uses Guard)
 bool hasForeignGun(const Entity& p, int set) {
     const CarriedProbe c = probeCarried(p);
     for (uint32_t h : c.guns)
-        if (isForeignGun(set, h)) return true;
+        if (isForeignGun(set, h) && !foreignIsStuck(p, h)) return true;
     return false;
 }
 uint32_t firstCarriedSetGun(const Entity& p, int set) {
@@ -1149,6 +1150,15 @@ struct Guard {
     double climbAt = 0, climbEpisodeAt = 0, climbLogAt = 0, climbApplyAt = 0;
     double armAt = 0, unarmedLogAt = 0;
     double rearmFailLogAt = -1e9;  // 0.1.13: last "still unarmed after re-arm" log for this guard (10 s throttle, worker job)
+    // 0.1.19: automatic re-arm pacing. repairTries counts the automatic repair jobs queued for this guard
+    // since it was last stable; a gun lost again right after a give would otherwise make the watchdog
+    // re-give it every few seconds and stutter the game (12/22 22:29 session: 90 jobs in 90 s).
+    int repairTries = 0;
+    double lastRepairAt = -1e9, firstRepairAt = -1e9, completeSince = -1e9;
+    bool repairStopped = false;     // after kRepairWaitCount automatic tries: manual Rearm only
+    uint32_t stuckForeign[4] = {};
+    int stuckForeignN = 0;          // model guns that survived a strip: never stripped for again
+    double goodAt = -1e9;           // last job that left the set complete and clean
     bool meleeLogged = false;
     double meleeHoldAt = 0;
     uint32_t meleeHoldLoggedFor = 0;
@@ -1202,6 +1212,7 @@ double g_nextThink = 0, g_nextRegroup = 0, g_nextRegister = 0;
 bool g_armInFlight = false;
 double g_armNextAt = 0;
 double g_armFailLogAt = -1e9;
+char g_armWhy[16] = {};  // 0.1.19: trigger of the queued arm job ("watchdog", "pursuit", ...) for its logs
 Entity g_player{};
 Entity g_aimed{};
 double g_aimedAt = 0;
@@ -1230,6 +1241,60 @@ Guard* guardOf(const Entity& e) {
     return nullptr;
 }
 bool isGuard(const Entity& e) { return e.valid() && guardOf(e) != nullptr; }
+
+// 0.1.19: a gun that survived a strip (the game re-adds the model's default gun, or it cannot be removed
+// mid-task). Remembered per guard so the watchdog stops stripping for it after one real attempt.
+bool foreignIsStuck(const Entity& p, uint32_t h) {
+    const Guard* g = guardOf(p);
+    if (!g) return false;
+    for (int i = 0; i < g->stuckForeignN; ++i)
+        if (g->stuckForeign[i] == h) return true;
+    return false;
+}
+void noteStuckForeign(const Entity& p, uint32_t h, const char* name) {
+    Guard* g = guardOf(p);
+    if (!g || !h) return;
+    for (int i = 0; i < g->stuckForeignN; ++i)
+        if (g->stuckForeign[i] == h) return;
+    if (g->stuckForeignN >= 4) return;
+    g->stuckForeign[g->stuckForeignN++] = h;
+    klog(1, "set: %s still carries %08X (%s) after removing its firearms; leaving that gun alone from now on",
+         g->name.c_str(), unsigned(h), name && name[0] ? name : "unknown gun");
+}
+
+// 0.1.19: automatic repair pacing (watchdog and the pursuit no-weapon trigger). Waits before automatic
+// try 2, 3 and 4; after the 4th try the guard is left to the manual re-arm actions. The count resets only
+// after the guard has been complete and clean for kStableComplete, on a new loadout pick, or on a manual
+// Arm Now / Rearm. A single give that holds is therefore repaired once, while a gun lost right after every
+// give backs off (0 s, 10 s, 30 s, 90 s) and then stops instead of looping.
+const double kRepairWait[] = {0.0, 10.0, 30.0, 90.0};
+const int kRepairWaitCount = 4;
+const double kStableComplete = 30.0;
+bool repairDue(const Guard& g, double now) {
+    if (g.repairStopped) return false;
+    if (g.repairTries <= 0) return true;
+    if (g.repairTries >= kRepairWaitCount) return false;
+    return now - g.lastRepairAt >= kRepairWait[g.repairTries];
+}
+void noteRepairQueued(Guard& g, double now) {
+    if (g.repairTries <= 0) g.firstRepairAt = now;
+    g.lastRepairAt = now;
+    ++g.repairTries;
+    if (g.repairTries >= kRepairWaitCount) {
+        g.repairStopped = true;
+        klog(1, "auto re-arm stopped for %s: loadout still broken after %d tries in %.0f s (a gun is lost again after each give); use Rearm in the menu",
+             g.name.c_str(), g.repairTries, now - g.firstRepairAt);
+    }
+}
+void resetAutoRepair(Guard& g, bool forgetStuck) {
+    g.repairTries = 0;
+    g.lastRepairAt = g.firstRepairAt = g.completeSince = -1e9;
+    g.repairStopped = false;
+    if (forgetStuck) g.stuckForeignN = 0;
+}
+void resetAutoRepairAll(bool forgetStuck) {
+    for (Guard& g : g_guards) resetAutoRepair(g, forgetStuck);
+}
 
 // -----------------------------------------------------------------------------------------------------------
 // down state (proven-safe signals only)
@@ -1387,7 +1452,7 @@ int aliveCount() {
 
 void saveSettings();
 void saveState();
-void armAllAsync(const char* why);
+bool armAllAsync(const char* why);
 bool deleteGuardPed(const Entity& ped);
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2617,14 +2682,21 @@ void regroup() {
             // item held. Gun set: a set gun missing, or a gun that is not part of the set still carried (the
             // model's default gun that could not be taken off at spawn). No item gives on this host: only a
             // guard with nothing to fight with. Own Weapons is left to the pursuit-time re-arm.
+            // 0.1.19: paced by repairDue/noteRepairQueued (a gun lost right after each give backs off and
+            // stops); the try count resets only after kStableComplete s complete and clean.
             const int set = weaponSet();
             bool missing = false;
             if (set == kWeaponMelee) missing = meleeHeld(g.ped) == 0;
             else if (set >= 0 && set < kSetCount)
                 missing = canGiveItems() ? (!setComplete(g.ped, set) || hasForeignGun(g.ped, set))
                                          : !hasWeaponForFight(g.ped);
-            if (missing) {
-                armAllAsync("watchdog");
+            if (!missing) {
+                if (g.completeSince < -1e8) g.completeSince = g_now;
+                if ((g.repairTries != 0 || g.repairStopped) && g_now - g.completeSince >= kStableComplete)
+                    resetAutoRepair(g, false);
+            } else {
+                g.completeSince = -1e9;
+                if (repairDue(g, g_now) && armAllAsync("watchdog")) noteRepairQueued(g, g_now);
                 g.armAt = g_now;
             }
         }
@@ -3239,7 +3311,8 @@ void think(double now) {
                     klog(1, "%s has no weapon for pursuit: arming", g.name.c_str());
                     g.unarmedLogAt = now;
                 }
-                armAllAsync("pursuit");
+                // 0.1.19: same pacing as the watchdog: an empty-handed guard is not re-armed on every job.
+                if (repairDue(g, now) && armAllAsync("pursuit")) noteRepairQueued(g, now);
             } else {
                 // One guard per target when targets are available: the candidate list is kind-then-
                 // distance sorted, so every guard in the same tick would otherwise mob the nearest one.
@@ -3730,6 +3803,7 @@ void armJob(void*) {
         ~ArmDone() { g_armInFlight = false; }
     };
     ArmDone done{};
+    const char* const why = g_armWhy[0] ? g_armWhy : "arm";  // 0.1.19: trigger of this job, for the logs
     vector<Entity> handles;
     for (const Guard& g : g_guards)
         if (alive(g.ped) && !g.standDown) handles.push_back(g.ped);
@@ -3755,10 +3829,18 @@ void armJob(void*) {
             // Gun set (0.1.18): top up the missing guns of the set through the item give; if the guard still
             // carries a gun that is not its set's (a default gun the spawn-time strip could not take off),
             // take the firearms off and give the set again. A loadout is what it carries, not an addition.
+            // 0.1.19: a gun that survives the strip is remembered as stuck (never stripped for again), and
+            // the strip only runs while an unknown foreign gun is still there.
             if (canGiveItems()) {
                 if (hasForeignGun(e, set)) {
+                    const CarriedProbe before = probeCarried(e);
+                    vector<uint32_t> foreignBefore;
+                    for (uint32_t h : before.guns)
+                        if (isForeignGun(set, h) && !foreignIsStuck(e, h)) foreignBefore.push_back(h);
                     stripped = removeFirearmsViaKerosene(e);
                     if (!g_api || !alive(e) || guardStandDown(e)) continue;
+                    for (uint32_t h : foreignBefore)
+                        if (hasWeapon(e, h)) noteStuckForeign(e, h, weaponLabel(h));
                 }
                 given = armItemsViaKerosene(e);
                 if (!g_api || !alive(e) || guardStandDown(e)) continue;
@@ -3790,34 +3872,41 @@ void armJob(void*) {
             const CarriedProbe now = probeCarried(e);
             const bool complete = setComplete(e, set);
             const bool foreign = hasForeignGun(e, set);
+            // 0.1.19: logs name the trigger (why) and, when a guard is repaired again, how long its last
+            // clean loadout lasted: a short time means the gun is lost in use.
+            if (complete && !foreign) g->goodAt = g_now;
             if ((given > 0 || stripped > 0) && complete && !foreign)
-                klog(0, "re-armed %s %s: %s (%d given, %d removed)", g->name.c_str(), kSetLabels[set],
-                     gunNames(now.guns).c_str(), given, stripped);
+                klog(0, "re-armed %s %s: %s (%d given, %d removed, %s)", g->name.c_str(), kSetLabels[set],
+                     gunNames(now.guns).c_str(), given, stripped, why);
             else if (g_now - g->rearmFailLogAt >= 10.0 && (!complete || foreign)) {
                 g->rearmFailLogAt = g_now;
                 if (!complete)
-                    klog(1, "set %s still incomplete for %s after re-arm: carries %s (given %d)", kSetLabels[set],
-                         g->name.c_str(), gunNames(now.guns).c_str(), given);
+                    klog(1, "set %s still incomplete for %s after re-arm: carries %s (given %d, %s, auto try %d, last clean %s)",
+                         kSetLabels[set], g->name.c_str(), gunNames(now.guns).c_str(), given, why, g->repairTries,
+                         g->goodAt > -1e8 ? fmt("%.1f s ago", g_now - g->goodAt).c_str() : "never");
                 else
-                    klog(1, "set %s: %s still carries %s (not removed)", kSetLabels[set], g->name.c_str(),
-                         gunNames(now.guns).c_str());
+                    klog(1, "set %s: %s still carries %s (not removed, %s)", kSetLabels[set], g->name.c_str(),
+                         gunNames(now.guns).c_str(), why);
             }
         }
     }
 }
 
-void armAllAsync(const char* why) {
-    if (!g_api) return;
-    if (g_armInFlight || g_now < g_armNextAt) return;  // one job at a time; quiet while backing off
+bool armAllAsync(const char* why) {
+    if (!g_api) return false;
+    if (g_armInFlight || g_now < g_armNextAt) return false;  // one job at a time; quiet while backing off
     g_armInFlight = true;
-    if (g_api->post_job(g_ctx, why ? why : "arm", armJob, nullptr) != KEROSENE_OK) {
+    snprintf(g_armWhy, sizeof g_armWhy, "%s", why ? why : "arm");
+    if (g_api->post_job(g_ctx, g_armWhy, armJob, nullptr) != KEROSENE_OK) {
         g_armInFlight = false;
         g_armNextAt = g_now + 2.0;
         if (g_now - g_armFailLogAt >= 10.0) {
             g_armFailLogAt = g_now;
             klog(1, "arm job could not be queued");
         }
+        return false;
     }
+    return true;
 }
 
 void dumpState() {
@@ -3913,6 +4002,7 @@ int weaponListIndex() {
 void onWeaponList(void*, int32_t v) {
     if (v < 0 || v > 5) return;
     g_weapon = v < 4 ? v : v == 4 ? kWeaponMelee : kWeaponNone;
+    resetAutoRepairAll(true);  // 0.1.19: new loadout gets fresh automatic tries and strip attempts
     armAllAsync("weapons");
     saveSettings();
 }
@@ -4149,8 +4239,8 @@ void buildMenus() {
 
     g_api->add_info(g_ctx, g_diag, "Status", "Native faults and the kill switch.", diagInfo, nullptr);
     g_api->add_action(g_ctx, g_diag, "Dump State", "Log the squad, foes and settings.", [](void*) { dumpState(); }, nullptr);
-    g_api->add_action(g_ctx, g_diag, "Arm Now", "Give every guard the selected weapons.", [](void*) { armAllAsync("arm"); }, nullptr);
-    g_api->add_action(g_ctx, g_diag, "Rearm", "Re-give every guard the selected weapons, including missing items.", [](void*) { armAllAsync("rearm"); }, nullptr);
+    g_api->add_action(g_ctx, g_diag, "Arm Now", "Give every guard the selected weapons.", [](void*) { resetAutoRepairAll(false); armAllAsync("arm"); }, nullptr);
+    g_api->add_action(g_ctx, g_diag, "Rearm", "Re-give every guard the selected weapons, including missing items (also restarts automatic repairs).", [](void*) { resetAutoRepairAll(true); armAllAsync("rearm"); }, nullptr);
     g_api->add_toggle(g_ctx, g_diag, "Native Kill Switch", "Stop every native call from this addon.", gd::g_kill ? 1 : 0,
                       [](void*, int32_t v) { killSwitch(v != 0); }, nullptr);
     g_api->add_action(g_ctx, g_diag, "Clear Native Faults", "Forget natives marked off and try them again.", [](void*) { resetFaults(); }, nullptr);
@@ -4185,7 +4275,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.18");
+    snprintf(out->version, sizeof out->version, "0.1.19");
     return KEROSENE_OK;
 }
 
@@ -4213,7 +4303,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.18",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.19",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

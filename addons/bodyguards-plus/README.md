@@ -6,7 +6,7 @@ feature-detected, so no World API is required). Kerosene 0.14.5-alpha+ compatibl
 0.14.5 and the 1.12 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
 the addon API does.
 
-> **Untested pre-release.** This is v0.1.18 and has not been tested in game yet. It may crash, misbehave, or fail to
+> **Untested pre-release.** This is v0.1.19 and has not been tested in game yet. It may crash, misbehave, or fail to
 > spawn guards. Back up your Kerosene and save setup first, keep `mods\ViceHook.log` open, and expect to use the
 > Diagnostics kill switch. Treat it as a preview, not a finished feature.
 
@@ -22,7 +22,7 @@ the addon API does.
 ## Install
 
 1. Make sure stock Kerosene 0.14.5-alpha or later is installed and working.
-2. Unzip `kerosene-bodyguards-plus-v0.1.18.zip` **into the game folder**, so that the files land as:
+2. Unzip `kerosene-bodyguards-plus-v0.1.19.zip` **into the game folder**, so that the files land as:
    - `mods\BodyguardsPlus.asi`
    - (the addon writes its own data under `mods\Kerosene\addons\io.github.atatotata.bodyguardsplus\`)
 3. Start the game. The addon's data folder (`settings.ini`, `state.ini`) is created on first run.
@@ -82,7 +82,12 @@ aimed, follow, hold, bring, dismiss) and links to the detail pages after them.
   Nipper .38 (if none of a set lands, Klose K17 / Schlamm DW-9 are given instead); the
   `GIVE_WEAPON_COLLECTION` give is gone because it gives an NPC nothing. A 5 s watchdog queues the worker re-arm
   job when a set gun is missing or a non-set gun is still carried, and the spawn/re-arm logs say what the
-  guard really carries (`armed Heavy: ...`, `partly armed`, `no set gun landed`); see Limits. A melee
+  guard really carries (`armed Heavy: ...`, `partly armed`, `no set gun landed`); see Limits. 0.1.19: automatic
+  repairs are paced (first try at once, then after 10, 30 and 90 s, then stopped with one log line and the
+  guard keeps fighting with what it has; Arm Now / Rearm, a new loadout pick, or 30 s complete and clean
+  restart the count), so a gun the game takes away right after each give cannot loop and stutter the game;
+  a default gun that survives a strip is remembered and not stripped for again. Each re-arm log line names
+  the trigger and how long the last clean loadout lasted. A melee
   close-range fix (combat ability 2, range 0) stays.
 - **Down state** - a living guard observed down (health at or below a quarter of its configured maximum, never above
   100, or ragdolled with at most 100 health) is latched as standing down and gets no tasks, no `clearTasks`, no
@@ -169,7 +174,7 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 
 ## Troubleshooting
 
-- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.18 ready (Kerosene <ver>, ABI <host major>.<host
+- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.19 ready (Kerosene <ver>, ABI <host major>.<host
   minor>, game <build>)` (stock 0.14.5 hosts run ABI 1.3; the addon itself declares ABI 1.2). If that line is missing,
   the addon did not load: check the ABI, that Kerosene is 0.14.5-alpha or later, and that the `.asi` is directly in
   `mods\`.
@@ -189,8 +194,8 @@ You need Visual Studio with the C++ desktop workload (x64 tools) and the Windows
   external paths are needed.
 - Override with environment variables if you keep your own copies: `KEROSENE_INCLUDE` (a folder containing
   `kerosene_addon.h`) and `VICEHOOK_SDK` (a folder containing `inc\natives.h` and `ViceHook.def` or `ViceHook.lib`).
-- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.18.zip`, prints its SHA-256 and writes
-  `dist\kerosene-bodyguards-plus-v0.1.18.zip.sha256`.
+- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.19.zip`, prints its SHA-256 and writes
+  `dist\kerosene-bodyguards-plus-v0.1.19.zip.sha256`.
 
 The build can run on a clean machine because the SDK headers are vendored. It still needs a real Visual Studio C++
 toolchain; the GitHub-hosted `windows-latest` runner has one, but no CI workflow is shipped with this pre-release.
