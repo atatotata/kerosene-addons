@@ -367,6 +367,7 @@ KeroMenu g_combatMenu = 0;
 KeroMenu g_escMenu = 0;
 KeroMenu g_trMenu = 0;
 KeroMenu g_allyMenu = 0;  // 0.5.13 ally assist (player-defence standoff)
+KeroMenu g_policeMenu = 0;  // 0.5.13 menu layout: Police (truce + wanted backup)
 KeroItem g_startItem = 0;
 
 uint32_t g_sides[kSideCount] = {0, 0, 0, 0, 0};
@@ -3363,6 +3364,113 @@ void pumpArmQueue() {
 void saveItem(KeroItem item) {
     if (item && g_api && KEROSENE_API_HAS(g_api, item_set_saved))
         g_api->item_set_saved(g_api->context, item, 1);
+}
+
+// ---- 0.5.13 menu layout: moved rows keep their old saved keys ---------------------------------------------
+// Kerosene builds a saved key from "<page title>/<label>" inside item_set_saved and keeps it on the item
+// (host addons.cpp api_item_set_saved); item_set_label afterwards does not change it. An item that is only
+// hidden (item_set_visible 0) or sits on a hidden page still saves on change (noteChange checks only
+// it.saved) and still gets its saved value back (the host's restore pass checks only that the item was not
+// removed). So a row that moved to another page gets a hidden twin on its old page with the old label:
+//   owner = hidden twin on the old page: owns the old key, its callback is onSyncedOwner
+//   shown = visible row on the new page: its callback is onSyncedShown, it is not saved itself
+// A restored old value reaches the owner's callback, which applies it and copies it to the shown row. A
+// change in the menu reaches the shown row's callback, which applies it and writes it into the owner with
+// item_set_toggle/int/list (that call stores the owner's old key and does not call the owner's callback).
+// One key holds each setting, so an old value can never overwrite a newer one, and the first start after
+// the update reads the old key exactly as before. Without item_set_visible (ABI 1.1) the shown row is
+// saved normally under the new key.
+struct SyncedRow {
+    KeroItem owner = 0;   // hidden twin on the old page (owns the old saved key)
+    KeroItem shown = 0;   // visible row on the new page
+    int kind = 0;         // 0 toggle, 1 int, 2 list
+    KeroToggleFn fn = nullptr;  // the row's real callback (same signature for toggle, int and list)
+    void* user = nullptr;
+};
+constexpr int kSyncedMax = 32;
+SyncedRow g_synced[kSyncedMax];
+int g_syncedCount = 0;
+
+bool canKeepOldKeys() {
+    return g_api && KEROSENE_API_HAS(g_api, item_set_visible) && KEROSENE_API_HAS(g_api, item_set_toggle) &&
+           KEROSENE_API_HAS(g_api, item_set_int) && KEROSENE_API_HAS(g_api, item_set_list);
+}
+void syncedWrite(KeroItem item, int kind, int32_t value) {
+    if (!item || !g_api) return;
+    if (kind == 0) g_api->item_set_toggle(g_api->context, item, value);
+    else if (kind == 1) g_api->item_set_int(g_api->context, item, value);
+    else g_api->item_set_list(g_api->context, item, value);
+}
+void KEROSENE_CALL onSyncedOwner(void* user, int32_t value) {
+    SyncedRow* r = static_cast<SyncedRow*>(user);
+    if (r->fn) r->fn(r->user, value);
+    syncedWrite(r->shown, r->kind, value);
+}
+void KEROSENE_CALL onSyncedShown(void* user, int32_t value) {
+    SyncedRow* r = static_cast<SyncedRow*>(user);
+    if (r->fn) r->fn(r->user, value);
+    syncedWrite(r->owner, r->kind, value);
+}
+SyncedRow* newSynced(int kind, KeroToggleFn fn, void* user) {
+    if (g_syncedCount >= kSyncedMax) return nullptr;
+    SyncedRow* r = &g_synced[g_syncedCount++];
+    *r = SyncedRow{};
+    r->kind = kind;
+    r->fn = fn;
+    r->user = user;
+    return r;
+}
+KeroItem syncedToggle(void* ctx, KeroMenu oldPage, KeroMenu newPage, const char* label, const char* desc,
+                      int32_t initial, KeroToggleFn fn, void* user) {
+    if (!newPage) return 0;
+    if (oldPage && canKeepOldKeys()) {
+        if (SyncedRow* r = newSynced(0, fn, user)) {
+            r->owner = g_api->add_toggle(ctx, oldPage, label, desc, initial, onSyncedOwner, r);
+            saveItem(r->owner);
+            if (r->owner) g_api->item_set_visible(ctx, r->owner, 0);
+            r->shown = g_api->add_toggle(ctx, newPage, label, desc, initial, onSyncedShown, r);
+            return r->shown;
+        }
+    }
+    KeroItem item = g_api->add_toggle(ctx, newPage, label, desc, initial, fn, user);
+    saveItem(item);
+    return item;
+}
+KeroItem syncedInt(void* ctx, KeroMenu oldPage, KeroMenu newPage, const char* label, const char* desc,
+                   int32_t initial, int32_t mn, int32_t mx, int32_t step, const char* fmt, KeroIntFn fn,
+                   void* user) {
+    if (!newPage) return 0;
+    if (oldPage && canKeepOldKeys()) {
+        if (SyncedRow* r = newSynced(1, fn, user)) {
+            r->owner = g_api->add_int(ctx, oldPage, label, desc, initial, mn, mx, step, fmt, onSyncedOwner, r);
+            saveItem(r->owner);
+            if (r->owner) g_api->item_set_visible(ctx, r->owner, 0);
+            r->shown = g_api->add_int(ctx, newPage, label, desc, initial, mn, mx, step, fmt, onSyncedShown, r);
+            return r->shown;
+        }
+    }
+    KeroItem item = g_api->add_int(ctx, newPage, label, desc, initial, mn, mx, step, fmt, fn, user);
+    saveItem(item);
+    return item;
+}
+KeroItem syncedList(void* ctx, KeroMenu oldPage, KeroMenu newPage, const char* label, const char* desc,
+                    const char* const* options, int32_t optionCount, int32_t initial, KeroIntFn fn, void* user) {
+    if (!newPage) return 0;
+    if (oldPage && canKeepOldKeys()) {
+        if (SyncedRow* r = newSynced(2, fn, user)) {
+            r->owner = g_api->add_list(ctx, oldPage, label, desc, options, optionCount, initial, onSyncedOwner, r);
+            saveItem(r->owner);
+            if (r->owner) g_api->item_set_visible(ctx, r->owner, 0);
+            r->shown = g_api->add_list(ctx, newPage, label, desc, options, optionCount, initial, onSyncedShown, r);
+            return r->shown;
+        }
+    }
+    KeroItem item = g_api->add_list(ctx, newPage, label, desc, options, optionCount, initial, fn, user);
+    saveItem(item);
+    return item;
+}
+void addHeader(void* ctx, KeroMenu menu, const char* label) {
+    if (menu && g_api && KEROSENE_API_HAS(g_api, add_header)) g_api->add_header(ctx, menu, label);
 }
 void note(const char* text) {
     if (g_api && g_live) g_api->notify(g_api->context, text);
@@ -13781,157 +13889,131 @@ void allyOnShutdown() {
 }
 void buildMenus() {
     void* ctx = g_api->context;
+    g_syncedCount = 0;
     g_root = g_api->menu_create(ctx, "Ped War");
     if (!g_root) return;
 
-    g_startItem = g_api->add_action(ctx, g_root, "Start War",
-                                    "Deploy the factions around you. Turns into Stop War while one runs.",
-                                    onStartStop, nullptr);
-    g_api->add_info(ctx, g_root, "Status", "Alive fighters, deaths and war time.", statusText, nullptr);
-    saveItem(g_api->add_list(ctx, g_root, "Intensity", "How many fighters each faction starts with.",
-                             kIntensityOptions, 3, g_intensity, onIntensity, nullptr));
-    saveItem(g_api->add_int(ctx, g_root, "Zone radius", "War zone size in metres (50-300).",
-                            g_radius, 50, 300, 10, "%d m", onRadius, nullptr));
-
+    // 0.5.13 menu layout: existing page titles are kept because every saved key starts with the page title.
+    // Rows that stay on their page keep their key. Rows that moved to another page leave a hidden owner on
+    // their old page (see syncedToggle / syncedInt / syncedList above).
     g_zoneMenu = g_api->menu_create(ctx, "Ped War: War Zone");
     g_factionsMenu = g_api->menu_create(ctx, "Ped War: Factions");
     g_reinfMenu = g_api->menu_create(ctx, "Ped War: Reinforcements");
     g_youMenu = g_api->menu_create(ctx, "Ped War: You");
+    // Hidden and never linked: this title is kept only so the hidden owner of "Max total peds" still builds
+    // the old key "Ped War: Safety/Max total peds".
     g_safetyMenu = g_api->menu_create(ctx, "Ped War: Safety");
     g_combatMenu = g_api->menu_create(ctx, "Ped War: Combat");
     g_escMenu = g_api->menu_create(ctx, "Ped War: Escalation");
     g_trMenu = g_api->menu_create(ctx, "Ped War: Transport");
-
-    g_api->add_link(ctx, g_root, "War Zone", "Zone shape, end condition and timer.", g_zoneMenu);
-    g_api->add_link(ctx, g_root, "Factions", "Who fights, how many, and how they fight.", g_factionsMenu);
-    g_api->add_link(ctx, g_root, "Combat", "Auto-pursuit: close the distance when fighters go idle.", g_combatMenu);
-    g_api->add_link(ctx, g_root, "Escalation", "Timed tier ramp for weapons, vehicles and aircraft.", g_escMenu);
-    g_api->add_link(ctx, g_root, "Reinforcements", "Reinforcement waves on foot and by car.", g_reinfMenu);
-    g_api->add_link(ctx, g_root, "You", "Your role in the war.", g_youMenu);
-    g_api->add_link(ctx, g_root, "Safety", "Clean up and total ped limits.", g_safetyMenu);
     g_allyMenu = g_api->menu_create(ctx, "Ped War: Ally assist");
-    if (g_allyMenu) {
-        g_api->add_link(ctx, g_root, "Ally assist", "Call local NPCs to fight surrounding law enforcement (off by default).", g_allyMenu);
-        saveItem(g_api->add_toggle(ctx, g_allyMenu, "Ally assist",
-                                   "Off by default: the whole feature is inert. On: a hotkey or 'Call local allies' spawns local allies from the plan's gang model pools to fight ambient law enforcement around you (wanted or not). One encounter at a time; standalone or during a war. Also works with no war running (F9 is rebindable in Settings > Hotkeys). Whether the game's law AI reacts to these NPCs is unverified in game.",
-                                   g_allyAssistEnabled, onAllyEnable, nullptr));
-        saveItem(g_api->add_toggle(ctx, g_allyMenu, "Auto-offer",
-                                   "Off by default. On: when 3+ ambient law peds surround you on foot in a ring (3 of 4 sides, 8-60 m, mostly not yet engaging you) for 4 s, a corner note offers to press the call hotkey (no auto spawn). Skipped during a police truce, wanted backup episode, moving war or cooldown.",
-                                   g_allyAutoOffer, onAllyAutoOffer, nullptr));
-        saveItem(g_api->add_list(ctx, g_allyMenu, "Ally number", "How many locals one call spawns (spawn what fits the ped cap and reserves).",
-                                 kAllyCountNames, 3, g_allyCountIdx, onAllyCount, nullptr));
-        saveItem(g_api->add_toggle(ctx, g_allyMenu, "Keep allies in the search circle",
-                                   "Off by default. When you are inside the police search circle (needs Kerosene ABI 1.18 heat_area_get; the circle reading is a hypothesis, unverified in game), the addon tries to keep allies inside the circle: they spawn near you, with the normal away-from-police point if it fits, else a rotated point about 16 m from you, else a shorter distance, else normal spawning (logged); fitting also avoids points within 8 m of law when possible. The host does not strictly keep spawns within max_radius, so some may land outside - inside/outside counts are in the log. Spawning only: allies may leave the circle while fighting.",
-                                   g_allyHeatCircle, onAllyHeatCircle, nullptr));
-        g_api->add_action(ctx, g_allyMenu, "Call local allies", "Spawn the local ally group around you to fight surrounding ambient law. Same as the hotkey.",
-                          onAllyCallAction, nullptr);
-        g_api->add_action(ctx, g_allyMenu, "Stop ally assist", "End the ally encounter now and clean up the allies.", onAllyStopAction, nullptr);
-    }
+    g_policeMenu = g_api->menu_create(ctx, "Ped War: Police");
+    if (g_safetyMenu && KEROSENE_API_HAS(g_api, menu_set_visible))
+        g_api->menu_set_visible(ctx, g_safetyMenu, 0);
 
+    // ---- Ped War (root) ----
+    g_startItem = g_api->add_action(ctx, g_root, "Start War",
+                                    "Deploy the factions around you. Turns into Stop War while one runs.",
+                                    onStartStop, nullptr);
+    g_api->add_info(ctx, g_root, "Status", "Alive fighters, deaths and war time.", statusText, nullptr);
+    g_api->add_action(ctx, g_root, "Clean up now", "Despawn everything this addon spawned.", onCleanNow, nullptr);
+    addHeader(ctx, g_root, "Quick settings");
+    saveItem(g_api->add_list(ctx, g_root, "Intensity", "How many fighters each faction starts with.",
+                             kIntensityOptions, 3, g_intensity, onIntensity, nullptr));
+    saveItem(g_api->add_int(ctx, g_root, "Zone radius", "War zone size in metres (50-300).",
+                            g_radius, 50, 300, 10, "%d m", onRadius, nullptr));
+    addHeader(ctx, g_root, "Pages");
+    if (g_zoneMenu)
+        g_api->add_link(ctx, g_root, "War Zone", "Zone mode, end condition, timer and moving war.", g_zoneMenu);
+    if (g_factionsMenu)
+        g_api->add_link(ctx, g_root, "Factions", "Who fights, how many and their models.", g_factionsMenu);
+    if (g_combatMenu)
+        g_api->add_link(ctx, g_root, "Combat", "Combat style, pursuit and finite ammo.", g_combatMenu);
+    if (g_reinfMenu)
+        g_api->add_link(ctx, g_root, "Reinforcements", "Waves, recruits, transport and ped limits.", g_reinfMenu);
+    if (g_escMenu)
+        g_api->add_link(ctx, g_root, "Escalation & aircraft",
+                        "Timed weapon and vehicle tiers, aircraft and anti-air.", g_escMenu);
+    if (g_policeMenu)
+        g_api->add_link(ctx, g_root, "Police", "Police truce and wanted backup.", g_policeMenu);
+    if (g_allyMenu)
+        g_api->add_link(ctx, g_root, "Ally assist",
+                        "Call local NPCs to fight surrounding law enforcement (off by default).", g_allyMenu);
+    if (g_youMenu)
+        g_api->add_link(ctx, g_root, "You & display", "Your role in the war and map blips.", g_youMenu);
+
+    // ---- War Zone ----
     if (g_zoneMenu) {
-        saveItem(g_api->add_list(ctx, g_zoneMenu, "Mode", "Keep the zone where it started, or move it with you. Fixed at start uses the active creator/free camera X/Y (player Z kept) when Kerosene has freecam_pos (Spooner Mode, Detached Freecam or Ghost Observer; expected, unverified in game), else your position.",
+        saveItem(g_api->add_list(ctx, g_zoneMenu, "Mode",
+                                 "Keep the zone where it started, or move it with you. Fixed at start uses the "
+                                 "active creator or free camera position when one is on (unverified in game).",
                                  kZoneOptions, 2, g_zoneMode, onZoneMode, nullptr));
-        saveItem(g_api->add_list(ctx, g_zoneMenu, "End condition", "What finishes the war.",
+        saveItem(g_api->add_list(ctx, g_zoneMenu, "End condition",
+                                 "What finishes the war: the timer, the last side standing, or endless.",
                                  kEndOptions, 3, g_endCondition, onEndCondition, nullptr));
-        saveItem(g_api->add_int(ctx, g_zoneMenu, "Duration", "War time in seconds when the end condition is Timer.",
+        saveItem(g_api->add_int(ctx, g_zoneMenu, "Duration", "War time in seconds when End condition is Timer.",
                                 g_duration, 60, 600, 30, "%d s", onDuration, nullptr));
+        addHeader(ctx, g_zoneMenu, "Moving war");
+        syncedToggle(ctx, g_factionsMenu, g_zoneMenu, "Moving war",
+                     "Follow mode only: while you drive, rival cars and crews clash on the road ahead and foot, "
+                     "car and transport waves pause. Takes effect next war.",
+                     g_movingWar, onMovingWar, nullptr);
+        syncedList(ctx, g_factionsMenu, g_zoneMenu, "Skirmish spacing",
+                   "Seconds (or distance driven) between rolling skirmishes. Takes effect next war.",
+                   kMovingSpacingOptions, 3, g_movingSpacingIdx, onMovingSpacing, nullptr);
+        syncedList(ctx, g_factionsMenu, g_zoneMenu, "Skirmish lead",
+                   "How far ahead of your vehicle skirmishes spawn. Takes effect next war.",
+                   kMovingLeadOptions, 3, g_movingLeadIdx, onMovingLead, nullptr);
     }
 
+    // ---- Factions ----
     if (g_factionsMenu) {
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Formation", "The camps the factions are drawn from.",
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Formation",
+                                 "Which camps fight: gangs only, gangs against police, or random.",
                                  kFormationOptions, 3, g_formation, onFormation, nullptr));
         saveItem(g_api->add_int(ctx, g_factionsMenu, "Factions", "How many factions fight (2-4).",
                                 g_factionCount, 2, 4, 1, "%d", onFactionCount, nullptr));
-        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Use locals",
-                                   "Use ambient local models instead of gang members; each faction gets its own pool.",
-                                   g_useLocals, onUseLocals, nullptr));
-        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Include animals",
-                                   "Add a hostile animal pack to the war.", g_includeAnimals, onAnimals, nullptr));
         // Per-faction gender (pw-female lane). Slot N applies to faction N whatever type fills it; animals
         // ignore it. 0.5.12+: vehicle, aircraft and boat crews spawned for a Female-only or Male-only faction
         // use a model from the faction's filtered pool (spawn_*_crew_model); Mixed, an empty pool, a host
         // without that API or a crew-model failure falls back to the category spawn.
+        addHeader(ctx, g_factionsMenu, "Genders");
         saveItem(g_api->add_list(ctx, g_factionsMenu, "All factions",
-                                  "Set every faction's gender at once. Mixed leaves each faction as-is below.",
-                                  kGenderOptions, 3, g_allFactionsGender, onAllFactionsGender, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 1 gender", "Who fights for faction 1 (slot 1).",
-                                  kGenderOptions, 3, g_factionGender[0], onFactionGender0, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 2 gender", "Who fights for faction 2 (slot 2).",
-                                  kGenderOptions, 3, g_factionGender[1], onFactionGender1, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 3 gender", "Who fights for faction 3 (slot 3).",
-                                  kGenderOptions, 3, g_factionGender[2], onFactionGender2, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 4 gender", "Who fights for faction 4 (slot 4).",
-                                  kGenderOptions, 3, g_factionGender[3], onFactionGender3, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Combat style", "How spawned peds fight.",
-                                 kCombatOptions, 3, g_combatStyle, onCombatStyle, nullptr));
-        if (kSpawnCoverSupported)
-            saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Spawn near cover",
-                                       "Prefer spawn spots shielded from the nearest enemy; may be slightly slower.",
-                                       g_spawnCover, onSpawnCover, nullptr));
-        else
-            g_api->add_info(ctx, g_factionsMenu, "Spawn near cover",
-                            "Prefer spawn spots shielded from the nearest enemy.", coverInfoText, nullptr);
-        saveItem(g_api->add_int(ctx, g_factionsMenu, "Ambient recruits",
-                                "Adopt nearby gang/law peds into the war; 0 turns it off (0-24).",
-                                g_ambientRecruits, 0, 24, 1, "%d", onAmbientRecruits, nullptr));
-        saveItem(g_api->add_int(ctx, g_factionsMenu, "Recruit radius",
-                                "How far around the zone recruits are taken (50-300 m; 0 follows the zone radius).",
-                                g_recruitRadius >= 50 ? g_recruitRadius : g_radius, 50, 300, 10, "%d m",
-                                onRecruitRadius, nullptr));
-        // 0.5.6 police truce: saved rows, snapshotted at startWar. Works in every formation; a law war faction acts
-        // as police, partners are the gang/local factions.
-        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Police truce",
-                                   "Every war formation: enough ambient police in the zone make the partner gangs "
-                                   "hold fire against each other while a share of each keeps fighting; a law war "
-                                   "faction counts as police, so partners still fight it (and the adopted police) "
-                                   "but not each other. Reserves ped slots for the truce police. Takes effect "
-                                   "next war.",
-                                   g_policeTruce, onPoliceTruce, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Police needed",
-                                 "Ambient police in the zone needed to start a truce. Takes effect next war.",
-                                 kPoliceNeededOptions, 5, g_policeNeededIdx, onPoliceNeeded, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce holdouts",
-                                 "Share of each gang that keeps fighting during a truce. Takes effect next war.",
-                                 kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce area",
-                                 "Area around the zone centre where ambient police count for the truce and truce police "
-                                 "are kept; never smaller than the warzone. Warzone only = the warzone radius. Beyond your "
-                                 "own nearby list it needs a Kerosene with peds_near_wide (World API 1.13); on older hosts "
-                                 "detection is best effort from the player's own short list. Live truce police are capped "
-                                 "at max(need, 8), never above half the ped cap, nearest to the zone first. A wider area "
-                                 "means truces start more often and last longer. Takes effect next war.",
-                                 kTruceAreaOptions, 4, g_truceAreaIdx, onTruceArea, nullptr));
-        // 0.5.7 moving war: saved rows, snapshotted at startWar. Follow-player mode only; Fixed mode does nothing.
-        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Moving war",
-                                   "Follow mode only: while you drive, rival cars and crews clash on the road ahead "
-                                   "(foot, car and transport waves pause). Takes effect next war.",
-                                   g_movingWar, onMovingWar, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Skirmish spacing",
-                                 "Seconds (or distance driven) between rolling skirmishes. Takes effect next war.",
-                                 kMovingSpacingOptions, 3, g_movingSpacingIdx, onMovingSpacing, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Skirmish lead",
-                                 "How far ahead of your vehicle skirmishes spawn. Takes effect next war.",
-                                 kMovingLeadOptions, 3, g_movingLeadIdx, onMovingLead, nullptr));
-        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Wanted backup",
-                                   "Any formation with at least one partner (gang/local) faction: while you are "
-                                   "wanted in any star state, nearby police are adopted as backup targets for your "
-                                   "partner gangs (Watching: all partners, Join faction A: faction A, Target: none; while the wanted alliance is active every partner gang assists in every role, Target included; "
-                                   "no adoption when no partner can assist). In Gangs vs Police the law war faction "
-                                   "is not a partner. Keep wanted down pauses. Takes effect next war.",
-                                   g_wantedBackup, onWantedBackup, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Backup radius",
-                                 "How far around the player police are adopted and partners engage them. Takes effect "
-                                 "next war.",
-                                 kBackupRadiusOptions, 3, g_backupRadiusIdx, onBackupRadius, nullptr));
-        saveItem(g_api->add_list(ctx, g_factionsMenu, "Vehicle busters",
-                                 "Share of partner gang fighters that carry a launcher for police cars. A buster whose "
-                                 "launcher is confirmed fires at hostile occupied vehicles first (enemy cars, police, "
-                                 "low aircraft) while the launcher is in hand, and falls back to normal targets "
-                                 "otherwise; launchers may still be fired at people on foot. Takes effect next war.",
-                                 kBusterOptions, 3, g_bustersIdx, onBusters, nullptr));
+                                 "Set every faction's gender at once. Mixed leaves each faction as it is below.",
+                                 kGenderOptions, 3, g_allFactionsGender, onAllFactionsGender, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 1 gender",
+                                 "Who fights for faction 1: mixed, female only or male only.",
+                                 kGenderOptions, 3, g_factionGender[0], onFactionGender0, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 2 gender",
+                                 "Who fights for faction 2: mixed, female only or male only.",
+                                 kGenderOptions, 3, g_factionGender[1], onFactionGender1, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 3 gender",
+                                 "Who fights for faction 3: mixed, female only or male only.",
+                                 kGenderOptions, 3, g_factionGender[2], onFactionGender2, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 4 gender",
+                                 "Who fights for faction 4: mixed, female only or male only.",
+                                 kGenderOptions, 3, g_factionGender[3], onFactionGender3, nullptr));
+        addHeader(ctx, g_factionsMenu, "Models");
+        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Use locals",
+                                   "Use ambient local models instead of gang members. Each faction gets its own pool.",
+                                   g_useLocals, onUseLocals, nullptr));
+        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Include animals",
+                                   "Add a hostile animal pack to the war.", g_includeAnimals, onAnimals, nullptr));
     }
 
+    // ---- Combat ----
     if (g_combatMenu) {
+        syncedList(ctx, g_factionsMenu, g_combatMenu, "Combat style",
+                   "How spawned fighters fight: Assault, Stand or Cover.",
+                   kCombatOptions, 3, g_combatStyle, onCombatStyle, nullptr);
+        if (kSpawnCoverSupported)
+            syncedToggle(ctx, g_factionsMenu, g_combatMenu, "Spawn near cover",
+                         "Prefer spawn spots shielded from the nearest enemy; may be slightly slower.",
+                         g_spawnCover, onSpawnCover, nullptr);
+        else
+            g_api->add_info(ctx, g_combatMenu, "Spawn near cover",
+                            "Prefer spawn spots shielded from the nearest enemy.", coverInfoText, nullptr);
+        addHeader(ctx, g_combatMenu, "Pursuit");
         saveItem(g_api->add_toggle(ctx, g_combatMenu, "Pursue enemies",
                                    "Move out-of-range or idle fighters toward the enemy so distant factions engage.",
                                    g_pursue, onPursue, nullptr));
@@ -13943,68 +14025,65 @@ void buildMenus() {
                                  kPursuitOptions, 2, g_pursuitMode, onPursuitMode, nullptr));
         // 0.5.5 finite ammo: self-contained rows. Without ped_ammo_set the toggle shows off and logs once;
         // the budget/empty rows stay visible so the saved values survive a Kerosene without the ABI.
+        addHeader(ctx, g_combatMenu, "Ammo");
         if (hasAmmoSet())
             saveItem(g_api->add_toggle(ctx, g_combatMenu, "Finite Ammo",
                                        "Every fighter gets a fixed ammo budget per war and runs out of it. Off by default. Takes effect next war.",
                                        g_finiteAmmo, onFiniteAmmo, nullptr));
         else
-            g_api->add_info(ctx, g_combatMenu, "Finite Ammo", "Needs Kerosene with ped_ammo_set (ABI 1.3).",
+            g_api->add_info(ctx, g_combatMenu, "Finite Ammo", "Needs a newer Kerosene (ped_ammo_set).",
                             ammoInfoText, nullptr);
         saveItem(g_api->add_list(ctx, g_combatMenu, "Ammo per Fighter",
-                                 "Rounds each fighter starts a war with (tier weapons use the same budget; explosive launchers a twelfth (at least 3)). Takes effect next war.",
+                                 "Rounds each fighter starts a war with. Explosive launchers get a twelfth (at least 3). Takes effect next war.",
                                  kAmmoBudgetOptions, 4, g_ammoBudgetIdx, onAmmoBudget, nullptr));
         saveItem(g_api->add_list(ctx, g_combatMenu, "When Empty",
-                                 "Melee: the empty gun is stripped and the fighter gets a bat. Retreat: run back to "
-                                 "the faction anchor. Resupply: run to the anchor, re-arm and refill once 10 s have "
-                                 "passed within 15 m of it (the 10 s count from running dry). Launcher gunners run "
-                                 "too and get their launcher back (up to 3 failed tries, then normal orders and "
-                                 "loadout). Takes effect next war.",
+                                 "What a fighter does with an empty gun: Melee, Retreat to the anchor, or Resupply at the anchor. Takes effect next war.",
                                  kAmmoEmptyOptions, 3, g_ammoEmpty, onAmmoEmpty, nullptr));
     }
 
+    // ---- Escalation (Escalation & aircraft) ----
     if (g_escMenu) {
+        addHeader(ctx, g_escMenu, "Tiers");
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Escalation",
                                    "Raise the war's weapons and vehicles every step minutes. Off by default.",
                                    g_escalation, onEscalation, nullptr));
         saveItem(g_api->add_int(ctx, g_escMenu, "Step every", "Minutes per tier (1-10).", g_escStepMin, 1, 10, 1,
                                 "%d min", onEscStep, nullptr));
         saveItem(g_api->add_int(ctx, g_escMenu, "Max tier",
-                                "Highest tier the war reaches (1-4). Aircraft needs 3 or more (below that no aircraft "
-                                "launch and anti-air is inert). Snapshotted at war start.",
+                                "Highest tier the war reaches (1-4). Aircraft needs 3 or more. Snapshotted at war start.",
                                 g_escMaxTier, 1, 4, 1, "%d", onEscMaxTier, nullptr));
         saveItem(g_api->add_int(ctx, g_escMenu, "Start tier", "Tier the war begins at (0-2).", g_escStartTier, 0, 2,
                                 1, "%d", onEscStartTier, nullptr));
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Upgrade existing fighters",
-                                   "Re-arm living fighters with the new tier's weapons when the tier rises. With Finite "
-                                   "Ammo on, a fighter whose tracked gun is still tracked keeps that old gun, holstered "
-                                   "or not, and is counted as kept, not upgraded; new spawns and no-weapon repairs get "
-                                   "the new tier (empty fighters running back are skipped).",
+                                   "Re-arm living fighters with the new tier's weapons when the tier rises. With "
+                                   "Finite Ammo on, a fighter whose tracked gun is still tracked keeps that old gun.",
                                    g_escUpgrade, onEscUpgrade, nullptr));
+        addHeader(ctx, g_escMenu, "Aircraft");
         if (hasAircraft()) {
             saveItem(g_api->add_toggle(ctx, g_escMenu, "Aircraft",
-                                       "Send air waves on their own timer once the war reaches tier 3: needs Escalation "
-                                       "on and Max tier 3+ (below that nothing launches and anti-air is inert). Off "
-                                       "by default.",
+                                       "Send air waves on their own timer once the war reaches tier 3. Needs "
+                                       "Escalation on and Max tier 3 or more. Off by default.",
                                        g_escAircraft, onEscAircraft, nullptr));
             saveItem(g_api->add_int(ctx, g_escMenu, "Max aircraft", "How many aircraft may be alive at once (1-2).",
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
             saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft behaviour",
-                                     "Circle & shoot: orbit the fight and fire (passengers keep one target each; re-ordered only for a new/changed target or when not in combat after ~4 s; T2-capped seat weapons, uncapped ammo while seated; on Kerosene ABI 1.17 ped_vehicle_combat is turned on for passengers - firing from the seat is unverified in game, pilot untouched). Land & rappel: drop fighters off.",
+                                     "Circle & shoot: orbit the fight and fire. Land & rappel: drop fighters off. "
+                                     "Firing from the seats is unverified in game.",
                                      kAirModeOptions, 2, g_escAirMode, onEscAirMode, nullptr));
         } else {
             g_api->add_info(ctx, g_escMenu, "Aircraft",
-                            "Needs Kerosene with the World API air extension.", missingWorldText, nullptr);
+                            "Needs a newer Kerosene with the World API air extension.", missingWorldText, nullptr);
         }
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Anti-air (gangs)",
-                                   "Gang factions put rocket gunners on incoming aircraft while escalation is on and "
-                                   "the war's Max tier is 3 or more. Gunners keep their slot and are ordered at the "
-                                   "aircraft only while the launcher is in hand (up to 3 re-equip tries, then the "
-                                   "role ends and the fighter returns to normal orders); a dry gunner uses When "
-                                   "Empty.",
+                                   "Gang factions put rocket gunners on incoming aircraft while Escalation is on and "
+                                   "Max tier is 3 or more. A gunner without a launcher in hand goes back to normal "
+                                   "orders; a dry gunner follows When Empty.",
                                    g_aaGangs, onAaGangs, nullptr));
     }
 
+    // ---- Reinforcements ----
     if (g_reinfMenu) {
+        addHeader(ctx, g_reinfMenu, "Foot waves");
         saveItem(g_api->add_toggle(ctx, g_reinfMenu, "Foot waves", "Send a reinforcement wave now and then.",
                                    g_waves, onWaves, nullptr));
         saveItem(g_api->add_int(ctx, g_reinfMenu, "Wave interval", "Seconds between reinforcement waves.",
@@ -14013,6 +14092,7 @@ void buildMenus() {
                                 g_waveSize, 1, 8, 1, "%d", onWaveSize, nullptr));
         saveItem(g_api->add_int(ctx, g_reinfMenu, "Max alive", "Waves stop while this many fighters are alive (cap 40).",
                                 g_maxAliveWave, 4, 40, 1, "%d", onMaxAliveWave, nullptr));
+        addHeader(ctx, g_reinfMenu, "Car waves");
         if (hasCars()) {
             saveItem(g_api->add_toggle(ctx, g_reinfMenu, "Car waves",
                                        "Send cars with an armed crew toward the fighting now and then.",
@@ -14032,11 +14112,29 @@ void buildMenus() {
         } else {
             g_api->add_info(ctx, g_reinfMenu, "Car waves", "Vehicle reinforcements.", carInfoText, nullptr);
         }
+        addHeader(ctx, g_reinfMenu, "Recruits");
+        syncedInt(ctx, g_factionsMenu, g_reinfMenu, "Ambient recruits",
+                  "Adopt nearby gang and law peds into the war; 0 turns it off (0-24).",
+                  g_ambientRecruits, 0, 24, 1, "%d", onAmbientRecruits, nullptr);
+        syncedInt(ctx, g_factionsMenu, g_reinfMenu, "Recruit radius",
+                  "How far around the zone recruits are taken (50-300 m; 0 follows the zone radius).",
+                  g_recruitRadius >= 50 ? g_recruitRadius : g_radius, 50, 300, 10, "%d m",
+                  onRecruitRadius, nullptr);
+        addHeader(ctx, g_reinfMenu, "Transport");
+        if (g_trMenu)
+            g_api->add_link(ctx, g_reinfMenu, "Transport", "Boats, parachute drops, plane landings and trains.",
+                            g_trMenu);
+        addHeader(ctx, g_reinfMenu, "Population limits");
+        syncedInt(ctx, g_safetyMenu, g_reinfMenu, "Max total peds",
+                  "Cap on peds owned at once (8-512). Also limited by Kerosene's Max World Peds setting (default 48).",
+                  g_maxTotal, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX, 4, "%d", onMaxTotal, nullptr);
+        g_api->add_info(ctx, g_reinfMenu, "World ped cap",
+                        "Effective cap: the smaller of Max total peds and Kerosene's Max World Peds setting (default 48).",
+                        capText, nullptr);
     }
 
-    if (g_reinfMenu && g_trMenu) {
-        g_api->add_link(ctx, g_reinfMenu, "Transport", "Boats, paradrops, plane landings and trains.",
-                        g_trMenu);
+    // ---- Transport ----
+    if (g_trMenu) {
         if (hasBoatsApi())
             saveItem(g_api->add_toggle(ctx, g_trMenu, "Boats",
                                        "Land a boat crew at the nearest shore. Off by default.", g_trBoatWaves,
@@ -14045,29 +14143,97 @@ void buildMenus() {
             g_api->add_info(ctx, g_trMenu, "Boats", "Boat transport.", transportInfoText, nullptr);
         if (hasDropApi())
             saveItem(g_api->add_toggle(ctx, g_trMenu, "Parachute drops",
-                                       "Drop a plane crew over the faction at tier 3 or with escalation off.",
+                                       "Drop a plane crew on the faction at tier 3 or with Escalation off.",
                                        g_trDropWaves, onTrDrops, nullptr));
         else
             g_api->add_info(ctx, g_trMenu, "Parachute drops", "Aircraft paradrops.", transportInfoText, nullptr);
         if (hasPlaneApi())
             saveItem(g_api->add_toggle(ctx, g_trMenu, "Plane landings",
-                                       "Land a plane at an airport within 600 m at tier 4 and unload. Off by default.",
+                                       "Land a plane at an airport within 600 m at tier 4 and drop the crew. Off by default.",
                                        g_trPlaneWaves, onTrPlanes, nullptr));
         else
             g_api->add_info(ctx, g_trMenu, "Plane landings", "Airport landings.", transportInfoText, nullptr);
-        g_api->add_info(ctx, g_trMenu, "Trains (disabled: unsafe)",
-                        "Transport/Trains - disabled: the train native is unsafe in this game build",
-                        transportInfoText, nullptr);
         saveItem(g_api->add_list(ctx, g_trMenu, "Choose transport by area",
-                                 "Auto: the most terrain-appropriate option half the time. Mixed: rotate the options.",
+                                 "Auto: the most terrain-appropriate option half the time, otherwise a car. Cars "
+                                 "only: always a car. Mixed: rotate the available options.",
                                  kTrModeOptions, 3, g_trMode, onTrMode, nullptr));
+        g_api->add_info(ctx, g_trMenu, "Trains (disabled: unsafe)",
+                        "Disabled: the train native is unsafe in this game build.",
+                        transportInfoText, nullptr);
         g_api->add_info(ctx, g_trMenu, "Limits",
                         "Transport counts against the vehicle cap; at most one of each transport type at a time.",
                         transportInfoText, nullptr);
     }
 
+    // ---- Police ----
+    if (g_policeMenu) {
+        // 0.5.6 police truce: saved rows, snapshotted at startWar. Works in every formation; a law war faction acts
+        // as police, partners are the gang/local factions. Moved from the Factions page; the hidden owners stay
+        // there under the old key.
+        addHeader(ctx, g_policeMenu, "Police truce");
+        syncedToggle(ctx, g_factionsMenu, g_policeMenu, "Police truce",
+                     "Enough ambient police in the area make the partner gangs hold fire against each other while "
+                     "a share keeps fighting. A law faction counts as police; truce police take ped slots. Takes "
+                     "effect next war.",
+                     g_policeTruce, onPoliceTruce, nullptr);
+        syncedList(ctx, g_factionsMenu, g_policeMenu, "Police needed",
+                   "Ambient police in the area needed to start a truce. Takes effect next war.",
+                   kPoliceNeededOptions, 5, g_policeNeededIdx, onPoliceNeeded, nullptr);
+        syncedList(ctx, g_factionsMenu, g_policeMenu, "Truce holdouts",
+                   "Share of each gang that keeps fighting during a truce. Takes effect next war.",
+                   kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr);
+        syncedList(ctx, g_factionsMenu, g_policeMenu, "Truce area",
+                   "Area around the zone where police count for the truce, never smaller than the war zone. A "
+                   "wider area starts truces more often and keeps them longer; beyond your nearby list it needs a "
+                   "newer Kerosene. Takes effect next war.",
+                   kTruceAreaOptions, 4, g_truceAreaIdx, onTruceArea, nullptr);
+        // 0.5.7 moving war rows moved to War Zone; the wanted backup rows (0.5.8) moved here from Factions.
+        addHeader(ctx, g_policeMenu, "Wanted backup");
+        syncedToggle(ctx, g_factionsMenu, g_policeMenu, "Wanted backup",
+                     "While you are wanted, nearby police become targets for your partner gangs (needs at least "
+                     "one gang or local faction). Takes effect next war.",
+                     g_wantedBackup, onWantedBackup, nullptr);
+        syncedList(ctx, g_factionsMenu, g_policeMenu, "Backup radius",
+                   "How far around you police are adopted and partners engage them. Takes effect next war.",
+                   kBackupRadiusOptions, 3, g_backupRadiusIdx, onBackupRadius, nullptr);
+        syncedList(ctx, g_factionsMenu, g_policeMenu, "Vehicle busters",
+                   "Share of partner gang fighters that carry a launcher for police cars. Takes effect next war.",
+                   kBusterOptions, 3, g_bustersIdx, onBusters, nullptr);
+    }
+
+    // ---- Ally assist ----
+    if (g_allyMenu) {
+        g_api->add_action(ctx, g_allyMenu, "Call local allies",
+                          "Spawn the local ally group around you to fight surrounding ambient law. Same as the hotkey.",
+                          onAllyCallAction, nullptr);
+        g_api->add_action(ctx, g_allyMenu, "Stop ally assist", "End the ally encounter now and clean up the allies.",
+                          onAllyStopAction, nullptr);
+        addHeader(ctx, g_allyMenu, "Settings");
+        saveItem(g_api->add_toggle(ctx, g_allyMenu, "Ally assist",
+                                   "Off by default. On: the hotkey or Call local allies spawns local NPCs to fight "
+                                   "ambient law around you, in or out of a war. Whether the game's law AI reacts to "
+                                   "them is unverified in game.",
+                                   g_allyAssistEnabled, onAllyEnable, nullptr));
+        saveItem(g_api->add_toggle(ctx, g_allyMenu, "Auto-offer",
+                                   "When ambient law surrounds you for 4 s, a corner note offers to press the call "
+                                   "hotkey (it never spawns on its own). Skipped during a police truce, wanted "
+                                   "backup, moving war or cooldown.",
+                                   g_allyAutoOffer, onAllyAutoOffer, nullptr));
+        saveItem(g_api->add_list(ctx, g_allyMenu, "Ally number",
+                                 "How many locals one call spawns (spawn what fits the ped cap and reserves).",
+                                 kAllyCountNames, 3, g_allyCountIdx, onAllyCount, nullptr));
+        saveItem(g_api->add_toggle(ctx, g_allyMenu, "Keep allies in the search circle",
+                                   "While you are inside a police search area, spawn allies near you inside it when "
+                                   "possible. Spawning only: allies may leave while fighting. The circle reading is "
+                                   "unverified in game and needs a newer Kerosene.",
+                                   g_allyHeatCircle, onAllyHeatCircle, nullptr));
+    }
+
+    // ---- You (You & display) ----
     if (g_youMenu) {
-        saveItem(g_api->add_list(ctx, g_youMenu, "Role", "Watching keeps you out of the fight; Target makes you the enemy. While you have any wanted level, every gang faction is your companion in every role, Target and Join faction A included. With Kerosene ABI 1.15 the player is really found (Target and Join A are harder) and gangs are expected to be shootable; see the README.",
+        saveItem(g_api->add_list(ctx, g_youMenu, "Role",
+                                 "Watching keeps you out of the fight; Target makes you the enemy. While you are "
+                                 "wanted, every gang faction is your ally in every role.",
                                  kRoleOptions, 3, g_role, onRole, nullptr));
         saveItem(g_api->add_toggle(ctx, g_youMenu, "Keep wanted down",
                                    "Clear the wanted level about once a second, only if it was 0 when the war began. "
@@ -14076,18 +14242,8 @@ void buildMenus() {
         saveItem(g_api->add_toggle(ctx, g_youMenu, "Faction blips", "Blips above the fighters.",
                                    g_blips, onBlips, nullptr));
     }
-
-    if (g_safetyMenu) {
-        g_api->add_action(ctx, g_safetyMenu, "Clean up now", "Despawn everything this addon spawned.",
-                          onCleanNow, nullptr);
-        saveItem(g_api->add_int(ctx, g_safetyMenu, "Max total peds",
-                                "Cap on peds owned at once (8-512). Also limited by Kerosene's Max World Peds setting (default 48).",
-                                g_maxTotal, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX, 4, "%d", onMaxTotal,
-                                nullptr));
-        g_api->add_info(ctx, g_safetyMenu, "World ped cap",
-                        "Effective cap: the smaller of Max total peds and Kerosene's Max World Peds setting (default 48).",
-                        capText, nullptr);
-    }
+    // "Ped War: Safety" has no visible rows any more: Clean up now is on the root page, World ped cap is on
+    // Reinforcements and Max total peds is there with its hidden owner on the Safety page.
 }
 
 int32_t addonInit(const KeroseneApiV1* api) {

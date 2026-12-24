@@ -122,6 +122,11 @@ INSTALL
 
 4. Start the game, open the Kerosene menu, go to Addons > Ped War, and press
    Start War. Settings are saved between sessions in Kerosene's values.ini.
+   The Ped War page holds the actions (Start War, Status, Clean up now), then
+   Intensity and Zone radius (Quick settings), then one link per page in war
+   setup order: War Zone, Factions, Combat, Reinforcements,
+   Escalation & aircraft, Police, Ally assist, You & display. Each page groups
+   its rows under short headers.
 
 Nothing else is needed: no installer, no admin rights, no internet.
 
@@ -132,6 +137,13 @@ UPGRADING
 Replace PedWar.asi with the new one. The addon-only zip is enough; your
 Kerosene stays as it is. If a release note says the addon now needs a newer
 World API, update Kerosene too (or use the with-Kerosene zip).
+
+0.5.13-dev regroups the menu: new Police page (Police truce and Wanted backup
+rows), Moving war under War Zone, Combat style and Spawn near cover under
+Combat, recruits and Max total peds under Reinforcements, Clean up now on the
+Ped War page. Your saved settings in values.ini carry over unchanged (do not
+delete, move or edit values.ini); the moved rows keep their old saved keys
+through hidden legacy rows.
 
 
 UNINSTALL
@@ -163,6 +175,11 @@ TROUBLESHOOTING
 - Trains are disabled (since 0.5.4). The game build can fault on a spawned train, so
   the saved toggle is ignored, the menu row reads "Trains (disabled: unsafe)",
   and no train spawn or speed call is made.
+- Looking for a row that moved (0.5.13-dev): Clean up now is on the Addons >
+  Ped War page; Max total peds and the World ped cap info row are on
+  Reinforcements; Moving war is on War Zone; Combat style and Spawn near cover
+  are on Combat; Police truce and Wanted backup rows are on the Police page;
+  Ambient recruits and Recruit radius are on Reinforcements.
 
 
 LICENCES

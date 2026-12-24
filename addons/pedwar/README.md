@@ -209,7 +209,17 @@ There is no installer, no admin rights and no internet requirement. See
 To upgrade, replace `PedWar.asi` (and Kerosene too if the release notes ask for
 a newer World API). To uninstall, close the game and delete `PedWar.asi`; delete
 `Kerosene.asi` and `Kerosene\` only if you also want the bundled Kerosene gone.
-Saved settings live in Kerosene's `values.ini` and can be removed by hand.
+Saved settings live in Kerosene's `values.ini` and can be removed by hand. Upgrading to 0.5.13-dev needs no
+change to `values.ini`: page titles and row labels are unchanged, `Clean up now` and `World ped cap` are not saved
+rows, and the saved rows that moved to another page (Factions to War Zone: Moving war, Skirmish spacing, Skirmish
+lead; Factions to Combat: Combat style, Spawn near cover; Factions to Reinforcements: Ambient recruits, Recruit
+radius; Factions to Police: Police truce, Police needed, Truce holdouts, Truce area, Wanted backup, Backup
+radius, Vehicle busters; Safety to Reinforcements: Max total peds) keep their old key. Each moved row shows a
+visible row on its new page and a hidden legacy row on its old page (hidden `item_set_visible`, or the hidden
+`Ped War: Safety` page); the hidden row owns the old `<page title>/<label>` key and the visible row mirrors it, so
+the old value is read on the first start after the update and a change in the menu is written back under the old
+key. One key holds each setting, so a new value can never be replaced by an old one. With Kerosene's
+`Save Addon Values` setting off, nothing is saved or loaded, as before.
 
 ## Build from source
 
@@ -273,125 +283,174 @@ and `LICENSE`. Pass `-KeroseneDir <built Kerosene checkout>` to also write
 
 ## Menu
 
-All numbers, toggles and lists are stored with `item_set_saved` (Kerosene `values.ini`).
+All numbers, toggles and lists are stored with `item_set_saved` (Kerosene `values.ini`) under
+`<page title>/<label>`. Page titles and row labels are unchanged from 0.5.12, and every row that moved to another
+page in 0.5.13-dev keeps its old saved key through a hidden legacy row on its old page (see
+[Upgrade and uninstall](#upgrade-and-uninstall)); existing `values.ini` files carry over untouched.
+
+The root page holds the three actions, the two most-used settings, then one link per page in the order a war is
+usually set up. Page titles (in brackets) are the internal keys kept for `values.ini`.
 
 ```
 Addons > Ped War
   Start War / Stop War                 (action; label follows the war state)
   Status                               (live: alive, deaths, elapsed, sides)
+  Clean up now                         (action; despawn everything this addon owns)
+  ---- Quick settings ----
   Intensity                            Skirmish 4 v 4 | Brawl 8 v 8 | Warzone 12 v 12 (default Brawl)
   Zone radius                          50-300 m (default 120)
-  War Zone >
-    Mode                               Fixed at start | Follow player (ABI 1.16: Fixed at start takes the zone centre X/Y from freecam_pos while a Spooner Mode / Detached Freecam / Ghost Observer camera is active - expected, unverified in game - keeping the player Z, else the player position; Follow player is unchanged)
-    End condition                      Timer | Last standing | Endless
-    Duration                           60-600 s (default 180)
-  Factions >
-    Formation                          Gangs | Gangs vs Police | Random
-    Factions                           2-4
-    Use locals                         ambient local models instead of gang members; each faction gets
-                                       its own subset (default off)
-    Include animals                    extra hostile animal pack (default off)
-    All factions                       Mixed | Female only | Male only; sets all four faction slots;
-                                       Mixed leaves each per-faction slot as-is below (default Mixed)
-    Faction 1 gender                   slot 1: who fights for faction 1, on foot and in vehicle,
-                                       aircraft and boat crews (see All factions)
-    Faction 2 gender                   slot 2: likewise
-    Faction 3 gender                   slot 3: likewise
-    Faction 4 gender                   slot 4: likewise
-    Combat style                       Assault | Stand | Cover
-    Spawn near cover                   prefer spots shielded from the nearest enemy;
-                                       may be slightly slower (default off; needs a
-                                       newer Kerosene, else an info row says so)
-    Police truce                       every formation: enough ambient police in the
-                                       zone make the partner gangs hold fire against each other while a share of
-                                       each keeps fighting; a law faction counts as
-                                       police, partners still fight it; reserves ped slots
-                                       (default off; takes effect next war;
-                                       see "Police truce")
-    Police needed                      1 police | 2 police | 4 police | 6 police | 8 police ambient
-                                       police in the zone to trigger (default 4; takes
-                                       effect next war)
-    Truce holdouts                     0% | 10% | 25% | 40% of each gang keeps fighting
-                                       during a truce (default 25%; takes effect next war)
-    Truce area                         Warzone only | 100 m | 200 m | 300 m around the
-                                       zone centre where police count for the truce and
-                                       truce police are kept; never smaller than the
-                                       warzone (default 200 m; takes effect next war; needs
-                                       World API 1.13 for areas beyond your own nearby list,
-                                       otherwise best effort from it)
-    Moving war                         follow mode only: while you drive, rival cars and
-                                       crews clash on the road ahead; foot, car and
-                                       transport waves pause while rolling (default off;
-                                       takes effect next war; see "Moving war")
-    Skirmish spacing                   15 s | 20 s | 30 s (or spacing x 9 m driven) between
-                                       rolling skirmishes (default 20 s; takes effect next war)
-    Skirmish lead                      140 m | 180 m | 220 m ahead of your vehicle
-                                       (default 180 m; takes effect next war)
-    Wanted backup                      any formation with a partner (Watching/Join A/Target)
-                                       police become backup targets for your partner
-                                       gangs (default off; takes effect next war; see
-                                       "Wanted backup")
-    Backup radius                      150 m | 200 m | 250 m around the player for
-                                       adopting police and partner orders (default 200 m;
-                                       takes effect next war)
-    Vehicle busters                    0% | 25% | 50% of partner gang fighters carry a
-                                       launcher for police cars (default 25%; takes
-                                       effect next war)
-  Combat >
-    Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
-    Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
-    Pursuit                            Squad | Individual (default Squad)
-    Finite Ammo                        every armed fighter runs out of ammo (default off; needs
-                                       Kerosene with ped_ammo_set, else an info row says so;
-                                       takes effect next war)
-    Ammo per Fighter                   60 rounds | 120 rounds | 240 rounds | 480 rounds (default 120;
-                                       takes effect next war)
-    When Empty                         Melee | Retreat | Resupply at anchor (default Melee;
-                                       takes effect next war)
-  Escalation >
-    Escalation                         raise weapons and vehicles over time (default off)
-    Step every                         minutes per tier, 1-10 (default 2)
-    Max tier                           highest tier reached, 1-4 (default 4); aircraft
-                                       needs 3 or more, below that anti-air is inert
-    Start tier                         tier the war starts at, 0-2 (default 0)
-    Upgrade existing fighters          re-arm living fighters when the tier rises; with
-                                       Finite Ammo a fighter whose tracked gun is still
-                                       tracked keeps that old gun (holstered or not) and
-                                       is not counted as upgraded (default on)
-    Aircraft                           send an air wave once the war reaches tier 3 (needs
-                                       Escalation and Max tier 3+; default off; needs
-                                       the air World API)
-    Max aircraft                       1-2 alive at once (default 1)
-    Aircraft behaviour                 Circle & shoot | Land & rappel (default Circle & shoot)
-  Reinforcements >
-    Foot waves                         on/off (default off)
-    Wave interval                      20-120 s
-    Peds per wave                      1-8
-    Max alive                          same limit the waves respect (default 32, cap 40)
-    Car waves                          on/off (default off; needs the vehicle World API)
-    Car interval                       30-180 s (default 60)
-    Cars per wave                      1-3 (default 1)
-    Crew per car                       2-4 (default 2)
-    Max cars alive                     stop sending at this many; hard cap 12 (default 3)
-    Police cars                        one car per wave is law with police crew (default off)
-    Transport >
-      Boats                            boat crew landed at the nearest shore (default off)
-      Parachute drops                  plane crew dropped over the faction (default off)
-      Plane landings                   plane lands at an airport and unloads (default off)
-      Trains (experimental)            train crew at a station; crash risk (default off)
-      Choose transport by area         Auto | Cars only | Mixed (default Auto)
-      Limits                           info row; each missing API toggle shows "Needs newer Kerosene"
-  You >
-    Role                               Watching | Join faction A | Target (default Watching)
-    Keep wanted down                   on/off (default on); paused while Wanted backup
-                                       is armed for the war
-    Faction blips                      on/off (default off)
-  Safety >
-    Clean up now                       despawn everything this addon owns
-    Max total peds                     cap on peds owned at once (default 40, range 8-512)
-    World ped cap                      info row: effective cap = min(Max total peds, host
-                                       Max World Peds, default 48, range 8-512)
+  ---- Pages ----
+  War Zone >                           Zone mode, end condition, timer and moving war
+  Factions >                           Who fights, how many and their models
+  Combat >                             Combat style, pursuit and finite ammo
+  Reinforcements >                     Waves, recruits, transport and ped limits
+  Escalation & aircraft >              Timed weapon and vehicle tiers, aircraft and anti-air
+  Police >                             Police truce and wanted backup
+  Ally assist >                        Call local NPCs to fight surrounding law enforcement
+  You & display >                      Your role in the war and map blips
+
+  War Zone >                         (Ped War: War Zone)
+    Mode                             Fixed at start | Follow player (ABI 1.16: Fixed at start takes the zone
+                                     centre X/Y from freecam_pos while a Spooner Mode / Detached Freecam /
+                                     Ghost Observer camera is active - expected, unverified in game - keeping
+                                     the player Z, else the player position; Follow player is unchanged)
+    End condition                    Timer | Last standing | Endless (default Timer)
+    Duration                         60-600 s (default 180; used when End condition is Timer)
+    ---- Moving war ----
+    Moving war                       follow mode only: while you drive, rival cars and crews clash on the road
+                                     ahead; foot, car and transport waves pause while rolling (default off;
+                                     takes effect next war; see "Moving war")
+    Skirmish spacing                 15 s | 20 s | 30 s (or spacing x 9 m driven) between rolling skirmishes
+                                     (default 20 s; takes effect next war)
+    Skirmish lead                    140 m | 180 m | 220 m ahead of your vehicle (default 180 m; takes effect
+                                     next war)
+
+  Factions >                         (Ped War: Factions)
+    Formation                        Gangs | Gangs vs Police | Random (default Gangs)
+    Factions                         2-4 (default 2)
+    ---- Genders ----
+    All factions                     Mixed | Female only | Male only; sets all four faction slots; Mixed leaves
+                                     each per-faction slot as-is below (default Mixed)
+    Faction 1 gender                 slot 1: who fights for faction 1, on foot and in vehicle, aircraft and boat
+                                     crews (see All factions)
+    Faction 2 gender                 slot 2: likewise
+    Faction 3 gender                 slot 3: likewise
+    Faction 4 gender                 slot 4: likewise
+    ---- Models ----
+    Use locals                       ambient local models instead of gang members; each faction gets its own
+                                     subset (default off)
+    Include animals                  extra hostile animal pack (default off)
+
+  Combat >                           (Ped War: Combat)
+    Combat style                     Assault | Stand | Cover (default Assault)
+    Spawn near cover                 prefer spots shielded from the nearest enemy; may be slightly slower
+                                     (default off; needs a newer Kerosene, else an info row says so)
+    ---- Pursuit ----
+    Pursue enemies                   move out-of-range or idle fighters toward the enemy (default off)
+    Engage range                     stop chasing and fight inside this distance, 20-120 m (default 35)
+    Pursuit                          Squad | Individual (default Squad)
+    ---- Ammo ----
+    Finite Ammo                      every armed fighter runs out of ammo (default off; needs Kerosene with
+                                     ped_ammo_set, else an info row says so; takes effect next war)
+    Ammo per Fighter                 60 rounds | 120 rounds | 240 rounds | 480 rounds (default 120; takes
+                                     effect next war)
+    When Empty                       Melee | Retreat | Resupply at anchor (default Melee; takes effect next
+                                     war)
+
+  Escalation & aircraft >            (Ped War: Escalation)
+    ---- Tiers ----
+    Escalation                       raise weapons and vehicles over time (default off)
+    Step every                       minutes per tier, 1-10 (default 2)
+    Max tier                         highest tier reached, 1-4 (default 4); aircraft needs 3 or more, below
+                                     that anti-air is inert
+    Start tier                       tier the war starts at, 0-2 (default 0)
+    Upgrade existing fighters        re-arm living fighters when the tier rises; with Finite Ammo a fighter
+                                     whose tracked gun is still tracked keeps that old gun (holstered or not)
+                                     and is not counted as upgraded (default on)
+    ---- Aircraft ----
+    Aircraft                         send an air wave once the war reaches tier 3 (needs Escalation and Max
+                                     tier 3+; default off; needs the air World API)
+    Max aircraft                     1-2 alive at once (default 1)
+    Aircraft behaviour               Circle & shoot | Land & rappel (default Circle & shoot)
+    Anti-air (gangs)                 gang factions put rocket gunners on incoming aircraft while Escalation
+                                     is on and Max tier is 3 or more (default on)
+
+  Reinforcements >                   (Ped War: Reinforcements)
+    ---- Foot waves ----
+    Foot waves                       on/off (default off)
+    Wave interval                    20-120 s (default 45)
+    Peds per wave                    1-8 (default 4)
+    Max alive                        same limit the waves respect (default 32, cap 40)
+    ---- Car waves ----
+    Car waves                        on/off (default off; needs the vehicle World API)
+    Car interval                     30-180 s (default 60)
+    Cars per wave                    1-3 (default 1)
+    Crew per car                     2-4 (default 2)
+    Max cars alive                   stop sending at this many; hard cap 12 (default 3)
+    Police cars                      one car per wave is law with police crew (default off)
+    ---- Recruits ----
+    Ambient recruits                 adopt nearby gang and law peds into the war; 0 turns it off (default 12,
+                                     range 0-24)
+    Recruit radius                   how far around the zone recruits are taken, 50-300 m (default follows the
+                                     zone radius)
+    ---- Transport ----
+    Transport >                      Boats, parachute drops, plane landings and trains
+    ---- Population limits ----
+    Max total peds                   cap on peds owned at once (default 40, range 8-512)
+    World ped cap                    info row: effective cap = min(Max total peds, host Max World Peds,
+                                     default 48, range 8-512)
+
+    Transport >                      (Ped War: Transport)
+      Boats                          boat crew landed at the nearest shore (default off)
+      Parachute drops                plane crew dropped over the faction (default off)
+      Plane landings                 plane lands at an airport and unloads (default off)
+      Choose transport by area       Auto | Cars only | Mixed (default Auto)
+      Trains (disabled: unsafe)      info row: trains are disabled, the game native is unsafe in this build
+      Limits                         info row; each missing API toggle shows "Needs newer Kerosene"
+
+  Police >                           (Ped War: Police; new page in 0.5.13-dev)
+    ---- Police truce ----
+    Police truce                     every formation: enough ambient police in the area make the partner gangs
+                                     hold fire against each other while a share of each keeps fighting; a law
+                                     faction counts as police, partners still fight it; reserves ped slots
+                                     (default off; takes effect next war; see "Police truce")
+    Police needed                    1 police | 2 police | 4 police | 6 police | 8 police ambient police in
+                                     the area to trigger (default 4; takes effect next war)
+    Truce holdouts                   0% | 10% | 25% | 40% of each gang keeps fighting during a truce (default
+                                     25%; takes effect next war)
+    Truce area                       Warzone only | 100 m | 200 m | 300 m around the zone centre where police
+                                     count for the truce and truce police are kept; never smaller than the
+                                     war zone (default 200 m; takes effect next war; needs World API 1.13 for
+                                     areas beyond your own nearby list, otherwise best effort from it)
+    ---- Wanted backup ----
+    Wanted backup                    any formation with a partner (Watching/Join A/Target) police become
+                                     backup targets for your partner gangs (default off; takes effect next
+                                     war; see "Wanted backup")
+    Backup radius                    150 m | 200 m | 250 m around the player for adopting police and partner
+                                     orders (default 200 m; takes effect next war)
+    Vehicle busters                  0% | 25% | 50% of partner gang fighters carry a launcher for police cars
+                                     (default 25%; takes effect next war)
+
+  Ally assist >                      (Ped War: Ally assist)
+    Call local allies                (action) spawn the local ally group around you; same as the hotkey
+    Stop ally assist                 (action) end the encounter now and clean up the allies
+    ---- Settings ----
+    Ally assist                      on/off (default off; see "Ally assist")
+    Auto-offer                       on/off (default off); corner note when ambient law surrounds you for 4 s
+    Ally number                      3 allies | 5 allies | 7 allies (default 5 allies)
+    Keep allies in the search circle on/off (default off; needs Kerosene ABI 1.18 heat_area_get; spawning
+                                     only; circle reading is a hypothesis, unverified in game)
+
+  You & display >                    (Ped War: You)
+    Role                             Watching | Join faction A | Target (default Watching)
+    Keep wanted down                 on/off (default on); paused while Wanted backup is armed for the war
+    Faction blips                    on/off (default off)
 ```
+
+The old `Ped War: Safety` page is hidden and empty on screen; its title is kept only for the hidden legacy row
+that still owns the saved key `Ped War: Safety/Max total peds`. Rows moved from `Ped War: Factions` leave the same
+kind of hidden legacy row there under their old label; nothing extra is shown on either page.
+
 
 ## How it fights
 
@@ -928,7 +987,7 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
 
 ## Police truce
 
-**Factions > Police truce** (default **off**) is an optional truce for wars in every formation (Gangs, Gangs vs
+**Police > Police truce** (default **off**) is an optional truce for wars in every formation (Gangs, Gangs vs
 Police and Random, 2-4 factions), set up by three saved settings snapshotted at war start (changing them mid-war
 takes effect next war):
 
@@ -1095,7 +1154,7 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
 
 ## Moving war
 
-**Factions > Moving war** (default **off**) turns Follow-player wars into rolling road skirmishes: while you drive
+**War Zone > Moving war** (default **off**) turns Follow-player wars into rolling road skirmishes: while you drive
 fast, rival cars spawn ahead on the road, stop, unload and their crews become ordinary fighters, and the foot, car
 and transport waves pause for as long as you keep rolling. It is set up by three saved settings snapshotted at war
 start (changing them mid-war takes effect next war):
@@ -1163,7 +1222,7 @@ build-validated only.
 
 ## Wanted backup
 
-**Factions > Wanted backup** (default **off**) makes the police that respond to you while wanted part of a
+**Police > Wanted backup** (default **off**) makes the police that respond to you while wanted part of a
 gang-vs-gang war. It is snapshotted at war start, so changing it takes effect next war.
 
 - **Wanted backup**: on/off (default off).
@@ -1395,7 +1454,7 @@ job 8 s after death, so their world-ped slots come back and a wave's room is
 `min(max alive - alive, cap - owned live)`, where owned live excludes despawned peds. When a setting exceeds
 the cap it logs `pedwar: capped by Kerosene limit L` (L is the live host limit, 48 by default), and the first
 wave that has no room logs `pedwar: wave skipped: alive a/max m, owned o/cap c`. The effective cap is shown on
-**Safety > World ped cap** as `E peds (Kerosene limit L)`. If a spawn still returns `KEROSENE_LIMIT`, that wave
+**Reinforcements > World ped cap** as `E peds (Kerosene limit L)`. If a spawn still returns `KEROSENE_LIMIT`, that wave
 stops, a single warning is logged, and it is not retried.
 
 ## Logging
@@ -1696,7 +1755,7 @@ every 5 s, spawn, car, air and transport events, and a war-end summary. See [Log
   cap (`Max World Peds`, default 48) or the vehicle cap was reached, usually with dead fighters still awaiting
   their 8 s corpse clean-up or with another addon holding slots. The next wave retries; raise **Max World Peds**
   under Kerosene's **Settings > Advanced > Addon Settings > Limits** (range 8..512) or lower **Max total peds** /
-  **Max cars alive** if it keeps happening. **Safety > Clean up now** despawns everything Ped War owns.
+  **Max cars alive** if it keeps happening. **Clean up now** (on the Ped War page) despawns everything Ped War owns.
 - **Something goes wrong in game** - filter `ViceHook.log` for `pedwar:` and attach those lines to a bug report.
 
 ## Related projects

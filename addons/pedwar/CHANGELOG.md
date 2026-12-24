@@ -14,6 +14,25 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Changed
 
+- **Menu layout (0.5.13-dev, compiled only, not tested in game)**: the pages are regrouped for scanning, with no
+  behaviour, default or key change. Root page: Start War / Stop War, Status, Clean up now (moved from Safety), header
+  Quick settings with Intensity and Zone radius, header Pages with one link per page in setup order (War Zone,
+  Factions, Combat, Reinforcements, Escalation & aircraft, Police, Ally assist, You & display). New page **Ped War:
+  Police** (Police truce, Police needed, Truce holdouts, Truce area; Wanted backup, Backup radius, Vehicle busters).
+  War Zone gains the moving war group (Moving war, Skirmish spacing, Skirmish lead); Factions keeps formation, count
+  and the gender and model rows under Genders / Models headers; Combat gains Combat style and Spawn near cover at the
+  top, with Pursuit and Ammo headers; Escalation gains Tiers and Aircraft headers (Anti-air (gangs) under Aircraft);
+  Reinforcements gains Foot waves / Car waves / Recruits (Ambient recruits, Recruit radius) / Transport (link) /
+  Population limits (Max total peds, World ped cap) headers; Ally assist puts Call local allies and Stop ally
+  assist first under an Ally assist page; You & display (Ped War: You) unchanged in rows. Tooltips shortened to one
+  or two plain sentences; technical detail stays in README. Saved settings survive: page titles and row labels are
+  unchanged, and each row that moved to another page keeps its old `<page>/<label>` key by leaving a hidden owner
+  row on its old page (item_set_visible 0, or the hidden `Ped War: Safety` page for Max total peds) while the
+  visible row mirrors it and writes changes back into the owner with item_set_toggle/int/list; the host still
+  saves and restores hidden items, so values.ini is read exactly as before on the first start, and no second key
+  exists that an old value could overwrite. On a host without item_set_visible (before addon ABI 1.1) the moved
+  rows fall back to saving under the new key. README menu tree and locators, INSTALL and CHANGELOG updated.
+
 - **War-tick cost (0.5.13-dev, compiled only, not yet tested in game)**: staggered the periodic war passes so at most
   one runs per tick (`pickPeriodicPass`: poll+corpses 0.5 s, truce 1 s, wanted 1 s one tick after truce,
   pursuit+stalemate/relocate 1 s, anti-air 3 s, retarget 3 s, animal 2 s, recruit 2 s, backup order 2 s, telemetry
