@@ -1478,7 +1478,6 @@ void refreshStartLabel();
 void stopWar(const char* reason);
 // 0.5.13 ally assist (player-defence standoff): entry points defined with the ally module before buildMenus.
 void endAllyAssist(const char* why);
-void allyAssistPass(double dt);
 void registerAllyHotkey();
 void allyOnShutdown();
 // 0.5.13 manhunt toggle (defined with the manhunt module before buildMenus); early declarations for callers above.
@@ -13336,7 +13335,10 @@ bool allyPlayerPos(KeroVec3& at) {
 // job: peds_near(_wide) fills the candidate list once (allyScanBegin), then the per-candidate loop examines at most
 // kAllyScanInfoPerTick candidates per tick (allyScanStep, each at most one ped_info) from allyAssistPass. `out` is
 // only consumed once the scan is complete, so the previous target list stays in use while a new one builds.
-constexpr int kAllyScanCap = 64;
+// The list is nearest first and holds every kind of ped, so a short one fills up with civilians and fighters before any
+// police further out; the longer list is still examined a few candidates per tick.
+constexpr int kAllyScanCap = 192;
+constexpr int kAllyScanOneShot = 64;  // candidates examined at once when an ally call starts (nearest first)
 constexpr int kAllyScanInfoPerTick = 6;
 constexpr int kAllyOfferProbePerTick = 1;  // ped_targets_player checks per tick for the auto-offer heuristic
 struct AllyScan {
@@ -13388,12 +13390,12 @@ bool allyScanStep(AllyScan& s, int budget) {
     return !s.active;
 }
 // Scans ambient law peds around centre: not ours, not player/bodyguard. Never adopts them.
-// One-shot form (ally call start only): every candidate is examined in the calling tick.
+// One-shot form (ally call start only): the nearest kAllyScanOneShot candidates are examined in the calling tick.
 int allyScanLaw(const KeroVec3& centre, std::vector<AllyTarget>& out) {
     out.clear();
     AllyScan s;
     if (allyScanBegin(s, centre)) return 0;
-    allyScanStep(s, kAllyScanCap);
+    allyScanStep(s, kAllyScanOneShot);
     out.swap(s.out);
     return int(out.size());
 }
@@ -13421,6 +13423,8 @@ void finishAllyOffer(bool ok, int n) {
     // 0.5.13 perf (idle ticks): the hold is wall time since the first passing scan, not a count of scans, so the
     // kAllyOfferScanEvery cadence does not stretch the 4 s hold proportionally (same rule, same threshold).
     if (g_allyOfferOkAt <= 0.0) g_allyOfferOkAt = g_allyNow;
+    // confirm just after the hold, not a full idle interval later
+    g_allyOfferTimer = kAllyOfferScanEvery - kAllyOfferHoldS - 0.1;
     g_allyOfferHold = g_allyNow - g_allyOfferOkAt;
     if (g_allyOfferHold >= kAllyOfferHoldS) {
         g_allyOffered = true;
@@ -13578,14 +13582,18 @@ void allySpawnStage(const KeroVec3& pp) {
     }
     // Spawn ring on the side of the player away from the law centroid (rejects the law side in one shot).
     KeroVec3 away{1.f, 0.f, 0.f};
-    if (!g_allyTargets.empty()) {
-        KeroVec3 c{0.f, 0.f, 0.f};
-        for (const AllyTarget& t : g_allyTargets) {
-            c.x += t.pos.x; c.y += t.pos.y; c.z += t.pos.z;
-        }
-        const float inv = 1.f / float(g_allyTargets.size());
-        c.x *= inv; c.y *= inv; c.z *= inv;
-        float ax = pp.x - c.x, ay = pp.y - c.y;
+    // Only police within the normal ally radius steer the spawn side: Manhunt also lists police up to 150 m away.
+    KeroVec3 lawMid{0.f, 0.f, 0.f};
+    int nearbyLaw = 0;
+    for (const AllyTarget& t : g_allyTargets) {
+        if (dist3(pp, t.pos) > kAllyAssistRadius) continue;
+        lawMid.x += t.pos.x; lawMid.y += t.pos.y; lawMid.z += t.pos.z;
+        ++nearbyLaw;
+    }
+    if (nearbyLaw > 0) {
+        const float inv = 1.f / float(nearbyLaw);
+        lawMid.x *= inv; lawMid.y *= inv; lawMid.z *= inv;
+        float ax = pp.x - lawMid.x, ay = pp.y - lawMid.y;
         const float al = std::sqrt(ax * ax + ay * ay);
         if (al > 0.5f) { away.x = ax / al; away.y = ay / al; } else { away.x = 1.f; away.y = 0.f; }
     }
@@ -14173,7 +14181,8 @@ bool manhuntExcluded(const Fighter& f) {
     if (retaliationWindowOpen(f)) return true;
     // The normal passes own these: unarmed fighters walk into contact, launcher fighters look for vehicles first, and
     // factions that are after the player (Target role, hostile factions in Join) keep their orders on him.
-    if (f.unarmed || f.launcherHash != 0) return true;
+    // Allies have no such passes, so they stay with the hunt.
+    if (!f.allyAssist && (f.unarmed || f.launcherHash != 0)) return true;
     if (!f.allyAssist && g_havePlayer && wantsPlayer(f.faction)) return true;
     return false;
 }
@@ -14210,7 +14219,11 @@ void manhuntClearAll(bool restoreOrders) {
         } else {
             anyWar = true;
             // drop the old run or search order; retargetAll below replaces this for everyone who has a target
-            if (restoreOrders && running && handleValid(f.h)) g_api->ped_go_to(g_api->context, f.h, f.pos, 1.0f);
+            if (restoreOrders && running && handleValid(f.h)) {
+                KeroVec3 here{};
+                pedCurrentPos(f, here);
+                g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
+            }
         }
     }
     g_huntWarOn = false;
@@ -14916,8 +14929,8 @@ void buildMenus() {
                                    "them is unverified in game.",
                                    g_allyAssistEnabled, onAllyEnable, nullptr));
         saveItem(g_api->add_toggle(ctx, g_allyMenu, "Auto-offer",
-                                   "When ambient law surrounds you for 4 s, a corner note offers to press the call "
-                                   "hotkey (it never spawns on its own). Skipped during a police truce, wanted "
+                                   "When ambient law keeps you surrounded (checked every few seconds), a corner note "
+                                   "offers to press the call hotkey (it never spawns on its own). Skipped during a police truce, wanted "
                                    "backup, moving war or cooldown.",
                                    g_allyAutoOffer, onAllyAutoOffer, nullptr));
         saveItem(g_api->add_list(ctx, g_allyMenu, "Ally number",

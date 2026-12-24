@@ -437,7 +437,7 @@ Addons > Ped War
     Stop ally assist                 (action) end the encounter now and clean up the allies
     ---- Settings ----
     Ally assist                      on/off (default off; see "Ally assist")
-    Auto-offer                       on/off (default off); corner note when ambient law surrounds you for 4 s
+    Auto-offer                       on/off (default off); corner note when ambient law keeps you surrounded
     Ally number                      3 allies | 5 allies | 7 allies (default 5 allies)
     Keep allies in the search circle on/off (default off; needs Kerosene ABI 1.18 heat_area_get; spawning
                                      only; circle reading is a hypothesis, unverified in game)
@@ -707,11 +707,11 @@ enforcement. The aim is assistance for the player character, not a police factio
   holds; it never spawns on its own. One encounter at a time; after it ends there is a 30 s cooldown. A call is
   refused (noted/logged) while a police truce runs, while a wanted backup episode is handling the police, while
   moving war is rolling, or when the addon is not live.
-- **Auto-offer heuristic** (no interior or aiming signal exists in the device API): 1 Hz `peds_near_wide` scan
+- **Auto-offer heuristic** (no interior or aiming signal exists in the device API): `peds_near_wide` scan every 10 s, repeated 4 s after a match
   (fallback `peds_near`) within 70 m of the player for ambient law peds (`isLawPed`: COP/LAW/SWAT/Military/
   Security, never ours, never PLAYER/BODYGUARD). Offer when at least 3 are found, they occupy at least 3 of 4
   quadrants, mean distance 8-60 m, none closer than 4 m, and at most a quarter of the first 6 checked already
-  report `ped_targets_player` (pre-engagement); held for 4 consecutive 1 s samples. A passing convoy is unlikely
+  report `ped_targets_player` (pre-engagement); still true in the scan 4 s later. A passing convoy is unlikely
   to cover 3 quadrants steadily; this is still a heuristic (see Limits).
 - **Allies**: 3 / 5 / 7 (default 5) from the plan's gang model pools (first non-law plan; `buildPlans()` runs
   first when no war has built them). Staged 1+1+1 / 2+2+1 / 2+2+3 every 1.5 s, spawned at 16 m from the player on
