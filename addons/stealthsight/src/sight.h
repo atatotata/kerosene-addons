@@ -56,6 +56,11 @@ Look look(KeroHandle observer, KeroHandle target);   // the cached answer
 
 bool exists(KeroHandle ped);
 KeroHandle playerPed();
+// The player's ped_info, read at most once a frame and shared by every part (host ped_info is ~20 natives).
+bool playerInfo(KeroPedInfoV1& out);
+// One peds_near per tick: the host walk behind it calls natives per nearby ped (several ms), so player, pairs
+// and calm take turns (resets in begin()). Returns true and takes this tick's slot when it is still free.
+bool takeNearSlot();
 bool night();                     // the clock says night (the same test the night factor uses)
 // IS_PED_IN_COMBAT(ped, target), guarded. 1 / 0, or -1 when it can't be told. Counts against pairBudget().
 int  fighting(KeroHandle ped, KeroHandle target);

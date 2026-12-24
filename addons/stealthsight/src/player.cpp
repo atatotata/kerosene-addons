@@ -364,8 +364,9 @@ std::vector<H>    g_scanGuards;
 void scanStep(double now) {
     if (g_scanDone) {
         if ((now - g_scanAt) < kScanGap) return;
-        g_scanAt = now;
         if (!sight::g_api || !KEROSENE_API_HAS(sight::g_api, peds_near) || !KEROSENE_API_HAS(sight::g_api, player_pos)) return;
+        if (!sight::core::takeNearSlot()) return;  // another part already ran peds_near this tick: try the next frame
+        g_scanAt = now;
         KeroVec3 pp{};
         if (sight::g_api->player_pos(sight::g_api->context, &pp) != KEROSENE_OK) return;
         g_playerPos = pp;
@@ -375,6 +376,7 @@ void scanStep(double now) {
         g_scanPicked.clear();
         g_scanGuards.clear();
         g_scanDone = false;
+        return;  // 0.2.0 scanfix: the ped_info reads start next frame, not on the peds_near frame itself
     }
     int budget = kScanInfoMax;
     while (budget > 0 && g_scanNext < g_scanN) {
@@ -518,7 +520,7 @@ void tick() {
         g_player = cur;
     }
     KeroPedInfoV1 pinfo{};
-    if (!pedInfoOf(g_player, pinfo)) { if (valid(g_player)) resetTracked(true); return; }
+    if (!core::playerInfo(pinfo)) { if (valid(g_player)) resetTracked(true); return; }  // read once a frame, shared with calm
     if (!pinfo.alive) { resetTracked(true); return; }
     g_playerPos = pinfo.pos;
     g_havePos = true;

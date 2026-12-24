@@ -57,6 +57,14 @@ No setting, menu label or gameplay rule changed.
   on a fast read or when demand restarts. The lights debug line drops the object-pool fields, lamps and last
   key; it keeps the vehicle pool, cars, vehicle read timing, tick timing and player lit/source, and now also
   shows the current vehicle scan interval.
+- Slow-tick fix (scanfix): the host's `peds_near` walks the whole nearby list with several natives per ped and
+  costs several milliseconds; player, pairs and calm were all calling it on the same tick and also spending
+  their first `ped_info` reads on that same tick. Now the three scans sit on staggered 0.5 s grids (pairs 0.17 s,
+  calm 0.33 s behind player), only one part may call `peds_near` per tick, and the `ped_info` reads start the
+  frame after the `peds_near` call. The player's `ped_info` is read once a frame and shared by player and calm
+  (was twice a frame). No detection, threshold, penalty or setting changed. A new breakdown line
+  (`stealthsight: tick N ms: coreBegin=… lights=… player=… pairs=… calm=… coreEnd=… summary=…`) is logged
+  when a tick takes 5 ms or more, at most once per 10 s.
 
 ## 0.1.1 — searches last, peds need a moment to react, no instant re-search
 

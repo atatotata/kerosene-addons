@@ -39,6 +39,10 @@ int      g_subDied = 0, g_subOff = 0;  // subscribe handles, dropped on shutdown
 double   g_summaryAt = 0;       // core::now() of the last 60-second summary line
 double   g_tickMsSum = 0, g_tickMsMax = 0;
 long long g_tickN = 0;
+// 0.2.0 scanfix: section breakdown of a slow tick, at most one line per 10 s (perfNowMs() of the last line).
+constexpr double kSlowTickMs = 5.0;        // host's slow-tick limit
+constexpr double kSlowLogGapMs = 10000.0;  // 10 s between breakdown lines
+double   g_slowBreakAt = -1e9;
 
 bool anyOn() { return g_set.playerOn || g_set.playerLose || g_set.pairsOn || g_set.calmOn; }
 
@@ -80,11 +84,17 @@ void CALLBACK onTick(void*, double) {  // KeroTickFn (matches register_tick)
     g_wasOn = true;
     clampSettings();
     core::begin();
+    const double tCoreBegin = perfNowMs();
     lights::tick();
+    const double tLights = perfNowMs();
     player::tick();
+    const double tPlayer = perfNowMs();
     pairs::tick();
+    const double tPairs = perfNowMs();
     calm::tick();
+    const double tCalm = perfNowMs();
     core::end();
+    const double tCoreEnd = perfNowMs();
     g_statDims = core::dimsActive();  // status row + summary read this counter
     g_statRaysTotal += core::raysThisFrame();
     if (core::raysThisFrame() > g_statRaysMax) g_statRaysMax = core::raysThisFrame();
@@ -110,6 +120,20 @@ void CALLBACK onTick(void*, double) {  // KeroTickFn (matches register_tick)
         g_statRaysTotal = 0; g_statRaysMax = 0; g_statTicks = 0;
     } else if (g_summaryAt == 0) {
         g_summaryAt = now;
+    }
+    // 0.2.0 scanfix: one breakdown line for a tick at or over the host's 5 ms limit, at most once per 10 s.
+    // Stack buffer + logf only (no allocation); the sections sum to `tick` (the whole callback, summary included).
+    const double tTail = perfNowMs();
+    const double totalMs = tTail - t0;
+    if (totalMs >= kSlowTickMs && (t0 - g_slowBreakAt) >= kSlowLogGapMs) {
+        g_slowBreakAt = t0;
+        char brk[320];
+        snprintf(brk, sizeof brk,
+                 "stealthsight: tick %.1f ms: coreBegin=%.1f lights=%.1f player=%.1f pairs=%.1f calm=%.1f coreEnd=%.1f "
+                 "summary=%.1f",
+                 totalMs, tCoreBegin - t0, tLights - tCoreBegin, tPlayer - tLights, tPairs - tPlayer, tCalm - tPairs,
+                 tCoreEnd - tCalm, tTail - tCoreEnd);
+        logf("%s", brk);
     }
 }
 

@@ -156,6 +156,9 @@ uint32_t g_wxPrev = 0, g_wxNext = 0;  // current weather hashes (0 = unknown: fa
 int    g_hour = -1;
 bool   g_night = false;
 H      g_playerCache = KEROSENE_HANDLE_NONE;  // this frame's player ped; fighting() against it is free (P4)
+bool   g_nearUsed = false;                    // this tick's peds_near slot is taken (core::takeNearSlot)
+KeroPedInfoV1 g_pinfo{};                      // this frame's player ped_info (core::playerInfo)
+bool   g_pinfoDone = false, g_pinfoOk = false;
 
 struct WxHash { uint32_t h; float factor; };
 std::vector<WxHash> g_wxHashes;  // precomputed once (C8), never per look
@@ -410,6 +413,9 @@ void begin() {
     g_statLooks = 0;
     // Cached once a frame so fighting() against the player is free (P4); refreshed here, the first thing each frame.
     g_playerCache = playerPed();
+    g_pinfoDone = false;
+    g_pinfoOk = false;
+    g_nearUsed = false;
     refreshWx();
 }
 
@@ -567,6 +573,24 @@ Look look(KeroHandle observer, KeroHandle target) {
 }
 
 bool exists(KeroHandle ped) { return existsNative(ped); }
+
+bool playerInfo(KeroPedInfoV1& out) {
+    if (!g_pinfoDone) {
+        g_pinfoDone = true;
+        g_pinfo = KeroPedInfoV1{};
+        g_pinfo.size = uint32_t(sizeof g_pinfo);
+        g_pinfoOk = sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_info) && sight::valid(g_playerCache) &&
+                    sight::g_api->ped_info(sight::g_api->context, g_playerCache, &g_pinfo) == KEROSENE_OK;
+    }
+    if (g_pinfoOk) out = g_pinfo;
+    return g_pinfoOk;
+}
+
+bool takeNearSlot() {
+    if (g_nearUsed) return false;
+    g_nearUsed = true;
+    return true;
+}
 
 KeroHandle playerPed() {
     Entity e;
