@@ -46,6 +46,25 @@ double qpcMs(long long from, long long to) {
     return static_cast<double>(to - from) * g_qpcInvFreqMs;
 }
 
+// 0.5.13 perf (idle ticks): adds the time since construction to *acc on scope exit, so early returns still count.
+struct MsAcc {
+    long long from;
+    double* acc;
+    explicit MsAcc(double* a) : from(qpcNow()), acc(a) {}
+    ~MsAcc() {
+        if (acc) *acc += qpcMs(from, qpcNow());
+    }
+};
+// 0.5.13 perf (idle ticks): non-war path section totals for the idle slow-tick line (pedwar: tick N ms (idle): ...).
+// drain= is the sum of the five queue drains; offer= and ally= include the law-scan steps timed again in scan=.
+struct IdleTickMs {
+    double pending = 0.0, cars = 0.0, moving = 0.0, aircraft = 0.0, transports = 0.0;
+    double allyQueue = 0.0, allyPoll = 0.0, offer = 0.0, ally = 0.0, scan = 0.0, hunt = 0.0;
+};
+// QPC stamp of the last idle slow-tick line (monotonic, independent of g_live / war time): at most one per 10 s.
+long long g_idlePerfLogAtQpc = 0;
+bool g_idlePerfLogged = false;
+
 constexpr int kMaxFactions = 4;
 constexpr int kAnimalFaction = 4;
 constexpr int kPoliceFaction = 5;  // own side for police cars when no law faction is in the war
@@ -13150,6 +13169,9 @@ constexpr double kAllyCooldownS = 30.0;
 constexpr double kAllyRetargetS = 3.0;
 constexpr double kAllyNoTargetEndS = 8.0;
 constexpr double kAllyOfferHoldS = 4.0;
+// 0.5.13 perf (idle ticks): the idle auto-offer scan takes a peds_near(_wide) snapshot (~5 ms in game); one scan
+// every 10 s instead of 1 Hz caps that idle cost. The active-encounter rescan stays at 1 Hz (allyAssistPass).
+constexpr double kAllyOfferScanEvery = 10.0;
 constexpr double kAllyDriveOffS = 3.0;
 KeroHotkey g_allyHotkey = 0;
 struct AllyTarget { KeroHandle h; KeroVec3 pos; };
@@ -13197,7 +13219,7 @@ KeroVec3 g_allyStartPos{};
 std::vector<AllyTarget> g_allyTargets;
 int g_allyCalls = 0, g_allySpawned = 0, g_allyShort = 0, g_allyLawSeen = 0, g_allyEnds = 0, g_allyEngaged = 0;
 // auto-offer heuristic state
-double g_allyOfferTimer = 0.0, g_allyOfferHold = 0.0, g_allyOfferLogAt = -1e9;
+double g_allyOfferTimer = 0.0, g_allyOfferHold = 0.0, g_allyOfferOkAt = 0.0, g_allyOfferLogAt = -1e9;
 double g_allyHeatPollTimer = 0.0;  // 0.5.13 ABI 1.18 warm-up poll (~2 s) while the toggle is on
 int g_allySpawnInCircle = 0, g_allySpawnOutCircle = 0;  // per encounter: actual spawn positions in / out of the circle
 bool g_allyOffered = false;
@@ -13309,87 +13331,97 @@ bool allyPlayerPos(KeroVec3& at) {
     if (!g_api) return false;
     return g_api->player_pos(g_api->context, &at) == KEROSENE_OK;
 }
-// Scans ambient law peds around centre: not ours, not player/bodyguard. Never adopts them.
-int allyScanLaw(const KeroVec3& centre, std::vector<AllyTarget>& out, float radius = kAllyAssistRadius) {
-    out.clear();
-    if (!g_api || !hasWorld(g_api)) return 0;
-    KeroHandle list[64] = {};
-    const uint32_t cap = 64;
+// 0.5.13 perf (idle ticks): the old allyScanLaw did the one peds_near(_wide) call and then up to 64 ped_info calls
+// in the same tick, which put 5-10 ms on a single idle frame whenever the nearby list was long. The scan is now a
+// job: peds_near(_wide) fills the candidate list once (allyScanBegin), then the per-candidate loop examines at most
+// kAllyScanInfoPerTick candidates per tick (allyScanStep, each at most one ped_info) from allyAssistPass. `out` is
+// only consumed once the scan is complete, so the previous target list stays in use while a new one builds.
+constexpr int kAllyScanCap = 64;
+constexpr int kAllyScanInfoPerTick = 6;
+constexpr int kAllyOfferProbePerTick = 1;  // ped_targets_player checks per tick for the auto-offer heuristic
+struct AllyScan {
+    bool active = false;  // candidate loop still running
+    KeroHandle list[kAllyScanCap] = {};
+    uint32_t count = 0;
+    uint32_t cursor = 0;
+    std::vector<AllyTarget> out;  // law targets found so far (complete when active turns false)
+    void reset() {
+        active = false;
+        count = 0;
+        cursor = 0;
+        for (int i = 0; i < kAllyScanCap; ++i) list[i] = KEROSENE_HANDLE_NONE;
+        out.clear();
+    }
+};
+// Starts a scan: clears the job, then the one peds_near(_wide) call. Returns true when no candidate needs examining
+// (out stays empty and the scan is already complete).
+bool allyScanBegin(AllyScan& s, const KeroVec3& centre, float radius = kAllyAssistRadius) {
+    s.reset();
+    if (!g_api || !hasWorld(g_api)) return true;
+    const uint32_t cap = uint32_t(kAllyScanCap);
     uint32_t n = 0;
     if (KEROSENE_API_HAS(g_api, peds_near_wide) && g_api->peds_near_wide)
-        n = g_api->peds_near_wide(g_api->context, centre, radius, list, cap);
+        n = g_api->peds_near_wide(g_api->context, centre, radius, s.list, cap);
     else
-        n = g_api->peds_near(g_api->context, centre, radius, list, cap);
-    for (uint32_t i = 0; i < n && i < cap; ++i) {
-        const KeroHandle h = list[i];
+        n = g_api->peds_near(g_api->context, centre, radius, s.list, cap);
+    s.count = n < cap ? n : cap;
+    s.cursor = 0;
+    s.active = s.count > 0;
+    return !s.active;
+}
+// Examines at most `budget` candidates (each at most one ped_info). Returns true when the scan is complete.
+bool allyScanStep(AllyScan& s, int budget) {
+    if (!s.active) return true;
+    int examined = 0;
+    while (s.cursor < s.count && examined < budget) {
+        const KeroHandle h = s.list[s.cursor++];
+        ++examined;
         if (!handleValid(h) || isOurPed(h)) continue;
         KeroPedInfoV1 info{};
         info.size = sizeof info;
         if (g_api->ped_info(g_api->context, h, &info) != KEROSENE_OK || !info.alive) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
         if (!isLawPed(info)) continue;
-        out.push_back({h, info.pos});
+        s.out.push_back({h, info.pos});
     }
+    if (s.cursor >= s.count) s.active = false;
+    return !s.active;
+}
+// Scans ambient law peds around centre: not ours, not player/bodyguard. Never adopts them.
+// One-shot form (ally call start only): every candidate is examined in the calling tick.
+int allyScanLaw(const KeroVec3& centre, std::vector<AllyTarget>& out) {
+    out.clear();
+    AllyScan s;
+    if (allyScanBegin(s, centre)) return 0;
+    allyScanStep(s, kAllyScanCap);
+    out.swap(s.out);
     return int(out.size());
 }
 // Auto-offer heuristic (no interior/aiming signal): >=3 law peds, 3 of 4 quadrants occupied, mean distance 8-60 m,
 // at most a quarter of the checked ones already targeting the player (pre-engagement), held 4 s. Offer only, never
 // auto-spawns.
-void allyOfferPass(double dt) {
-    if (!g_allyAutoOffer || g_allyActive || (g_backupEpisode && g_warWantedBackup) || g_truceActive ||
-        (g_warMoving && g_movingRolling) || g_allyNow < g_allyCooldownUntil) {
-        g_allyOfferHold = 0.0;
-        return;
-    }
-    g_allyOfferTimer += dt;
-    if (g_allyOfferTimer < 1.0) return;
-    g_allyOfferTimer = 0.0;
-    if (!g_warActive) {
-        // 0.5.13 review 3: offer runs standalone, so refresh the player handle here at the offer's 1 Hz cadence.
-        KeroHandle ph{};
-        if (findPlayer(&ph)) { g_player = ph; g_havePlayer = true; }
-        else { g_havePlayer = false; g_player = KEROSENE_HANDLE_NONE; }
-    }
-    KeroVec3 pp{};
-    if (!allyPlayerPos(pp) || !g_havePlayer) { g_allyOfferHold = 0.0; return; }
-    std::vector<AllyTarget> law;
-    const int n = allyScanLaw(pp, law);
-    bool ok = n >= 3;
-    if (ok) {
-        int quad = 0;
-        float sum = 0.f, minD = 1e9f, maxD = 0.f;
-        for (const AllyTarget& t : law) {
-            const float dx = t.pos.x - pp.x, dy = t.pos.y - pp.y;
-            const float d = std::sqrt(dx * dx + dy * dy);
-            sum += d;
-            minD = std::min(minD, d);
-            maxD = std::max(maxD, d);
-            quad |= 1 << ((dx < 0 ? 0 : 1) + (dy < 0 ? 0 : 2));
-        }
-        int q = 0;
-        for (int b = 0; b < 4; ++b) if (quad & (1 << b)) ++q;
-        const float mean = n > 0 ? sum / float(n) : 0.f;
-        ok = q >= 3 && mean >= 8.f && mean <= 60.f && maxD <= kAllyAssistRadius && minD >= 4.f;
-        if (ok && KEROSENE_API_HAS(g_api, ped_targets_player)) {
-            int checked = 0, aiming = 0;
-            for (const AllyTarget& t : law) {
-                if (checked >= 6) break;
-                int32_t tp = 0;
-                if (g_api->ped_targets_player(g_api->context, t.h, &tp) == KEROSENE_OK) {
-                    ++checked;
-                    if (tp == 1) ++aiming;
-                }
-            }
-            if (checked > 0 && aiming * 4 > checked) ok = false;
-        }
-    }
+// 0.5.13 perf (idle ticks): the offer evaluation is a three-stage job stepped from allyAssistPass: 0 = waiting for
+// the kAllyOfferScanEvery trigger, 1 = scanning candidates (kAllyScanInfoPerTick per tick), 2 = ped_targets_player
+// checks (kAllyOfferProbePerTick per tick, up to 6 checked).
+AllyScan g_offerScan;
+AllyScan g_activeScan;  // 0.5.13 perf (idle ticks): incremental 1 Hz scan while an ally encounter is active
+int g_offerStage = 0;
+KeroVec3 g_offerPos{};
+int g_offerCursor = 0, g_offerChecked = 0, g_offerAiming = 0;
+void finishAllyOffer(bool ok, int n) {
+    g_offerStage = 0;
+    g_offerScan.reset();
     if (!ok) {
         g_allyOfferHold = 0.0;
+        g_allyOfferOkAt = 0.0;
         g_allyOffered = false;
         return;
     }
     if (g_allyOffered) return;
-    g_allyOfferHold += 1.0;
+    // 0.5.13 perf (idle ticks): the hold is wall time since the first passing scan, not a count of scans, so the
+    // kAllyOfferScanEvery cadence does not stretch the 4 s hold proportionally (same rule, same threshold).
+    if (g_allyOfferOkAt <= 0.0) g_allyOfferOkAt = g_allyNow;
+    g_allyOfferHold = g_allyNow - g_allyOfferOkAt;
     if (g_allyOfferHold >= kAllyOfferHoldS) {
         g_allyOffered = true;
         ++g_allyOffers;
@@ -13399,6 +13431,93 @@ void allyOfferPass(double dt) {
             logf(KEROSENE_LOG_INFO, "ally: offer (law %d within %.0f m, 3+ quadrants, pre-engagement; wanted %d)", n,
                  double(kAllyAssistRadius), g_wantedSnap.wanted);
         }
+    }
+}
+void allyOfferPass(double dt, IdleTickMs* ms) {
+    if (!g_allyAutoOffer || g_allyActive || (g_backupEpisode && g_warWantedBackup) || g_truceActive ||
+        (g_warMoving && g_movingRolling) || g_allyNow < g_allyCooldownUntil) {
+        g_allyOfferHold = 0.0;
+        g_allyOfferOkAt = 0.0;
+        g_offerStage = 0;
+        g_offerScan.reset();
+        return;
+    }
+    if (g_offerStage == 0) {
+        g_allyOfferTimer += dt;
+        if (g_allyOfferTimer < kAllyOfferScanEvery) return;
+        g_allyOfferTimer = 0.0;
+        if (!g_warActive) {
+            // 0.5.13 review 3: offer runs standalone, so refresh the player handle here at the offer's scan cadence.
+            KeroHandle ph{};
+            if (findPlayer(&ph)) { g_player = ph; g_havePlayer = true; }
+            else { g_havePlayer = false; g_player = KEROSENE_HANDLE_NONE; }
+        }
+        KeroVec3 pp{};
+        if (!allyPlayerPos(pp) || !g_havePlayer) { g_allyOfferHold = 0.0; g_allyOfferOkAt = 0.0; return; }
+        g_offerPos = pp;
+        {
+            MsAcc scanMs(ms ? &ms->scan : nullptr);
+            allyScanBegin(g_offerScan, pp);  // one peds_near(_wide); candidates are examined below, 6 per tick
+        }
+        g_offerStage = 1;
+    }
+    if (g_offerStage == 1) {
+        bool done = true;
+        {
+            MsAcc scanMs(ms ? &ms->scan : nullptr);
+            done = allyScanStep(g_offerScan, kAllyScanInfoPerTick);
+        }
+        if (!done) return;
+        const int n = int(g_offerScan.out.size());
+        bool ok = n >= 3;
+        if (ok) {
+            const KeroVec3& pp = g_offerPos;
+            int quad = 0;
+            float sum = 0.f, minD = 1e9f, maxD = 0.f;
+            for (const AllyTarget& t : g_offerScan.out) {
+                const float dx = t.pos.x - pp.x, dy = t.pos.y - pp.y;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                sum += d;
+                minD = std::min(minD, d);
+                maxD = std::max(maxD, d);
+                quad |= 1 << ((dx < 0 ? 0 : 1) + (dy < 0 ? 0 : 2));
+            }
+            int q = 0;
+            for (int b = 0; b < 4; ++b) if (quad & (1 << b)) ++q;
+            const float mean = n > 0 ? sum / float(n) : 0.f;
+            ok = q >= 3 && mean >= 8.f && mean <= 60.f && maxD <= kAllyAssistRadius && minD >= 4.f;
+            if (ok && KEROSENE_API_HAS(g_api, ped_targets_player)) {
+                g_offerStage = 2;
+                g_offerCursor = 0;
+                g_offerChecked = 0;
+                g_offerAiming = 0;
+            } else {
+                finishAllyOffer(ok, n);
+                return;
+            }
+        } else {
+            finishAllyOffer(false, n);
+            return;
+        }
+    }
+    if (g_offerStage == 2) {
+        {
+            MsAcc scanMs(ms ? &ms->scan : nullptr);
+            int probes = 0;
+            while (g_offerCursor < int(g_offerScan.out.size()) && g_offerChecked < 6 &&
+                   probes < kAllyOfferProbePerTick) {
+                const AllyTarget& t = g_offerScan.out[g_offerCursor++];
+                ++probes;
+                int32_t tp = 0;
+                if (g_api->ped_targets_player(g_api->context, t.h, &tp) == KEROSENE_OK) {
+                    ++g_offerChecked;
+                    if (tp == 1) ++g_offerAiming;
+                }
+            }
+        }
+        if (g_offerChecked < 6 && g_offerCursor < int(g_offerScan.out.size())) return;
+        const bool ok = !(g_offerChecked > 0 && g_offerAiming * 4 > g_offerChecked);
+        finishAllyOffer(ok, int(g_offerScan.out.size()));
     }
 }
 void allyPickPlan() {
@@ -13641,8 +13760,10 @@ void endAllyAssist(const char* why) {
     allyDrainSpawnResults(false);
     resetAllyRelations();
     g_allyTargets.clear();
+    g_activeScan.reset();
     g_allyStage = 0;
     g_allyOfferHold = 0.0;
+    g_allyOfferOkAt = 0.0;
     g_allyCooldownUntil = g_allyNow + kAllyCooldownS;
     g_allyFinite = false;
     ++g_allyEnds;
@@ -13773,11 +13894,13 @@ void startAllyAssist(const char* how) {
     g_allyStage = 0;
     g_allyStageTimer = 0.0;
     g_allyScanTimer = 0.0;
+    g_activeScan.reset();
     g_allyRetargetTimer = 0.0;
     g_allyNoTargetSince = 0.0;
     g_allyVehSec = 0.0;
     g_allyOffered = false;
     g_allyOfferHold = 0.0;
+    g_allyOfferOkAt = 0.0;
     ++g_allyCalls;
     applyAllyRelations();
     allyScanLaw(pp, g_allyTargets);
@@ -13795,7 +13918,24 @@ int allyAliveCount() {
         if (f.allyAssist && f.alive && !f.despawned) ++n;
     return n;
 }
-void allyAssistPass(double dt) {
+// 0.5.13 perf (idle ticks): a finished active-encounter scan swaps its law list in and updates law-seen and the
+// no-target end timer (same rules as the old synchronous 1 Hz scan). Returns false when the encounter ended here.
+bool allyActiveScanDone() {
+    g_allyTargets.swap(g_activeScan.out);
+    g_activeScan.reset();
+    if (int(g_allyTargets.size()) > g_allyLawSeen) g_allyLawSeen = int(g_allyTargets.size());
+    if (g_allyTargets.empty()) {
+        if (g_allyNoTargetSince <= 0.0) g_allyNoTargetSince = g_allyNow;
+        else if (g_allyNow - g_allyNoTargetSince >= (g_manhunt ? 45.0 : kAllyNoTargetEndS)) {
+            endAllyAssist("no law targets");
+            return false;
+        }
+    } else {
+        g_allyNoTargetSince = 0.0;
+    }
+    return true;
+}
+void allyAssistPass(double dt, IdleTickMs* ms) {
     if (!g_api || !g_live) return;
     // 0.5.13 ABI 1.18: while the circle toggle is on and Ally assist is enabled, warm the host look with a ~2 s
     // heat_area_get only when wanted/score/heat is positive or an encounter is active (nothing when the toggle is off).
@@ -13815,17 +13955,27 @@ void allyAssistPass(double dt) {
     } else {
         g_allyHeatPollTimer = 0.0;
     }
-    allyDrainSpawnResults(g_allyActive && g_allyAssistEnabled);
+    {
+        MsAcc q(ms ? &ms->allyQueue : nullptr);
+        allyDrainSpawnResults(g_allyActive && g_allyAssistEnabled);
+    }
     // 0.5.13 review 1: standalone (no war) allies are polled here every 0.5 s like tickWar does in a war:
     // alive/pos/hp refresh, deaths, and corpse cleanup. No double polling in a war (tickWar polls).
-    if (!g_warActive) {
-        g_allyPollTimer += dt;
-        if (g_allyPollTimer >= 0.5) { g_allyPollTimer = 0.0; pollFighters(); despawnCorpses(); }
-    } else {
-        g_allyPollTimer = 0.0;
+    {
+        MsAcc p(ms ? &ms->allyPoll : nullptr);
+        if (!g_warActive) {
+            g_allyPollTimer += dt;
+            if (g_allyPollTimer >= 0.5) { g_allyPollTimer = 0.0; pollFighters(); despawnCorpses(); }
+        } else {
+            g_allyPollTimer = 0.0;
+        }
     }
-    if (g_allyAssistEnabled && !g_allyActive) allyOfferPass(dt);  // offer only; inert when disabled
+    if (g_allyAssistEnabled && !g_allyActive) {  // offer only; inert when disabled
+        MsAcc o(ms ? &ms->offer : nullptr);
+        allyOfferPass(dt, ms);
+    }
     if (!g_allyActive) return;
+    MsAcc act(ms ? &ms->ally : nullptr);
     // 0.5.13 review H1: outside a war nothing else refreshes the player handle for the ally pass.
     if (!g_warActive) {
         KeroHandle ph{};
@@ -13855,19 +14005,21 @@ void allyAssistPass(double dt) {
             allySpawnStage(pp);
         }
     }
-    // 1 Hz law target scan around the player.
-    g_allyScanTimer += dt;
-    if (g_allyScanTimer >= 1.0) {
-        g_allyScanTimer = 0.0;
-        // 0.5.13 manhunt: with the toggle on the 1 Hz scan reaches 150 m, and the no-law end waits 45 s so the
-        // hunters can search first (the 180 s timeout and the player-left end stay as they are).
-        allyScanLaw(pp, g_allyTargets, g_manhunt ? kAllyManhuntRadius : kAllyAssistRadius);
-        if (int(g_allyTargets.size()) > g_allyLawSeen) g_allyLawSeen = int(g_allyTargets.size());
-        if (g_allyTargets.empty()) {
-            if (g_allyNoTargetSince <= 0.0) g_allyNoTargetSince = g_allyNow;
-            else if (g_allyNow - g_allyNoTargetSince >= (g_manhunt ? 45.0 : kAllyNoTargetEndS)) { endAllyAssist("no law targets"); return; }
-        } else {
-            g_allyNoTargetSince = 0.0;
+    // 1 Hz law target scan around the player (0.5.13 perf (idle ticks): the candidate loop is spread over ticks,
+    // kAllyScanInfoPerTick candidates per tick; the timer only advances while no scan is running).
+    if (g_activeScan.active) {
+        MsAcc scanMs(ms ? &ms->scan : nullptr);
+        if (allyScanStep(g_activeScan, kAllyScanInfoPerTick) && !allyActiveScanDone()) return;
+    } else {
+        g_allyScanTimer += dt;
+        if (g_allyScanTimer >= 1.0) {
+            g_allyScanTimer = 0.0;
+            MsAcc scanMs(ms ? &ms->scan : nullptr);
+            // 0.5.13 manhunt: with the toggle on the scan reaches 150 m (and the no-law end waits 45 s, see
+            // allyActiveScanDone) so the hunters can search first.
+            if (allyScanBegin(g_activeScan, pp, g_manhunt ? kAllyManhuntRadius : kAllyAssistRadius) &&
+                !allyActiveScanDone())
+                return;
         }
     }
     // ~3 s retarget.
@@ -13949,6 +14101,9 @@ void allyOnShutdown() {
         }
     }
     g_allyTargets.clear();
+    g_activeScan.reset();
+    g_offerStage = 0;
+    g_offerScan.reset();
     // The pedwar_ally side is kept: the addon API has no side-remove call; its relations are reset to NEUTRAL
     // and the side handle is reused on the next call in this session.
 }
@@ -15005,18 +15160,52 @@ int32_t addonInit(const KeroseneApiV1* api) {
     refreshStartLabel();
 
     if (api->register_tick(ctx, [](void*, double dt) {
-            drainPending();
-            drainCars();
-            drainMoving();
-            drainAircraft();
-            drainTransports();
+            // 0.5.13 perf (idle ticks): QPC timing of the non-war path and its sections. When no war runs, the slow-tick
+            // breakdown `pedwar: tick N ms (idle): ...` is logged when the tick took at least 5 ms, at most once per 10 s.
+            const long long tickStart = qpcNow();
+            const bool warThisTick = g_live && g_warActive;
+            IdleTickMs ms;
+            {
+                MsAcc a(&ms.pending);
+                drainPending();
+            }
+            {
+                MsAcc a(&ms.cars);
+                drainCars();
+            }
+            {
+                MsAcc a(&ms.moving);
+                drainMoving();
+            }
+            {
+                MsAcc a(&ms.aircraft);
+                drainAircraft();
+            }
+            {
+                MsAcc a(&ms.transports);
+                drainTransports();
+            }
             // 0.5.13 review H1: the ally-assist clock runs with no war active too, and the pass is called from
             // this outer tick regardless of the war state (no double call: tickWar no longer calls it).
             if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
             if (g_live) g_huntNow += dt;  // 0.5.13 manhunt: one monotonic clock for all hunt timers (standalone + war)
             if (g_warActive && g_live) tickWar(dt);
-            if (g_live) allyAssistPass(dt);
-            if (g_live && !g_warActive) manhuntPass(dt);  // standalone ally hunters (no war tick runs)
+            if (g_live) allyAssistPass(dt, &ms);
+            if (g_live && !g_warActive) {  // standalone ally hunters (no war tick runs)
+                MsAcc h(&ms.hunt);
+                manhuntPass(dt);
+            }
+            if (!warThisTick) {
+                const double idleMs = qpcMs(tickStart, qpcNow());
+                if (idleMs >= 5.0 && (!g_idlePerfLogged || qpcMs(g_idlePerfLogAtQpc, qpcNow()) >= 10000.0)) {
+                    g_idlePerfLogged = true;
+                    g_idlePerfLogAtQpc = qpcNow();
+                    logf(KEROSENE_LOG_INFO,
+                         "tick %.1f ms (idle): drain=%.1f pending=%.1f cars=%.1f moving=%.1f air=%.1f transports=%.1f allyQueue=%.1f allyPoll=%.1f offer=%.1f ally=%.1f scan=%.1f hunt=%.1f",
+                         idleMs, ms.pending + ms.cars + ms.moving + ms.aircraft + ms.transports, ms.pending, ms.cars,
+                         ms.moving, ms.aircraft, ms.transports, ms.allyQueue, ms.allyPoll, ms.offer, ms.ally, ms.scan, ms.hunt);
+                }
+            }
         }, nullptr) != KEROSENE_OK)
         return KEROSENE_ERROR;
 
