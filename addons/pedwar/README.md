@@ -605,6 +605,29 @@ Addons > Ped War
 - The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
   a truce with no deaths for 60 s logs a diagnostic line.
 - Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order (and the seated-uncapped marker is cleared first). Firing from the seat is unverified in game. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints living passengers of live aircraft with seat combat on at end and failed calls. Car, boat and moving-war crews show the same seated-firing symptom in principle (armed the same way without vehicle-combat attributes) but were not changed.
+## Manhunt (0.5.13-dev, build-validated only, not verified in game)
+
+Saved toggle **Manhunt** on the Factions page (default off; off = the old behaviour, no extra orders or logs). On:
+
+- **Police truce**: partner gang fighters actively hunt hostile factions through `areEnemiesEx` (truce police, wanted cops,
+  law war factions, and holdouts where the truce rules already make them hostile) plus the unadopted ambient law
+  handles the 1 Hz truce scan already found (validated with `ped_info`, no extra scan). Gangs still do not fight each
+  other and no relation or holdout rule changes; truce police and law fighters hunt back.
+- **Ally assist**: the 1 Hz law scan widens to 150 m; allies hunt hostile law, and the no-law end waits 45 s (search
+  time) instead of 8 s. The 180 s timeout and the player-left/drove-off ends stay. A police truce still ends an ally
+  encounter at once (unchanged).
+- **Movement**: farther than 40 m a hunter runs (`ped_go_to` 4 m/s), re-issued only when the target moved 8 m or after
+  5 s; within 40 m it switches to `ped_fight` (re-issued at most every 10 s). A hunter stuck (no progress 5 s) gets one
+  `ped_fight` fallback, that target is avoided for 8 s and he re-picks. Hunters are spread with at most 4 per target
+  when more than one target exists. With no target they search varied points inside the truce area + 50 m margin (or
+  within 150 m of the player for allies) every 6 s, in small groups. Never the player, bodyguards, allies or neutral
+  civilians; AA gunners, empty/walking-back fighters, pending arm/resupply, open retaliation windows, pending
+  re-issues, vehicle crews, animals and seated aircrew are left alone by their existing systems.
+- **Limits / cost**: work is sliced (at most 2 war hunters + 1 ally hunter per tick, round robin, one O(n) claim scan
+  per tick while serving). Toggle off, truce end, war stop, ally end and shutdown clear hunt state and normal orders
+  resume immediately.
+- **Logs**: `manhunt: on/off`, every 10 s `manhunt: moving M, fighting F, searching S, stuck K, hunters H, targets T,
+  avg dist D m, orders N`, and a summary line on war stop and ally end.
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
 Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). The pass runs from the addon's outer tick, so it works standalone with no war running and during a war. It is a small
