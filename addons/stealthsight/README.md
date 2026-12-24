@@ -3,7 +3,7 @@
 Stealth Sight is a Kerosene addon for GTA VI (`StealthSight.asi`). It makes peds aim worse when they cannot
 see their target well, can make a ped that loses sight of you stop and search the last place it saw you
 instead of fighting on (experimental), and can make calm peds ignore you when they can hardly see you
-(experimental). At night, an option makes nearby lamps, headlights, being indoors or just having fired
+(experimental). At night, an option makes nearby vehicle headlights, being indoors or just having fired
 count as light.
 
 ## What it does
@@ -40,12 +40,14 @@ changes its look-around step while it can see you.
 ### Lights at night
 
 "Lights at night" (under General, off by default) needs "Weather and night" on. At night, a target's spot
-counts as lit when it is near lamps, near vehicle headlights, indoors, or just after a shot was fired.
+counts as lit when it is near vehicle headlights, indoors, or just after a shot was fired.
 Light only eases the night part of the score toward no night penalty: it never makes a target easier to see
 than in daylight, weather still applies in full, and no penalty is floored, capped or softened. With
-the option off, light changes nothing. It is an estimate: lamp state and headlights are
-assumed to be on, and no game function reads the actual light level. Lamps are recognised by their model,
-so the lamp lists, radii and thresholds (in `src/lamps.cpp` and `src/lights.cpp`) are untested guesses.
+the option off, light changes nothing. Map lamps and streetlights are not scanned, because the game's
+object pool does not contain them in game tests; lights come from vehicle headlights, interiors and
+gunfire flash. It is an estimate: headlights are assumed to be on, and no game function reads the actual
+light level, so the cone, brightness and timing values in `src/lights.cpp` are untested guesses. The light
+scan only runs while a look is being scored, so a session without fights costs nothing.
 
 ### Calm peds
 
@@ -80,9 +82,10 @@ deliberately conservative because ray cost is unmeasured:
 - whether a ped can actually be made to lose you has not been probed yet: lose/search is experimental and
   the reaction probe has not been run. The search timings (reaction time, look-around spots, 6 s cooldown,
   0.5 s poll; named in `src/player.cpp`) are untested guesses too;
-- calm peds and the light estimate have never been probed in the game. For lights, lamp state and
-  headlights are assumed on and no function reads light level; lamp models, radii and thresholds are
-  guesses named in `src/lamps.cpp` and `src/lights.cpp`. The calm peds thresholds and radius are guesses
+- calm peds and the light estimate have never been probed in the game. For lights, headlights are
+  assumed on and no function reads light level; the headlight cone, interior brightness and flash timing
+  are guesses named in `src/lights.cpp` (map lamps are not scanned: the game's object pool held none in
+  game tests). The calm peds thresholds and radius are guesses
   named in `src/calm.cpp`, and the side effect that a calm ped ignoring you also ignores other things
   around it is unmeasured.
 
@@ -95,7 +98,8 @@ deliberately conservative because ray cost is unmeasured:
 - `src/pairs.cpp` — part 2: peds fighting each other.
 - `src/calm.cpp` — part 3: calm peds that notice you less.
 - `src/lights.cpp` — Lights at night: how lit a target's spot is (0 to 1) from nearby light sources.
-- `src/lamps.cpp` — lamp models and where their light reaches, for `src/lights.cpp`.
+- `src/lamps.cpp` — lamp model data, kept for reference but no longer used by `src/lights.cpp` (the game's
+  object pool contained no streetlights in game tests).
 - `src/main.cpp` — addon entry points, menu, settings, tick order.
 - `src/sight.h` — the shared contract between core and its users. Do not edit it casually.
 - `src/native.h`, `src/lamps.h` — shared native guard and lamp interface.

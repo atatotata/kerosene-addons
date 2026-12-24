@@ -32,6 +32,8 @@ constexpr uint64_t kInAnyVeh   = 0xE2DA35F466854298ull;  // IS_PED_IN_ANY_VEHICL
 
 // ---- tuning constants: untested guesses --------------------------------------------------------------------------
 constexpr double kScanGap          = 0.5;   // seconds between scan starts
+constexpr double kScanPhase        = 0.33;  // 0.2.0 scanfix: calm's scan grid sits this far behind player's and
+                                            // pairs': the host's multi-ms peds_near walks never share a tick
 constexpr int    kScanInfoMax      = 2;     // ped_info calls per frame at most for the scan (was 4; a 48-ped scan now
                                             // takes ~0.8 s at 30 Hz, so with more than ~30 peds near the next scan starts
                                             // right after the last one instead of resting until kScanGap)
@@ -101,6 +103,7 @@ KeroHandle snap_[kSnapCap];
 int    snapN_ = 0, snapIdx_ = 0;
 bool   scanning_ = false;
 double nextScanAt_ = 0.0, scanStartAt_ = 0.0;
+bool   phaseSet_ = false;
 ScanPed buildPeds_[kScanPedsCap]; int buildPedN_ = 0;
 Cand    buildCands_[kCandCap];    int buildCandN_ = 0;
 ScanPed peds_[kScanPedsCap];      int pedN_ = 0;
@@ -182,6 +185,7 @@ void clearTracking() {
     candN_ = 0; pedN_ = 0; buildCandN_ = 0; buildPedN_ = 0;
     scanning_ = false;
     nextScanAt_ = 0.0;
+    phaseSet_ = false;
 }
 void clearState() {
     for (int i = 0; i < kHeldCap; ++i) held_[i] = Held{};   // releaseEveryone() already released them
@@ -448,16 +452,19 @@ void finishScan(double t) {
     for (int i = 0; i < candN_; ++i) cands_[i] = next[i];
     scanning_ = false;
     nextScanAt_ = scanStartAt_ + kScanGap;
-    if (nextScanAt_ < t) nextScanAt_ = t;   // spreading overran the interval: rescan right away
+    while (nextScanAt_ < t) nextScanAt_ += kScanGap;   // spreading overran the interval: next grid slot, phase kept
 }
 
 void scanStep(double t, H pl) {
+    if (!phaseSet_) { phaseSet_ = true; nextScanAt_ = t + kScanPhase; }
     if (!scanning_ && t >= nextScanAt_) {
+        if (!core::takeNearSlot()) return;  // player or pairs ran peds_near this tick: try the next frame
         KeroVec3 zero{};   // an all-zero pos means the player (kerosene_addon.h)
         const uint32_t n = g_api->peds_near(g_api->context, zero, clampRadius(), snap_, (uint32_t)kSnapCap);
         snapN_ = n > (uint32_t)kSnapCap ? kSnapCap : int(n);
         snapIdx_ = 0; buildPedN_ = 0; buildCandN_ = 0;
         scanning_ = true; scanStartAt_ = t;
+        return;  // 0.2.0 scanfix: the ped_info reads start next frame, not on the peds_near frame itself
     }
     if (!scanning_) return;
     const int limit = snapN_ < kScanMax ? snapN_ : kScanMax;   // nearest snapshot entries only
@@ -531,7 +538,7 @@ void tick() {
         lastShotAt_ = -1e9; lastWantedAt_ = -1e9;
     }
     KeroPedInfoV1 pinfo{};
-    if (!pedInfoOf(pl, pinfo)) { releaseEveryone(kRelPlayerUnknown, false); clearTracking(); return; }
+    if (!core::playerInfo(pinfo)) { releaseEveryone(kRelPlayerUnknown, false); clearTracking(); return; }  // shared once-a-frame read
     if (!pinfo.alive) { releaseEveryone(kRelPlayerDead, false); clearTracking(); return; }
     if (pinfo.in_vehicle) { releaseEveryone(kRelPlayerVehicle, false); clearTracking(); return; }
 
