@@ -4,6 +4,52 @@ All notable changes to Stat Editor are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own (`0.1.0` is the first).
 
+## [0.3.1] - 2026-12-24
+
+### Fixed
+
+- **Repeated "player ped changed" during normal play (Focus learn cache reset over and over).**
+  In a live session (Kerosene 0.14.5-alpha, 80 minutes) the addon logged `player ped changed; Focus
+  learn cache reset` 18 times during ordinary play, paired with `focus lock: re-applied` (339 times
+  in the session) every ~10 s near the end. Cause: the ped watch compared the whole 16-byte
+  `PLAYER_PED_ID` reference every frame and treated any difference as a new character, so a
+  reference the game had merely refreshed for the same ped dropped the learned Focus meter, the
+  hold level and the at-full state each time. Now the player ped is followed through Kerosene's
+  own `KEROSENE_EVENT_PLAYER_SPAWNED` event (ABI 1.3, `KEROSENE_API_HAS`-gated, subscribed at init
+  and dropped at shutdown) plus a poll of `PLAYER_PED_ID` for older hosts. A change counts only
+  when it is real: the old reference is no longer a live ped (gone, dead or loading) or its body
+  is a different model (`GET_ENTITY_MODEL`); a reference that still points at the live old ped or
+  shares a cell with it is adopted silently without a log line or a reset. The Learn cache reset
+  and the `statedit: player ped changed; Focus learn cache reset` line now appear only on a
+  respawn, model change, character switch, ped swap or load. First sighting at load no longer
+  logs a change.
+- **Focus lock re-applying a saved value the game cannot reach (saved 100.00, game full meter
+  20.00).** `Focus Value` 100 was saved and queued as-is; the apply logged `100.00 -> read back
+  20.00 (full 20.00)` and the lock then refilled the meter every time it drained below the
+  learned full minus the 0.25 tolerance, which is roughly every 10 s in play. Now a Focus target
+  above the character's learned full meter is clamped to that meter: the saved value and the
+  editor row are normalised to the full meter (`item_set_float`, which only stores/saves), one
+  line `statedit: focus value X is above this character's full meter Y; clamped to the full
+  meter` is logged, the read-back of the full meter is accepted as the applied result, and Lock
+  Focus leaves an at-full meter alone instead of re-applying on every drain. Changing the value,
+  switching the lock on, or a real ped change applies it once again. A Focus target below the
+  full meter keeps the old behaviour (lock holds the level reached; value 0 holds the meter empty).
+  Health and Stamina handling, their saved values and the lock rules are unchanged.
+- Focus Value / Lock Focus row descriptions and the README / README.txt / INSTALL.txt notes now
+  describe the clamp, the at-full acceptance and the ped change rule.
+
+### Changed
+
+- Version bumped to 0.3.1; release asset `dist\kerosene-statedit-v0.3.1.zip`. Addon id, name,
+  menu page and every row label are unchanged, so `values.ini` restores as before.
+
+### Notes
+
+- Compiled only (MSVC `/W4`, no warnings); not yet tested in game. The 0.3.1 log line
+  `statedit: player ped changes: Kerosene player spawned event subscribed` (or `... watching the
+  player ped directly (no player spawned event)` on hosts older than addon ABI 1.3) shows which
+  ped watch path is active.
+
 ## [0.3.0] - 2026-12-22
 
 ### Changed
