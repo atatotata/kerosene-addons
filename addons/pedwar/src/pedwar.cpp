@@ -12964,7 +12964,7 @@ int g_allyHeatCircle = 0;  // 0.5.13 ABI 1.18: "Keep allies in the search circle
 constexpr float kAllySpawnJitterMax = 8.f;  // spawnOne jitterRadius 3..8 m around the anchor
 constexpr float kAllySpawnRingMax = 5.f;    // allySpawnJob passes spawnOne maxRadius 5 m around the jittered centre
 constexpr float kAllyCircleMargin = 5.f;    // small margin
-constexpr float kAllyCircleSpread = 18.f;   // full spawn uncertainty: 8 + 5 + 5
+constexpr float kAllyCircleSpread = kAllySpawnJitterMax + kAllySpawnRingMax + kAllyCircleMargin;  // 18 m
 constexpr float kAllyCircleMinDist = 6.f;   // shortest fallback distance from the player when 16 m does not fit
 int g_allyAutoOffer = 0;
 // default off
@@ -12996,7 +12996,7 @@ struct AllySpawnCtx {
     SpawnSide ss;
     int count = 0;
     unsigned gen = 0;
-    // 0.5.13 ABI 1.18: search circle snapshot of this stage (valid only when the circle governed the placement).
+    // 0.5.13 ABI 1.18: search circle snapshot of this stage (valid when the player was inside a readable circle).
     bool areaValid = false;
     float areaCx = 0.f, areaCy = 0.f, areaR = 0.f;
 };
@@ -13310,6 +13310,7 @@ void allySpawnStage(const KeroVec3& pp) {
     sp.y = pp.y + away.y * kAllySpawnDist + away.x * lateral;
     sp.z = pp.z;
     bool areaUsed = false;
+    bool areaKnown = false;  // player inside a readable circle: actual spawn positions are counted, fallback included
     KeroHeatAreaV1 ha{};
     if (g_allyHeatCircle) {
         const char* why = "";
@@ -13322,7 +13323,8 @@ void allySpawnStage(const KeroVec3& pp) {
             if (!inside) why = ha.player_inside != 1 ? "player outside (host)" : "player outside (own 2D check)";
         }
         const char* mode = "none";
-        if (have && inside) {
+        areaKnown = have && inside;
+        if (areaKnown) {
             const float fitR = ha.radius - kAllyCircleSpread;  // radius minus full spawn spread (13 m) minus 5 m margin
             auto fits = [&](float x, float y) {
                 const float dx = x - ha.centre.x, dy = y - ha.centre.y;
@@ -13364,11 +13366,11 @@ void allySpawnStage(const KeroVec3& pp) {
                         mode = "shortened";
                         areaUsed = true;
                     } else {
-                        mode = "fell back (circle too small for the spawn spread)";
+                        why = "no point fits (circle too small for the spawn spread)";
                     }
                 }
             } else {
-                mode = "fell back (circle too small for the spawn spread)";
+                why = "no point fits (circle too small for the spawn spread)";
             }
         }
         // One line per stage: centre, radius, player distance and what happened (kept/rotated/shortened/fallback).
@@ -13392,7 +13394,7 @@ void allySpawnStage(const KeroVec3& pp) {
     c->planIdx = g_allyPlanIdx;
     c->gen = g_allyGen.load();
     c->anchor = sp;  // 0.5.13 ABI 1.18: circle-fitted point when used, else the old away-from-police point
-    c->areaValid = areaUsed;
+    c->areaValid = areaKnown;
     c->areaCx = ha.centre.x;
     c->areaCy = ha.centre.y;
     c->areaR = ha.radius;
@@ -13465,8 +13467,9 @@ void endAllyAssist(const char* why) {
     logf(KEROSENE_LOG_INFO, "ally assist: ended (%s) after %.0f s: calls total %d, this encounter spawned %d (short %d), law seen %d, last engaged %d, allies cleaned %d",
          why ? why : "end", double(g_allyNow - g_allyStartAt), g_allyCalls, g_allySpawned, g_allyShort, g_allyLawSeen,
          g_allyEngaged, int(hs.size()));
-    logf(KEROSENE_LOG_INFO, "ally assist: search-circle spawns inside %d, outside %d (counts of actual positions)",
-         g_allySpawnInCircle, g_allySpawnOutCircle);
+    if (g_allyHeatCircle)
+        logf(KEROSENE_LOG_INFO, "ally assist: search-circle spawns inside %d, outside %d (counts of actual positions)",
+             g_allySpawnInCircle, g_allySpawnOutCircle);
     note("Ped War: ally assist ended.");
 }
 void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid = false, float acx = 0.f, float acy = 0.f, float ar = 0.f);
