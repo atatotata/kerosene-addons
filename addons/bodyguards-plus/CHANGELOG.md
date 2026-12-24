@@ -3,6 +3,40 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.18] - 2026-12-23
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Gun loadouts used weapon IDs that match no weapon.** Nine hashes in the old tables (`0xF802B279`,
+  `0x58A6DAA2`, `0x98FD64C0`, `0x5C8D3FBB`, `0xE1697765`, `0xF83634D3`, `0xBD56DB74`, `0xB6617F6E`,
+  `0x88996B66`) are not weapons in Kerosene's catalog. The 0.1.17 log shows every give of one failing
+  (`items: give ... rc=1`), so Heavy and Stealth landed nothing and Basic/Gunslinger were short a gun, yet
+  the spawn line still said `armed (collection)`. The four sets are now Kerosene's own bodyguard guns:
+  Basic Moreland 850 + Klose K17; Gunslinger Duke Mustang .357 + Hawk & Little .38; Heavy Kozlov KZ-59 +
+  Goodwin Comshot 12 + Fairview Kalinga .50; Stealth Vom Feuer VF5C + Scorpio Nipper .38. If none of a set
+  lands, a fallback pair (Klose K17, Schlamm DW-9) is given instead.
+- **A loadout was added to the model's own guns instead of replacing them.** Gun sets now take the guard's
+  existing firearms off before giving the set (the same `_REMOVE_PED_WEAPONS_OF_TYPE` remove Melee used).
+  A gun that has no body object yet right after spawn cannot be removed then; the 5 s watchdog sees the
+  non-set gun, and the re-arm job strips it and gives the set again in play.
+- **The watchdog only re-armed a guard with nothing at all.** It now queues the re-arm job when a set gun
+  is missing or a non-set gun is still carried; the job gives only what is missing and confirms each give
+  with `HAS_PED_GOT_WEAPON` (up to 45 frames, as Melee already did). The `GIVE_WEAPON_COLLECTION` give is
+  gone: it gives an NPC nothing.
+
+### Changed
+
+- The spawn and re-arm logs say what the guard really carries: `armed Heavy: Kozlov KZ-59, Goodwin Comshot
+  12, Fairview Kalinga .50`, `partly armed: carries ...; missing ...`, `no set gun landed`, `own weapons:
+  carries ...`, and `re-armed <name> <set>: ... (N given, M removed)`. Default guns still on a guard are
+  named in the spawn line.
+- On stock Kerosene without `ped_give_weapon` (no item gives), gun-set guards keep the guns they spawned
+  with and the log says so. Gun loadouts need the World-API fork.
+- Melee gives equip the first confirmed melee item the same way; the log reads `armed melee (N items via
+  kerosene)`.
+
 ## [0.1.17] - 2026-12-22
 
 ### Fixed

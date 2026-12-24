@@ -6,7 +6,7 @@ feature-detected, so no World API is required). Kerosene 0.14.5-alpha+ compatibl
 0.14.5 and the 1.12 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
 the addon API does.
 
-> **Untested pre-release.** This is v0.1.17 and has not been tested in game yet. It may crash, misbehave, or fail to
+> **Untested pre-release.** This is v0.1.18 and has not been tested in game yet. It may crash, misbehave, or fail to
 > spawn guards. Back up your Kerosene and save setup first, keep `mods\ViceHook.log` open, and expect to use the
 > Diagnostics kill switch. Treat it as a preview, not a finished feature.
 
@@ -22,7 +22,7 @@ the addon API does.
 ## Install
 
 1. Make sure stock Kerosene 0.14.5-alpha or later is installed and working.
-2. Unzip `kerosene-bodyguards-plus-v0.1.17.zip` **into the game folder**, so that the files land as:
+2. Unzip `kerosene-bodyguards-plus-v0.1.18.zip` **into the game folder**, so that the files land as:
    - `mods\BodyguardsPlus.asi`
    - (the addon writes its own data under `mods\Kerosene\addons\io.github.atatotata.bodyguardsplus\`)
 3. Start the game. The addon's data folder (`settings.ini`, `state.ini`) is created on first run.
@@ -74,13 +74,16 @@ aimed, follow, hold, bring, dismiss) and links to the detail pages after them.
 - **Climb & Vault (experimental)** - a stuck guard probes one aligned chest-height line of sight (250 ms throttle)
   and either climbs/vaults or runs straight, with drop and water gates, a give-up timer, and a global off switch.
   Default **off**.
-- **Weapons** - `armNow` with collection give, a per-ped `HAS_PED_GOT_WEAPON` verification pass, a melee close-range
-  fix (combat ability 2, range 0), and a 5 s watchdog that only re-arms when the ped holds nothing, so it cannot
-  thrash. On a Kerosene whose `ped_give_weapon` accepts this addon's spawned guards (the World-API fork), newly
-  hired guards also get their melee items (the first equipped) and any gun-set items the collection left missing,
-  given inside the spawn job through Kerosene; see Limits. On a Kerosene whose `ped_give_weapon` accepts spawned
-  guards, any re-arm (watchdog, Weapons change, Diagnostics Arm Now/Rearm) also re-gives missing items on a
-  worker job and logs `re-armed <name> (...)` or `still unarmed after re-arm: <name>` (0.1.13).
+- **Weapons** - each guard is given its loadout through Kerosene's `ped_give_weapon` on a worker job (the melee
+  items, or the set's missing guns; every give is confirmed with `HAS_PED_GOT_WEAPON`), and the model's own
+  firearms are taken off first so a guard carries the set, not the set plus its default gun. 0.1.18: the gun
+  tables now hold real game weapons - Basic Moreland 850 + Klose K17, Gunslinger Duke Mustang .357 + Hawk &
+  Little .38, Heavy Kozlov KZ-59 + Goodwin Comshot 12 + Fairview Kalinga .50, Stealth Vom Feuer VF5C + Scorpio
+  Nipper .38 (if none of a set lands, Klose K17 / Schlamm DW-9 are given instead); the
+  `GIVE_WEAPON_COLLECTION` give is gone because it gives an NPC nothing. A 5 s watchdog queues the worker re-arm
+  job when a set gun is missing or a non-set gun is still carried, and the spawn/re-arm logs say what the
+  guard really carries (`armed Heavy: ...`, `partly armed`, `no set gun landed`); see Limits. A melee
+  close-range fix (combat ability 2, range 0) stays.
 - **Down state** - a living guard observed down (health at or below a quarter of its configured maximum, never above
   100, or ragdolled with at most 100 health) is latched as standing down and gets no tasks, no `clearTasks`, no
   regroup, station, arm, health or strip work: the latch log is `wounded: <name> down (hp N), standing down until
@@ -116,8 +119,8 @@ aimed, follow, hold, bring, dismiss) and links to the detail pages after them.
   in `mods\Kerosene\addons\io.github.atatotata.bodyguardsplus\`.
 - No lab commands. They are core-only; the Diagnostics page replaces them with actions.
 - Spawning uses Kerosene's `spawn_ped` (ABI 1.2) inside a Kerosene `post_job`; ViceHook's `spawnPed` is a
-  defensive fallback for a table without `spawn_ped`. Armament is the weapon-collection give, plus (on a Kerosene
-  whose `ped_give_weapon` accepts spawned guards) item gives inside the spawn job; see the Melee limit below.
+  defensive fallback for a table without `spawn_ped`. Armament is Kerosene's `ped_give_weapon` item give inside
+  the spawn job, plus the worker re-arm job in play; see Limits.
 
 ## Coexistence with the built-in Bodyguards
 
@@ -133,21 +136,22 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
   fork), the Melee setting works: inside the spawn job each hire has every firearm it carries removed (through
   `_REMOVE_PED_WEAPONS_OF_TYPE`, the same native Kerosene's own loadout apply clears guns with) and is then
   given the melee items (the first one equipped; each give is counted only once `HAS_PED_GOT_WEAPON` confirms it,
-  and the log says `armed (collection, N items via kerosene)`), and
-  gun sets get the items a collection give left missing. The addon never calls the per-item async give directly
+  and the log says `armed melee (N items via kerosene)`). Gun
+  sets work the same way (strip the model's firearms, give the set's guns, fallback Klose K17 / Schlamm DW-9
+  if none of the set lands); a gun the spawn-time strip could not take off yet is stripped and the set
+  re-given in play by the re-arm job. The addon never calls the per-item async give directly
   — an incomplete item block built by this addon crashed the game in 0.1.1; it only ever goes through
   Kerosene's `ped_give_weapon`. Because the game's combat pick prefers the best weapon a ped carries, and the
   security models carry a firearm by default, the tick also handles a Melee guard holding something else: it
   re-equips the melee (at most once a second per guard, combat ability 2 / range 0 re-applied) and queues a
   worker job that takes the firearm off the body by its carry class — the remove skips weapons that have no
   object on the body yet, so a gun that survives the spawn-time strip is taken in play instead (the log says
-  so, `melee strip: … removed … (class …)`); the re-equip stays as the fallback. The Melee setting never
-  receives a weapon collection on any path. On stock
-  Kerosene (no such acceptance, or no `ped_give_weapon` field at all) the gives are refused once
-  (`KEROSENE_BAD_HANDLE`) and the addon falls back to the collection, exactly as in 0.1.2: a Melee guard then
+  so, `melee strip: … removed … (class …)`); the re-equip stays as the fallback. No path uses a weapon-collection give. On stock
+  Kerosene (no `ped_give_weapon` field at all) no items are given: a Melee guard
   keeps only a melee weapon it already holds (for example a recruited ped) and otherwise fights with the melee
-  combat style (close range, ability 2) and fists. A guard reclaimed from `state.ini` is never in Kerosene's
-  spawned list, so it always gets the collection only. Verify with `HAS_PED_GOT_WEAPON`; the Diagnostics dump
+  combat style (close range, ability 2) and fists, and a gun-set guard keeps the guns it spawned with. A guard
+  reclaimed from `state.ini` is never in Kerosene's spawned list, so its item gives are refused
+  (`KEROSENE_BAD_HANDLE`) and it keeps what it carries. Verify with `HAS_PED_GOT_WEAPON`; the Diagnostics dump
   shows health but not the loadout.
 - **Mirror My Stealth is experimental and default off.** The crouch signal native (`GET_PED_CROUCH_MOVEMENT`,
   inferred id) and the move-rate override are unverified in game: a crouch native returning 0 always means the
@@ -165,7 +169,7 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 
 ## Troubleshooting
 
-- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.17 ready (Kerosene <ver>, ABI <host major>.<host
+- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.18 ready (Kerosene <ver>, ABI <host major>.<host
   minor>, game <build>)` (stock 0.14.5 hosts run ABI 1.3; the addon itself declares ABI 1.2). If that line is missing,
   the addon did not load: check the ABI, that Kerosene is 0.14.5-alpha or later, and that the `.asi` is directly in
   `mods\`.
@@ -185,8 +189,8 @@ You need Visual Studio with the C++ desktop workload (x64 tools) and the Windows
   external paths are needed.
 - Override with environment variables if you keep your own copies: `KEROSENE_INCLUDE` (a folder containing
   `kerosene_addon.h`) and `VICEHOOK_SDK` (a folder containing `inc\natives.h` and `ViceHook.def` or `ViceHook.lib`).
-- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.17.zip`, prints its SHA-256 and writes
-  `dist\kerosene-bodyguards-plus-v0.1.17.zip.sha256`.
+- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.18.zip`, prints its SHA-256 and writes
+  `dist\kerosene-bodyguards-plus-v0.1.18.zip.sha256`.
 
 The build can run on a clean machine because the SDK headers are vendored. It still needs a real Visual Studio C++
 toolchain; the GitHub-hosted `windows-latest` runner has one, but no CI workflow is shipped with this pre-release.

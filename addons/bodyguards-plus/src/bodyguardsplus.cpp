@@ -693,14 +693,21 @@ void applyStyle(const Entity& e, const Style& st) {
 // ---------------------------------------------------------------------------------------------------------------
 const int kSetCount = 4;
 const char* const kSetLabels[] = {"Basic", "Gunslinger", "Heavy", "Stealth"};
-const char* const kSetCollections[] = {"LOADOUT_CHEAT_BASIC_WEAPONS", "LOADOUT_CHEAT_GUNSLINGER_WEAPONS",
-                                       "LOADOUT_CHEAT_HEAVY_WEAPONS", "LOADOUT_CHEAT_STEALTH_WEAPONS"};
+// 0.1.18: every hash below is a real weapon in Kerosene's 0.14.5-alpha weapon catalog (data weapons.txt).
+// The old tables had nine hashes (0xF802B279, 0x58A6DAA2, 0x98FD64C0, 0x5C8D3FBB, 0xE1697765, 0xF83634D3,
+// 0xBD56DB74, 0xB6617F6E, 0x88996B66) that match no weapon in it: the 0.1.17 logs show every give of one
+// ending rc=1 (KEROSENE_ERROR), so Heavy and Stealth landed nothing and Basic/Gunslinger came up short. The
+// sets are Kerosene's own bodyguard guns (fork src/bodyguards.cpp kLoadouts): first is the gun put in hand
+// when it lands, at most two long guns and one handgun (a body carries 2 long guns, 2 handguns, 1 melee).
 const uint32_t kSetWeapons[4][3] = {
-    {0x5875B5DCu, 0xF802B279u, 0},                          // Klose K17, Pump Action Shotgun
-    {0x58A6DAA2u, 0x98FD64C0u, 0x5C8D3FBBu},                // Klose K17 MCD, Duke Mustang .357, Combat SMG
-    {0xE1697765u, 0xF83634D3u, 0xBD56DB74u},                // KZ-59, Combat Shotgun, Heavy Sniper
-    {0xB6617F6Eu, 0x5C8D3FBBu, 0x88996B66u},                // Automatic Pistol, Combat SMG, Compact Assault Rifle
+    {0xF238661Cu, 0x5875B5DCu, 0},              // Basic: Moreland 850 (pump shotgun), Klose K17
+    {0x63900E61u, 0xB0942FB7u, 0},              // Gunslinger: Duke Mustang .357, Hawk & Little .38
+    {0x5DD5E66Du, 0x8A47693Cu, 0x29EB8AE0u},    // Heavy: Kozlov KZ-59, Goodwin Comshot 12, Fairview Kalinga .50
+    {0xEDDA1BF8u, 0xA0F6D6A7u, 0},              // Stealth: Vom Feuer VF5C, Scorpio Nipper .38
 };
+// Given (in this order) when none of a gun set's guns lands at all, so the guard is not left without a gun.
+const uint32_t kFallbackGuns[] = {0x5875B5DCu, 0x42A2194Au};  // Klose K17, Schlamm DW-9
+const int kFallbackGunCount = int(sizeof kFallbackGuns / sizeof kFallbackGuns[0]);
 struct Melee {
     const char* name;
     uint32_t hash;
@@ -722,6 +729,7 @@ bool isMeleeHash(uint32_t h) {
     return false;
 }
 int gunsHeld(const Entity& p, int set) {
+    if (set < 0 || set >= kSetCount) return 0;
     int n = 0;
     for (int i = 0; i < 3; ++i)
         if (kSetWeapons[set][i] && hasWeapon(p, kSetWeapons[set][i])) ++n;
@@ -739,41 +747,46 @@ bool meleeFighter(const Entity& p) {
 }
 // 0.1.16: hasWeaponForFight moved below kKnownGuns (it needs the known default guns too).
 
-// Melee only: get a firearm out of the guard's hands, so the game's combat weapon pick has nothing to
-// fall back to but the melee. A fresh guard of the security presets carries a firearm in its default
-// inventory, and SET_CURRENT_PED_WEAPON to a melee weapon does not stick against it (0.1.3/0.1.4 field
-// reports: melee guards kept switching back to firearms every few seconds). Worker fiber only (spawnJob
-// and the strip job below), like the item gives: removals may wait while the game takes a weapon away.
+// Take firearms off a guard so a loadout is what it carries, not an addition to the model's default gun.
+// Melee: so the game's combat weapon pick has nothing to fall back to but the melee; a fresh guard of the
+// security presets carries a firearm in its default inventory, and SET_CURRENT_PED_WEAPON to a melee
+// weapon does not stick against it (0.1.3/0.1.4 field reports: melee guards kept switching back to
+// firearms every few seconds). Gun sets (0.1.18): the combat AI picks the best weapon a guard holds, and
+// the model's default guns would otherwise stay alongside the set's (Heavy plus a default Moreland 850 is
+// not Heavy). Worker fiber only (spawnJob and the re-arm job below), like the item gives: removals may
+// wait while the game takes a weapon away.
 //
 // _REMOVE_PED_WEAPONS_OF_TYPE(ped, carry class) takes one carry class off the body per call (3 = long
 // gun, 2 = handgun) - the same native Kerosene's own loadout apply uses to clear a kind (weapons.cpp:241,
 // 387). It removes, it neither drops nor stores, and it skips weapons that have no object on the body
 // (weapons.cpp:241-245), so a just-created guard's default guns may not be removable yet at spawn time:
-// whatever is still held then is taken here in play instead, when it has a body object. Kerosene's
+// whatever is still held then is cleaned up in play instead, when it has a body object. Kerosene's
 // clearKind (:373-405) is the pattern: remove by class, wait for the weapon to leave, give back anything
 // not of the kind being cleared. This addon does not carry Kerosene's full weapon catalog, so "carried"
-// is probed with HAS_PED_GOT_WEAPON over the set tables, the known default guns below, the melee items,
-// and any hash seen held before; the class of a hash comes from the small table below (a hash not in it
-// is tried as class 3, then class 2, as Kerosene's loader does for unclassified weapons).
+// is probed with HAS_PED_GOT_WEAPON over the known guns table below (every loadout gun, the fallback guns
+// and the default guns seen on fresh guards), the melee items, and the set tables; the class of a hash
+// comes from the same table (a hash not in it is tried as class 3, then class 2, as Kerosene's loader does
+// for unclassified weapons).
 struct KnownGun {
     uint32_t hash;
     int cls;  // 3 long gun, 2 handgun
+    const char* name;
 };
 const KnownGun kKnownGuns[] = {
-    {0x5875B5DCu, 2},  // Klose K17 (Basic / Gunslinger collection)
-    {0xF802B279u, 3},  // Pump Action Shotgun (Basic)
-    {0x58A6DAA2u, 2},  // Klose K17 MCD (Gunslinger)
-    {0x98FD64C0u, 2},  // Duke Mustang .357 (Gunslinger)
-    {0x5C8D3FBBu, 3},  // Combat SMG (Gunslinger / Stealth)
-    {0xE1697765u, 3},  // KZ-59 (Heavy)
-    {0xF83634D3u, 3},  // Combat Shotgun (Heavy)
-    {0xBD56DB74u, 3},  // Heavy Sniper (Heavy)
-    {0xB6617F6Eu, 2},  // Automatic Pistol (Stealth)
-    {0x88996B66u, 3},  // Compact Assault Rifle (Stealth)
+    // Loadout guns (kSetWeapons) and fallback guns:
+    {0x5875B5DCu, 2, "Klose K17"},
+    {0xF238661Cu, 3, "Moreland 850"},
+    {0x63900E61u, 2, "Duke Mustang .357"},
+    {0xB0942FB7u, 2, "Hawk & Little .38"},
+    {0x5DD5E66Du, 3, "Kozlov KZ-59"},
+    {0x8A47693Cu, 3, "Goodwin Comshot 12"},
+    {0x29EB8AE0u, 2, "Fairview Kalinga .50"},
+    {0xEDDA1BF8u, 3, "Vom Feuer VF5C"},
+    {0xA0F6D6A7u, 2, "Scorpio Nipper .38"},
+    {0x42A2194Au, 3, "Schlamm DW-9"},
     // Default-inventory guns seen on fresh security guards in 0.1.4 field tests (class by weapon kind):
-    {0xF238661Cu, 3},  // Moreland 850 (shotgun)
-    {0x298D4E30u, 3},  // Duke 556 (rifle)
-    {0x7F0243FEu, 2},  // Pistol (Story Version)
+    {0x298D4E30u, 3, "Duke 556"},
+    {0x7F0243FEu, 2, "Pistol (Story Version)"},
 };
 const int kKnownGunCount = int(sizeof kKnownGuns / sizeof kKnownGuns[0]);
 
@@ -782,10 +795,12 @@ bool isRagdoll(const Entity& p);  // defined below; guardDownNow (below, near st
 int knownGunClass(uint32_t h) {
     for (int i = 0; i < kKnownGunCount; ++i)
         if (kKnownGuns[i].hash == h) return kKnownGuns[i].cls;
-    for (int s = 0; s < kSetCount; ++s)
-        for (int i = 0; i < 3; ++i)
-            if (kSetWeapons[s][i] == h) return 0;  // a collection gun: class unknown to us, probe below
-    return 0;
+    return 0;  // not in the table: the stripper tries class 3, then class 2
+}
+const char* weaponLabel(uint32_t h) {
+    for (int i = 0; i < kKnownGunCount; ++i)
+        if (kKnownGuns[i].hash == h) return kKnownGuns[i].name;
+    return "";
 }
 
 int weaponSet();  // defined just below the helpers; the strip runs only for the Melee setting
@@ -841,12 +856,13 @@ CarriedProbe probeCarried(const Entity& p) {
     return c;
 }
 
-// Spawn-time strip (worker fiber, inside spawnJob): remove each probed gun by its class, repeat while a
-// class still holds one, and give back any melee the remove also took (via ped_give_weapon, never a raw
-// give). Logs how many went and what stayed; a gun that never leaves usually has no body object yet, the
-// log says so and the on-demand strip takes it in play. Returns the number of guns removed.
+// Strip firearms off a guard (worker fiber: spawnJob and armJob): remove each probed gun by its class,
+// repeat while a class still holds one, and give back any melee the remove also took (via ped_give_weapon,
+// never a raw give). Returns the number of guns removed. Callers only call it when item gives work
+// (canGiveItems): the set's guns are given back right after. A gun that never leaves usually has no body
+// object yet; the spawn log says so and armJob strips it in play.
 int removeFirearmsViaKerosene(const Entity& p) {
-    if (weaponSet() != kWeaponMelee || !alive(p) || gd::off(N_REMOVE_WEAPONS_OF_TYPE)) return 0;
+    if (!alive(p) || gd::off(N_REMOVE_WEAPONS_OF_TYPE)) return 0;
     const CarriedProbe baseline = probeCarried(p);  // melee held before the strip, for the give-back below
     int removed = 0;
     for (int cls = 3; cls >= 2; --cls) {
@@ -894,11 +910,11 @@ bool g_itemsRefused = false;  // a BAD_HANDLE told us this Kerosene will not giv
 
 // Give one weapon through Kerosene's ped_give_weapon. Worker fiber only; the caller re-checks g_api after
 // any WAIT before calling this. Returns true when the give landed (KEROSENE_OK, so HAS_PED_GOT_WEAPON holds).
-// On KEROSENE_BAD_HANDLE it latches g_itemsRefused and logs once, so every later guard takes the collection
-// path without a call; on stock Kerosene (no ped_give_weapon field) it returns false without trying.
+// On KEROSENE_BAD_HANDLE it latches g_itemsRefused and logs once, so every later give is skipped without a
+// call; on stock Kerosene (no ped_give_weapon field) it returns false without trying.
 bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equip) {
     // KEROSENE_HANDLE_NONE marks the fork World-API header; stock Kerosene 0.14.5-alpha's header has no
-    // ped_give_weapon or KeroHandle, so a build against the stock header compiles this to the collection-only path.
+    // ped_give_weapon or KeroHandle, so a build against the stock header compiles this to a no-give path.
 #ifdef KEROSENE_HANDLE_NONE
     if (g_itemsRefused || !g_api || !KEROSENE_API_HAS(g_api, ped_give_weapon) || !hash || !p.valid()) return false;
     const KeroHandle h{p.a, p.b};
@@ -906,9 +922,9 @@ bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equi
     if (rc == KEROSENE_OK) return true;
     if (rc == KEROSENE_BAD_HANDLE) {
         g_itemsRefused = true;
-        klog(1, "items: this Kerosene refuses item gives for spawned guards; collection only");
+        klog(1, "items: this Kerosene refuses item gives for spawned guards; loadouts cannot be given");
     } else if (rc != KEROSENE_NOT_ACTIVE && rc != KEROSENE_WRONG_FIBER) {
-        klog(1, "items: give %08X rc=%d", unsigned(hash), int(rc));
+        klog(1, "items: give %s %08X rc=%d", weaponLabel(hash), unsigned(hash), int(rc));
     }
     return false;
 #else
@@ -916,7 +932,7 @@ bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equi
     static bool logged = false;  // once: say the build's header has no ped_give_weapon, so "no items" is visible
     if (!logged) {
         logged = true;
-        klog(1, "items: this Kerosene header has no ped_give_weapon (World API); item gives are collection-only");
+        klog(1, "items: this Kerosene header has no ped_give_weapon (World API); loadout items cannot be given");
     }
     return false;
 #endif
@@ -928,18 +944,74 @@ int weaponSet() {
     return g_weapon;
 }
 
-// Collection gives only (see the note above). Never waits.
+// Whether item gives can work on this host: the fork World API's ped_give_weapon (KEROSENE_HANDLE_NONE marks
+// that header), not refused for good (g_itemsRefused) and a live API. On stock Kerosene without it, gun
+// loadouts cannot be applied and the addon leaves each guard the guns it spawned with.
+bool canGiveItems() {
+#ifdef KEROSENE_HANDLE_NONE
+    return !g_itemsRefused && g_api && KEROSENE_API_HAS(g_api, ped_give_weapon);
+#else
+    return false;
+#endif
+}
+
+int setSize(int set) {
+    int n = 0;
+    if (set >= 0 && set < kSetCount)
+        for (int i = 0; i < 3; ++i)
+            if (kSetWeapons[set][i]) ++n;
+    return n;
+}
+bool inSetGuns(int set, uint32_t h) {
+    if (h && set >= 0 && set < kSetCount)
+        for (int i = 0; i < 3; ++i)
+            if (kSetWeapons[set][i] == h) return true;
+    return false;
+}
+bool inFallbackGuns(uint32_t h) {
+    for (int i = 0; i < kFallbackGunCount; ++i)
+        if (kFallbackGuns[i] == h) return true;
+    return false;
+}
+// Every gun of the set is carried.
+bool setComplete(const Entity& p, int set) { return set >= 0 && set < kSetCount && gunsHeld(p, set) == setSize(set); }
+// A gun that belongs neither to the guard's set nor to the fallback pair: the model's own default guns.
+bool isForeignGun(int set, uint32_t h) { return !inSetGuns(set, h) && !inFallbackGuns(h); }
+bool hasForeignGun(const Entity& p, int set) {
+    const CarriedProbe c = probeCarried(p);
+    for (uint32_t h : c.guns)
+        if (isForeignGun(set, h)) return true;
+    return false;
+}
+uint32_t firstCarriedSetGun(const Entity& p, int set) {
+    if (set < 0 || set >= kSetCount) return 0;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t h = kSetWeapons[set][i];
+        if (h && hasWeapon(p, h)) return h;
+    }
+    return 0;
+}
+// "Moreland 850, Klose K17"; "none" when empty. Names come from the known guns table.
+string gunNames(const vector<uint32_t>& guns) {
+    string s;
+    for (uint32_t h : guns) {
+        const char* nm = weaponLabel(h);
+        s += fmt("%s%s", s.empty() ? "" : ", ", nm[0] ? nm : "unknown gun");
+    }
+    return s.empty() ? "none" : s;
+}
+
+// Tick-safe arming pass. Never waits and never gives items (item gives are worker-fiber only: see
+// giveItemViaKerosene). A gun set puts the first set gun the guard carries in hand; while the re-arm job is
+// still giving them, or the model's own default gun is all it has, that gun is equipped so it can fight.
+// 0.1.18: the GIVE_WEAPON_COLLECTION give is gone - it gives an NPC nothing (Kerosene's own loadout code and
+// the 0.1.17 logs: "armed (collection)" guards holding no set gun).
 void armNow(Entity p) {
     if (!alive(p)) return;
     const int set = weaponSet();
     if (set == kWeaponNone) {
-        if (!hasWeaponForFight(p)) {
-            // Own Weapons with nothing held: fall back to the default set so a fresh guard is not unarmed.
-            ncallv(N_GIVE_COLLECTION, "GIVE_WEAPON_COLLECTION", p, joaat(kSetCollections[kDefaultWeaponSet]),
-                   joaat("loadout"));
-            const uint32_t pick = kSetWeapons[kDefaultWeaponSet][0];
-            if (pick) setCurrentWeapon(p, pick);
-        } else if (heldWeapon(p) == 0) {
+        if (!hasWeaponForFight(p)) return;  // nothing held: armJob gives the default set
+        if (heldWeapon(p) == 0) {
             // 0.1.16: armed on paper (a carried firearm) but nothing in hand: equip what it carries.
             const uint32_t pick = carriedFirearmHash(p);
             if (pick) setCurrentWeapon(p, pick);
@@ -947,8 +1019,8 @@ void armNow(Entity p) {
         return;
     }
     if (set == kWeaponMelee) {
-        // Item gives happen in spawnJob (worker fiber); here, on whichever fiber: a guard that already
-        // holds a melee weapon keeps it. Otherwise the melee combat style below is all it gets (fists).
+        // Item gives happen in spawnJob/armJob (worker fiber); here, on whichever fiber: a guard that
+        // already holds a melee weapon keeps it. Otherwise the melee combat style below is all it gets.
         uint32_t pick = 0;
         if (hasWeapon(p, kMelee[0].hash)) pick = kMelee[0].hash;
         else if (hasWeapon(p, kMelee[1].hash)) pick = kMelee[1].hash;
@@ -960,59 +1032,49 @@ void armNow(Entity p) {
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 0);
         return;
     }
-    ncallv(N_GIVE_COLLECTION, "GIVE_WEAPON_COLLECTION", p, joaat(kSetCollections[set]), joaat("loadout"));
-    if (gunsHeld(p, set) > 0) {
-        setCurrentWeapon(p, kSetWeapons[set][0]);
+    uint32_t pick = firstCarriedSetGun(p, set);
+    if (!pick) pick = carriedFirearmHash(p);
+    if (pick) {
+        setCurrentWeapon(p, pick);
         ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
-    } else if (heldWeapon(p) == 0) {
-        // 0.1.16: the collection gave nothing this guard can use, but it may carry a default-inventory
-        // firearm from spawn (kKnownGuns, e.g. Pistol Story Version). Equip that so it can fight.
-        const uint32_t pick = carriedFirearmHash(p);
-        if (pick) {
-            setCurrentWeapon(p, pick);
-            ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
-            ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
-        }
     }
 }
 
-// The item half of arming, worker fiber only (spawnJob, and the re-arm job in armJob): the melee items for
-// the Melee setting (all missing ones, the first equipped), or the kSetWeapons a collection give left missing
-// for a gun set, through Kerosene's ped_give_weapon. setOverride >= 0 forces the set (the re-arm job uses
-// kDefaultWeaponSet for Own Weapons when the default collection gave nothing); -1 = weaponSet(). Returns how
-// many gives landed. Each give waits, so this runs inside a worker job; g_api is re-checked before every call
-// (a WAIT inside a give can land after shutdown cleared it).
+// Worker fiber only: give one weapon and wait (up to 45 frames) for HAS_PED_GOT_WEAPON to confirm it. The
+// give is async (Kerosene waits on the game's task, the item still has to land in the inventory): the 0.1.15
+// Melee lesson, applied to every loadout gun in 0.1.18. Re-checks g_api/alive/standDown after every WAIT.
+bool giveLand(const Entity& p, uint32_t hash, int32_t ammo) {
+    if (!giveItemViaKerosene(p, hash, ammo, false)) return false;
+    if (hasWeapon(p, hash)) return true;
+    for (int f = 0; f < 45; ++f) {
+        WAIT(0);
+        if (!g_api || !alive(p) || guardStandDown(p)) return false;
+        if (hasWeapon(p, hash)) return true;
+    }
+    return false;
+}
+
+// The item half of arming, worker fiber only (spawnJob, and the re-arm job in armJob): every missing item
+// of the chosen loadout through Kerosene's ped_give_weapon, then the first carried one is equipped. Melee:
+// the kMelee items. Gun set: each missing gun of kSetWeapons[set]; if none of the set ended up held, the
+// fallback guns kFallbackGuns. setOverride >= 0 forces the set (armJob uses kDefaultWeaponSet for Own
+// Weapons when the guard has no gun at all); -1 = weaponSet(). Returns how many gives landed. g_api is
+// re-checked before every call (a WAIT inside a give can land after shutdown cleared it).
 int armItemsViaKerosene(const Entity& p, int setOverride = -1) {
 #ifdef KEROSENE_HANDLE_NONE
     if (g_itemsRefused || !g_api || !KEROSENE_API_HAS(g_api, ped_give_weapon) || !alive(p)) return 0;
     const int set = setOverride >= 0 ? setOverride : weaponSet();
     int given = 0;
     if (set == kWeaponMelee) {
-        bool equipped = false;
         for (int i = 0; i < kMeleeCount; ++i) {
-            if (!g_api) break;
+            if (!g_api || g_itemsRefused) break;
             const uint32_t hash = kMelee[i].hash;
             if (!hash || hasWeapon(p, hash)) continue;
-            if (giveItemViaKerosene(p, hash, 1, i == 0)) {
-                // 0.1.15: the give is async (Kerosene waits on the game's task, the item still needs to land in
-                // the inventory). Do not count it until HAS_PED_GOT_WEAPON confirms it; poll during the same
-                // 45-frame window the gun-strip wait uses, re-checking g_api/alive/standDown every frame.
-                bool landed = false;
-                for (int f = 0; f < 45 && !landed; ++f) {
-                    WAIT(0);
-                    if (!g_api || !alive(p) || guardStandDown(p)) break;
-                    if (hasWeapon(p, hash)) landed = true;
-                }
-                if (landed) {
-                    ++given;
-                    if (i == 0) equipped = true;
-                }
-                if (!g_api || !alive(p) || guardStandDown(p)) break;
-            }
-            if (g_itemsRefused) break;
+            if (giveLand(p, hash, 1)) ++given;
+            if (!g_api || !alive(p) || guardStandDown(p)) break;
         }
-        if (!equipped && g_api && alive(p)) {  // first item was held or its give failed: equip the first confirmed held one
+        if (g_api && alive(p) && !guardStandDown(p)) {
             for (int i = 0; i < kMeleeCount; ++i)
                 if (hasWeapon(p, kMelee[i].hash)) {
                     setCurrentWeapon(p, kMelee[i].hash);
@@ -1023,11 +1085,25 @@ int armItemsViaKerosene(const Entity& p, int setOverride = -1) {
     }
     if (set == kWeaponNone || set < 0 || set >= kSetCount) return 0;
     for (int i = 0; i < 3; ++i) {
-        if (!g_api) break;
+        if (!g_api || g_itemsRefused) break;
         const uint32_t hash = kSetWeapons[set][i];
         if (!hash || hasWeapon(p, hash)) continue;
-        if (giveItemViaKerosene(p, hash, 250, i == 0)) ++given;
-        if (g_itemsRefused) break;
+        if (giveLand(p, hash, 250)) ++given;
+        if (!g_api || !alive(p) || guardStandDown(p)) break;
+    }
+    if (g_api && alive(p) && !guardStandDown(p) && !g_itemsRefused && gunsHeld(p, set) == 0) {
+        for (int i = 0; i < kFallbackGunCount; ++i) {
+            const uint32_t hash = kFallbackGuns[i];
+            if (!hash || hasWeapon(p, hash)) continue;
+            if (giveLand(p, hash, 250)) ++given;
+            if (!g_api || !alive(p) || guardStandDown(p)) break;
+        }
+    }
+    if (g_api && alive(p) && !guardStandDown(p)) {
+        uint32_t pick = firstCarriedSetGun(p, set);
+        for (int i = 0; i < kFallbackGunCount && !pick; ++i)
+            if (hasWeapon(p, kFallbackGuns[i])) pick = kFallbackGuns[i];
+        if (pick) setCurrentWeapon(p, pick);
     }
     return given;
 #else
@@ -2536,17 +2612,20 @@ void regroup() {
             g.climbApplyAt = g_now;
         }
         if (g_now - g.armAt > 5.0) {
+            // 0.1.18: the watchdog checks the chosen loadout and queues the worker re-arm job (armJob), which
+            // repairs it through Kerosene's item give; the tick side gives and strips nothing. Melee: no melee
+            // item held. Gun set: a set gun missing, or a gun that is not part of the set still carried (the
+            // model's default gun that could not be taken off at spawn). No item gives on this host: only a
+            // guard with nothing to fight with. Own Weapons is left to the pursuit-time re-arm.
             const int set = weaponSet();
-            if (set != kWeaponNone) {
-                const int held = meleeFighter(g.ped) ? meleeHeld(g.ped) : gunsHeld(g.ped, set);
-                if (held == 0) {
-                    // 0.1.15: Melee with nothing held: the tick-side armNow can only re-equip an item that is
-                    // already there, so it can never repair missing items. Queue the worker re-arm job (which
-                    // re-gives through Kerosene) instead. Gun sets keep the collection give on the tick.
-                    if (set == kWeaponMelee) armAllAsync("watchdog");
-                    else armNow(g.ped);
-                    g.armAt = g_now;
-                }
+            bool missing = false;
+            if (set == kWeaponMelee) missing = meleeHeld(g.ped) == 0;
+            else if (set >= 0 && set < kSetCount)
+                missing = canGiveItems() ? (!setComplete(g.ped, set) || hasForeignGun(g.ped, set))
+                                         : !hasWeaponForFight(g.ped);
+            if (missing) {
+                armAllAsync("watchdog");
+                g.armAt = g_now;
             }
         }
         // Melee hold (tick): the combat AI re-decides the held weapon every regroup, and a firearm it still
@@ -3549,22 +3628,25 @@ void spawnJob(void* user) {
         g.ped = ped;
         g.name = fmt("%s %d", pr.label, int(g_guards.size()) + 1);
         enlist(ped, true);
-        // Items through Kerosene's ped_give_weapon (worker fiber here, inside this post_job): melee items
-        // for the Melee setting (first equipped), or the collection's missing guns. With the Melee setting,
-        // take every firearm off the guard first, while it is still in this job and before the tick can give
-        // it anything: the combat AI picks the best weapon it holds, so a melee it merely carries loses to a
-        // gun it also carries (0.1.3). None of this may run on the tick; arming elsewhere stays off. The gives
-        // and the removes wait, so re-check g_api after each of them.
+        // Items through Kerosene's ped_give_weapon (worker fiber here, inside this post_job): the chosen
+        // loadout's missing items. For Melee and for a gun set the guard's own firearms are taken off first
+        // (0.1.18: gun sets too, so the loadout is what it carries, not an addition to the model's default
+        // guns): the combat AI picks the best weapon it holds, so a melee loses to a gun it also carries
+        // (0.1.3), and Heavy plus a default Moreland 850 is not Heavy. A gun that cannot be removed yet at spawn
+        // (no body object yet, weapons.cpp:241-245) is cleaned up in play by the re-arm job (armJob). None of
+        // this may run on the tick. The gives and the removes wait, so re-check g_api after each of them.
+        const int set = weaponSet();
+        const bool gunSet = set >= 0 && set < kSetCount;
         int stripped = 0;
-        if (weaponSet() == kWeaponMelee) stripped = removeFirearmsViaKerosene(ped);
+        if (canGiveItems() && (set == kWeaponMelee || gunSet)) stripped = removeFirearmsViaKerosene(ped);
         if (!g_api) break;  // shut down during the remove: stop without touching g_api again
         const int given = armItemsViaKerosene(ped);
         if (!g_api) break;  // shut down during the give: stop without touching g_api again
-        if (weaponSet() == kWeaponMelee) {
+        const CarriedProbe left = probeCarried(ped);
+        if (set == kWeaponMelee) {
             // What is still carried decides the log line: a gun that survived the spawn-time strip usually
             // has no body object yet, so the remove skipped it (weapons.cpp:241-245). Say so rather than
-            // loop; the on-demand strip takes it in play once it is held.
-            const CarriedProbe left = probeCarried(ped);
+            // loop; the re-arm job takes it in play once it is held.
             if (stripped > 0 && left.guns.empty())
                 klog(0, "spawn %d/%d: firearms removed %d (kept: %zu melee)", i + 1, n, stripped, left.melee.size());
             else if (stripped > 0)
@@ -3574,10 +3656,33 @@ void spawnJob(void* user) {
                 klog(0, "spawn %d/%d: firearms none removed, %zu still carried (no body object yet?)",
                      i + 1, n, left.guns.size());
             else klog(0, "spawn %d/%d: firearms none found", i + 1, n);
+            if (given > 0) klog(0, "spawn %d/%d: armed melee (%d items via kerosene)", i + 1, n, given);
+            else if (left.melee.empty()) klog(1, "spawn %d/%d: NO WEAPON after item gives (set melee)", i + 1, n);
+        } else if (gunSet) {
+            // 0.1.18: say what the guard really carries now (0.1.17 logged "armed (collection)" even when no
+            // set gun had landed); default guns still on it are named and left to armJob to clean up.
+            vector<uint32_t> have, missing, extras;
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t h = kSetWeapons[set][k];
+                if (!h) continue;
+                if (hasWeapon(ped, h)) have.push_back(h);
+                else missing.push_back(h);
+            }
+            for (uint32_t h : left.guns)
+                if (isForeignGun(set, h)) extras.push_back(h);
+            const string extraTxt =
+                extras.empty() ? string() : fmt("; still carries %s (cleaned up in play)", gunNames(extras).c_str());
+            if (missing.empty())
+                klog(0, "spawn %d/%d: armed %s: %s%s", i + 1, n, kSetLabels[set], gunNames(have).c_str(), extraTxt.c_str());
+            else if (!have.empty())
+                klog(1, "spawn %d/%d: %s partly armed: carries %s; missing %s%s", i + 1, n, kSetLabels[set],
+                     gunNames(have).c_str(), gunNames(missing).c_str(), extraTxt.c_str());
+            else
+                klog(1, "spawn %d/%d: %s: no set gun landed (given %d); carries %s%s", i + 1, n, kSetLabels[set], given,
+                     gunNames(left.guns).c_str(), extraTxt.c_str());
+        } else {
+            klog(0, "spawn %d/%d: own weapons: carries %s", i + 1, n, gunNames(left.guns).c_str());
         }
-        if (given > 0) klog(0, "spawn %d/%d: armed (collection, %d items via kerosene)", i + 1, n, given);
-        else if (weaponSet() == kWeaponMelee) klog(1, "spawn %d/%d: NO WEAPON after item gives (set melee)", i + 1, n);
-        else klog(0, "spawn %d/%d: armed (collection)", i + 1, n);
         if (veh.valid() && g_ride) seat(g, veh);
         g_guards.push_back(g);
         ++made;
@@ -3632,50 +3737,71 @@ void armJob(void*) {
         if (!g_api) break;
         if (!isPed(e) || !alive(e) || guardStandDown(e)) continue;
         const int set = weaponSet();
-        if (hasWeaponForFight(e)) {
-            // Armed: only the collection give / equip / style pass, as before.
-            armNow(e);
-            continue;
-        }
-        // Unarmed: repair it. Item gives wait, so this is the worker fiber. Melee re-gives every missing
-        // melee item (armItemsViaKerosene equips the first/Machete); gun sets give the collection via
-        // armNow first, then the missing guns via the item fallback; Own Weapons uses armNow's default-set
-        // collection fallback and, if that gave nothing, the item fallback for the default set.
-        int given = 0;
+        int given = 0, stripped = 0;
         if (set == kWeaponMelee) {
+            // Melee: re-give every missing item (armItemsViaKerosene equips the first held one), then re-equip.
             given = armItemsViaKerosene(e);
             if (!g_api || !alive(e) || guardStandDown(e)) continue;
             armNow(e);
         } else if (set == kWeaponNone) {
-            armNow(e);
-            if (!g_api || !alive(e) || guardStandDown(e)) continue;
-            if (gunsHeld(e, kDefaultWeaponSet) == 0) {
+            // Own Weapons: keep what it carries; only when it has nothing to fight with, give the default
+            // set's items so it is not left empty-handed.
+            if (!hasWeaponForFight(e)) {
                 given = armItemsViaKerosene(e, kDefaultWeaponSet);
                 if (!g_api || !alive(e) || guardStandDown(e)) continue;
-                armNow(e);
             }
-        } else {
             armNow(e);
-            if (!g_api || !alive(e) || guardStandDown(e)) continue;
-            given = armItemsViaKerosene(e);
-            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+        } else if (set >= 0 && set < kSetCount) {
+            // Gun set (0.1.18): top up the missing guns of the set through the item give; if the guard still
+            // carries a gun that is not its set's (a default gun the spawn-time strip could not take off),
+            // take the firearms off and give the set again. A loadout is what it carries, not an addition.
+            if (canGiveItems()) {
+                if (hasForeignGun(e, set)) {
+                    stripped = removeFirearmsViaKerosene(e);
+                    if (!g_api || !alive(e) || guardStandDown(e)) continue;
+                }
+                given = armItemsViaKerosene(e);
+                if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            }
             armNow(e);
         }
         if (!g_api || !alive(e) || guardStandDown(e)) continue;  // dead/down mid-job: no log
         Guard* g = guardOf(e);
         if (!g) continue;
-        // 0.1.15: re-read what is actually in hand / carried before declaring anything. The worker job has
-        // already settled the gives (armItemsViaKerosene waits for HAS_PED_GOT_WEAPON on Melee); these direct
-        // reads tell "items absent" apart from "items present but heldWeapon == 0".
+        // 0.1.18: report what it carries now from the tables; repair lines only when something changed or the
+        // set is still not right (the "still ..." lines at most once per 10 s per guard).
         const uint32_t heldNow = heldWeapon(e);
-        const int meleeNow = meleeHeld(e);
-        const int gunsNow = (set == kWeaponMelee || set == kWeaponNone) ? 0 : gunsHeld(e, set);
-        if (hasWeaponForFight(e) || heldNow != 0 || meleeNow > 0 || gunsNow > 0) {
-            klog(0, "re-armed %s (%d items given, now holding %08X)", g->name.c_str(), given, unsigned(heldNow));
-        } else if (g_now - g->rearmFailLogAt >= 10.0) {
-            g->rearmFailLogAt = g_now;
-            klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow),
-                 meleeNow);
+        if (set == kWeaponMelee) {
+            const int meleeNow = meleeHeld(e);
+            if (meleeNow > 0 || given > 0)
+                klog(0, "re-armed %s: melee, %d item(s) given, now holding %08X", g->name.c_str(), given, unsigned(heldNow));
+            else if (g_now - g->rearmFailLogAt >= 10.0) {
+                g->rearmFailLogAt = g_now;
+                klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow), meleeNow);
+            }
+        } else if (set == kWeaponNone) {
+            if (hasWeaponForFight(e) || given > 0)
+                klog(0, "re-armed %s (own weapons, %d item(s) given, now holding %08X)", g->name.c_str(), given, unsigned(heldNow));
+            else if (g_now - g->rearmFailLogAt >= 10.0) {
+                g->rearmFailLogAt = g_now;
+                klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow), meleeHeld(e));
+            }
+        } else if (set >= 0 && set < kSetCount) {
+            const CarriedProbe now = probeCarried(e);
+            const bool complete = setComplete(e, set);
+            const bool foreign = hasForeignGun(e, set);
+            if ((given > 0 || stripped > 0) && complete && !foreign)
+                klog(0, "re-armed %s %s: %s (%d given, %d removed)", g->name.c_str(), kSetLabels[set],
+                     gunNames(now.guns).c_str(), given, stripped);
+            else if (g_now - g->rearmFailLogAt >= 10.0 && (!complete || foreign)) {
+                g->rearmFailLogAt = g_now;
+                if (!complete)
+                    klog(1, "set %s still incomplete for %s after re-arm: carries %s (given %d)", kSetLabels[set],
+                         g->name.c_str(), gunNames(now.guns).c_str(), given);
+                else
+                    klog(1, "set %s: %s still carries %s (not removed)", kSetLabels[set], g->name.c_str(),
+                         gunNames(now.guns).c_str());
+            }
         }
     }
 }
@@ -4059,7 +4185,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.17");
+    snprintf(out->version, sizeof out->version, "0.1.18");
     return KEROSENE_OK;
 }
 
@@ -4087,7 +4213,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.17",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.18",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
