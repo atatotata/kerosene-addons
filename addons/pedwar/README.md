@@ -605,6 +605,7 @@ Addons > Ped War
 - The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
   a truce with no deaths for 60 s logs a diagnostic line.
 - Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order (and the seated-uncapped marker is cleared first). Firing from the seat is unverified in game. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints living passengers of live aircraft with seat combat on at end and failed calls. Car, boat and moving-war crews show the same seated-firing symptom in principle (armed the same way without vehicle-combat attributes) but were not changed.
+
 ## Manhunt (0.5.13-dev, build-validated only, not verified in game)
 
 Saved toggle **Manhunt** on the Factions page (default off; off = the old behaviour, no extra orders or logs). On:
@@ -618,9 +619,11 @@ Saved toggle **Manhunt** on the Factions page (default off; off = the old behavi
   encounter at once (unchanged).
 - **Movement**: with hysteresis, a hunter enters the fight at 35 m and goes back to running beyond 55 m; far from the target he runs (`ped_go_to` 4 m/s), re-issued only when the target moved 8 m or after
   5 s; the `ped_fight` order is issued once on entering combat and only re-issued when the fighter is not in combat for 8 s (then he closes in to 12 m first). A hunter stuck (7 s without closing 3 m and without own movement over 3 m or target movement) gets one
-  `ped_fight` fallback, that target is avoided for 8 s and he re-picks. Hunters are spread with at most 4 per target
-  when more than one target exists: `max(4, ceil(hunters / targets))`). With no target they search: one goal kept until reached (6 m), stuck or 25 s, preferring the last known enemy position, inside the truce area + 50 m margin (or
-  within 150 m of the player for allies) every 6 s, in small groups. Never the player, bodyguards, allies or neutral
+  `ped_fight` fallback, that target is avoided for 8 s and he re-picks. A fighter standing still for 15 s away from his
+  target also closes in. Hunters are spread with at most `max(4, ceil(hunters / targets))` per target, counted per side;
+  when every target is full he joins the nearest one. Only with no known target do they search, in small groups: first
+  near that side's last known enemy position, then different points inside the truce area (or within 130 m of the player
+  for allies). A search point is kept until reached (6 m), stuck or 25 s. Never the player, bodyguards, allies or neutral
   civilians; AA gunners, empty/walking-back fighters, pending arm/resupply, open retaliation windows, pending
   re-issues, vehicle crews, animals and seated aircrew are left alone by their existing systems.
 - **Limits / cost**: work is sliced (at most 2 war hunters + 1 ally hunter per tick, round robin, one O(n) claim scan
@@ -628,6 +631,8 @@ Saved toggle **Manhunt** on the Factions page (default off; off = the old behavi
   resume immediately.
 - **Logs**: `manhunt: on/off`, every 10 s `manhunt: moving M, fighting F, searching S, stuck K, hunters H, targets T,
   avg dist D m, orders N`, and a summary line on war stop and ally end.
+  The war summary's deaths count every side while a truce hunt ran, not only police.
+
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
 Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). The pass runs from the addon's outer tick, so it works standalone with no war running and during a war. It is a small
