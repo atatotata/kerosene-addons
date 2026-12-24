@@ -51,6 +51,15 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
+- **Idle auto-offer scan cadence (0.5.13-dev, compiled only, not yet tested in game)**: the in-game log from the
+  previous build showed the idle slow tick was still the single `peds_near(_wide)` snapshot inside the ally-assist
+  offer scan (`offer=5.2 … scan=4.8` every ~12 s). The idle auto-offer trigger is now every 10 s
+  (`kAllyOfferScanEvery = 10.0`) instead of 1 Hz, so while idle with auto-offer on at most one ~5 ms snapshot is
+  taken per 10 s. The offer's 4 s hold (`kAllyOfferHoldS`) is now wall time since the first passing scan
+  (`g_allyOfferOkAt`) instead of a count of scans, so the lower cadence does not stretch the hold; the active-encounter
+  1 Hz rescan is unchanged, as are the offer heuristic thresholds and detection behaviour. The idle breakdown log
+  line is unchanged.
+
 - **Idle-tick cost outside a war (0.5.13-dev, compiled only, not yet tested in game)**: the non-war tick
   (`drainPending`, `drainCars`, `drainMoving`, `drainAircraft`, `drainTransports`, `allyAssistPass`) only makes
   native calls through ally assist, and its 1 Hz law scan (`allyScanLaw`) did the `peds_near(_wide)` call plus up to

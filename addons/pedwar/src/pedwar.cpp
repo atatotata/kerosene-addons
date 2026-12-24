@@ -12731,6 +12731,9 @@ constexpr double kAllyCooldownS = 30.0;
 constexpr double kAllyRetargetS = 3.0;
 constexpr double kAllyNoTargetEndS = 8.0;
 constexpr double kAllyOfferHoldS = 4.0;
+// 0.5.13 perf (idle ticks): the idle auto-offer scan takes a peds_near(_wide) snapshot (~5 ms in game); one scan
+// every 10 s instead of 1 Hz caps that idle cost. The active-encounter rescan stays at 1 Hz (allyAssistPass).
+constexpr double kAllyOfferScanEvery = 10.0;
 constexpr double kAllyDriveOffS = 3.0;
 KeroHotkey g_allyHotkey = 0;
 struct AllyTarget { KeroHandle h; KeroVec3 pos; };
@@ -12773,7 +12776,7 @@ KeroVec3 g_allyStartPos{};
 std::vector<AllyTarget> g_allyTargets;
 int g_allyCalls = 0, g_allySpawned = 0, g_allyShort = 0, g_allyLawSeen = 0, g_allyEnds = 0, g_allyEngaged = 0;
 // auto-offer heuristic state
-double g_allyOfferTimer = 0.0, g_allyOfferHold = 0.0, g_allyOfferLogAt = -1e9;
+double g_allyOfferTimer = 0.0, g_allyOfferHold = 0.0, g_allyOfferOkAt = 0.0, g_allyOfferLogAt = -1e9;
 bool g_allyOffered = false;
 int g_allyOffers = 0;
 
@@ -12949,8 +12952,8 @@ int allyScanLaw(const KeroVec3& centre, std::vector<AllyTarget>& out) {
 // at most a quarter of the checked ones already targeting the player (pre-engagement), held 4 s. Offer only, never
 // auto-spawns.
 // 0.5.13 perf (idle ticks): the offer evaluation is a three-stage job stepped from allyAssistPass: 0 = waiting for
-// the 1 Hz trigger, 1 = scanning candidates (kAllyScanInfoPerTick per tick), 2 = ped_targets_player checks
-// (kAllyOfferProbePerTick per tick, up to 6 checked).
+// the kAllyOfferScanEvery trigger, 1 = scanning candidates (kAllyScanInfoPerTick per tick), 2 = ped_targets_player
+// checks (kAllyOfferProbePerTick per tick, up to 6 checked).
 AllyScan g_offerScan;
 AllyScan g_activeScan;  // 0.5.13 perf (idle ticks): incremental 1 Hz scan while an ally encounter is active
 int g_offerStage = 0;
@@ -12961,11 +12964,15 @@ void finishAllyOffer(bool ok, int n) {
     g_offerScan.reset();
     if (!ok) {
         g_allyOfferHold = 0.0;
+        g_allyOfferOkAt = 0.0;
         g_allyOffered = false;
         return;
     }
     if (g_allyOffered) return;
-    g_allyOfferHold += 1.0;
+    // 0.5.13 perf (idle ticks): the hold is wall time since the first passing scan, not a count of scans, so the
+    // kAllyOfferScanEvery cadence does not stretch the 4 s hold proportionally (same rule, same threshold).
+    if (g_allyOfferOkAt <= 0.0) g_allyOfferOkAt = g_allyNow;
+    g_allyOfferHold = g_allyNow - g_allyOfferOkAt;
     if (g_allyOfferHold >= kAllyOfferHoldS) {
         g_allyOffered = true;
         ++g_allyOffers;
@@ -12981,22 +12988,23 @@ void allyOfferPass(double dt, IdleTickMs* ms) {
     if (!g_allyAutoOffer || g_allyActive || (g_backupEpisode && g_warWantedBackup) || g_truceActive ||
         (g_warMoving && g_movingRolling) || g_allyNow < g_allyCooldownUntil) {
         g_allyOfferHold = 0.0;
+        g_allyOfferOkAt = 0.0;
         g_offerStage = 0;
         g_offerScan.reset();
         return;
     }
     if (g_offerStage == 0) {
         g_allyOfferTimer += dt;
-        if (g_allyOfferTimer < 1.0) return;
+        if (g_allyOfferTimer < kAllyOfferScanEvery) return;
         g_allyOfferTimer = 0.0;
         if (!g_warActive) {
-            // 0.5.13 review 3: offer runs standalone, so refresh the player handle here at the offer's 1 Hz cadence.
+            // 0.5.13 review 3: offer runs standalone, so refresh the player handle here at the offer's scan cadence.
             KeroHandle ph{};
             if (findPlayer(&ph)) { g_player = ph; g_havePlayer = true; }
             else { g_havePlayer = false; g_player = KEROSENE_HANDLE_NONE; }
         }
         KeroVec3 pp{};
-        if (!allyPlayerPos(pp) || !g_havePlayer) { g_allyOfferHold = 0.0; return; }
+        if (!allyPlayerPos(pp) || !g_havePlayer) { g_allyOfferHold = 0.0; g_allyOfferOkAt = 0.0; return; }
         g_offerPos = pp;
         {
             MsAcc scanMs(ms ? &ms->scan : nullptr);
@@ -13185,6 +13193,7 @@ void endAllyAssist(const char* why) {
     g_activeScan.reset();
     g_allyStage = 0;
     g_allyOfferHold = 0.0;
+    g_allyOfferOkAt = 0.0;
     g_allyCooldownUntil = g_allyNow + kAllyCooldownS;
     g_allyFinite = false;
     ++g_allyEnds;
@@ -13300,6 +13309,7 @@ void startAllyAssist(const char* how) {
     g_allyVehSec = 0.0;
     g_allyOffered = false;
     g_allyOfferHold = 0.0;
+    g_allyOfferOkAt = 0.0;
     ++g_allyCalls;
     applyAllyRelations();
     allyScanLaw(pp, g_allyTargets);
