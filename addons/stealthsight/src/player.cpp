@@ -30,7 +30,9 @@ constexpr uint64_t kExists     = 0xD1F0E9882BD42914ull;  // DOES_ENTITY_EXIST(en
 // ---- tuning constants: untested guesses ----------------------------------------------------------------------------
 constexpr float  kScanRadius  = 120.f;   // candidates are gathered this far around the player
 constexpr int    kScanBuffer  = 128;     // peds_near buffer: look at 128 nearest, not 48 (P4)
-constexpr int    kScanInfoMax = 4;       // ped_info calls per frame while scanning, spread over frames (P4)
+constexpr int    kScanInfoMax = 4;       // ped_info calls per frame while scanning, spread over frames (P4); kept at
+                                         // 4 in 0.2.0 perf (pairs.cpp and calm.cpp were cut to 2): part 1 is the
+                                         // most latency-sensitive list, and scanning already costs at most 4 a frame
 constexpr double kScanGap     = 0.5;     // seconds between scan starts
 constexpr int    kMaxTracked  = 12;      // nearest candidates handled at once
 constexpr float  kWantAge     = 0.3f;    // want() maxAge for the accuracy feature

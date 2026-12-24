@@ -31,6 +31,23 @@ Not tested in the game yet: this build has only been compiled, not run.
 - Calm peds and the light estimate have not been probed against the game yet. All timings and thresholds are
   untested guesses.
 
+### Performance (0.2.0, compiled only, not yet tested in the game)
+
+No setting, menu label or gameplay rule changed.
+
+- Lights at night: pool snapshots are smaller (objects 4096 -> 1024 handles, vehicles 768 -> 256), the vehicle
+  snapshot now runs every 2 s instead of 0.5 s, and the object and vehicle snapshots are kept off each
+  other's frame and off their own classification slice. A car already tracked keeps being refreshed every
+  0.25 s; a new lamp or car is picked up up to about 2 s later.
+- Lights at night: `IS_PED_SHOOTING` is still read every frame for the player; the recently asked peds (up to
+  48) are checked 12 per frame in turn, so each is looked at every 4th frame (about 0.13 s at 30 Hz). Flash
+  timing (0.5 s full, 0.5 s fade) is derived from the last caught shot and is unchanged.
+- Ped scans: pairs and calm read 2 peds' info per frame instead of 4 (part 1 stays at 4); a full scan pass
+  takes proportionally longer before the new list swaps in. Calm keeps a separate one-per-frame slot for its
+  hold check so a long scan cannot starve it.
+- Lights debug line: adds the measured duration of the object and vehicle pool reads (average/max ms and
+  how many reads were made in the window).
+
 ## 0.1.1 — searches last, peds need a moment to react, no instant re-search
 
 Not tested in the game yet: this build has only been compiled, not run. It follows up on a live 0.1.0
