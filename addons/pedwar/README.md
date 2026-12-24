@@ -609,17 +609,17 @@ Addons > Ped War
 
 Saved toggle **Manhunt** on the Factions page (default off; off = the old behaviour, no extra orders or logs). On:
 
-- **Police truce**: partner gang fighters actively hunt hostile factions through `areEnemiesEx` (truce police, wanted cops,
+- **Police truce**: partner gang fighters, truce police and law plan fighters actively hunt their enemies through `areEnemiesEx` (truce police, wanted cops,
   law war factions, and holdouts where the truce rules already make them hostile) plus the unadopted ambient law
-  handles the 1 Hz truce scan already found (validated with `ped_info`, no extra scan). Gangs still do not fight each
+  handles the 1 Hz truce scan already found with their positions (the chosen ambient target is validated with one `ped_info`, no extra scan; wanted cops stay with the wanted backup pass and are not hunted here). Gangs still do not fight each
   other and no relation or holdout rule changes; truce police and law fighters hunt back.
 - **Ally assist**: the 1 Hz law scan widens to 150 m; allies hunt hostile law, and the no-law end waits 45 s (search
   time) instead of 8 s. The 180 s timeout and the player-left/drove-off ends stay. A police truce still ends an ally
   encounter at once (unchanged).
-- **Movement**: farther than 40 m a hunter runs (`ped_go_to` 4 m/s), re-issued only when the target moved 8 m or after
-  5 s; within 40 m it switches to `ped_fight` (re-issued at most every 10 s). A hunter stuck (no progress 5 s) gets one
+- **Movement**: with hysteresis, a hunter enters the fight at 35 m and goes back to running beyond 55 m; far from the target he runs (`ped_go_to` 4 m/s), re-issued only when the target moved 8 m or after
+  5 s; the `ped_fight` order is issued once on entering combat and only re-issued when the fighter is not in combat for 8 s (then he closes in to 12 m first). A hunter stuck (7 s without closing 3 m and without own movement over 3 m or target movement) gets one
   `ped_fight` fallback, that target is avoided for 8 s and he re-picks. Hunters are spread with at most 4 per target
-  when more than one target exists. With no target they search varied points inside the truce area + 50 m margin (or
+  when more than one target exists: `max(4, ceil(hunters / targets))`). With no target they search: one goal kept until reached (6 m), stuck or 25 s, preferring the last known enemy position, inside the truce area + 50 m margin (or
   within 150 m of the player for allies) every 6 s, in small groups. Never the player, bodyguards, allies or neutral
   civilians; AA gunners, empty/walking-back fighters, pending arm/resupply, open retaliation windows, pending
   re-issues, vehicle crews, animals and seated aircrew are left alone by their existing systems.

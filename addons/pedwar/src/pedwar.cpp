@@ -471,16 +471,16 @@ int ammoMeleeTries = 0;
     bool pendingReissue = false;
     bool pendingAirReissue = false;  // 0.5.13 B: a corrected friendly AA gunner gets his aircraft order next tick
     int launcherEquipTotal = 0;      // 0.5.13 review 8: launcher re-equips this war (never reset by a confirmation)
-    // 0.5.13 manhunt toggle: per-fighter hunt state (0 none, 1 fighting, 2 moving to target, 3 searching).
+    // 0.5.13 manhunt toggle: per-fighter hunt state (0 none, 1 fighting, 2 moving to target/close point, 3 searching).
+    // All timers use the monotonic g_huntNow clock (never g_elapsed, which is war-only and resets at war start).
     KeroHandle huntTarget{};
     KeroHandle huntAvoid{};
     double huntAvoidUntil = 0.0;
     int huntMode = 0;
-    double huntOrderAt = -1e9;
-    double huntNextAt = -1e9;
-    KeroVec3 huntGoal{};
-    float huntDist = 0.f;
-    double huntStuckAt = 0.0;
+    bool huntClose = false;       // mode 2 is a close-in move (wall / not in combat), not a run at the target
+    double huntOrderAt = -1e9, huntNextAt = -1e9, huntBestAt = 0.0, huntSearchAt = 0.0;
+    KeroVec3 huntGoal{}, huntLastPos{}, huntTargetLast{};
+    float huntBestDist = 0.f, huntDist = 0.f;
     int huntStuck = 0;
     double pendingReissueAt = -1.0;  // 0.5.13 review 2: g_elapsed when pendingReissue was set (issue only later)
     int hurtByPlayerLast = -1;
@@ -1465,8 +1465,12 @@ void manhuntClearAll(bool restoreOrders);
 constexpr float kAllyManhuntRadius = 150.f;
 constexpr int kHuntAmbientMax = 32;  // unadopted ambient law handles kept from the truce scan for hunting
 extern int g_manhunt, g_huntAmbientCount, g_huntOrders, g_huntMoves, g_huntFights, g_huntSearches, g_huntStuckTotal;
+extern int g_huntWarStarts, g_huntAllyStarts, g_huntDeathsActive;
+extern double g_huntNow, g_huntWarTime, g_huntAllyTime;
+extern bool g_huntWarOn, g_huntAllyOn;
 extern KeroHandle g_huntAmbient[];
-extern KeroVec3 g_huntAllyCentre;
+extern KeroVec3 g_huntAmbientPos[], g_huntAllyCentre;
+void manhuntResetFighter(Fighter& f);
 
 // ---- small helpers ------------------------------------------------------------------------------
 int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -8565,8 +8569,7 @@ KeroHandle chooseVehicleTarget(const Fighter& f, const std::vector<VehicleTarget
 // 0.5.13 anti-vehicle preference, called from retargetAll before chooseTarget. Returns true when it ordered the
 // fighter onto a vehicle target (the normal foot target is then skipped this pass). Only fighters whose launcher
 // is confirmed (launcherHash != 0) take part: the buster roll alone is not enough.
-bool launcherVehicleOrderPass(Fighter& f, const std::vector<VehicleTarget>& targets) {
-    if (f.aaRole || f.launcherHash == 0) return false;
+bool launcherVehicleOrderPass(Fighter& f, const std::vector<VehicleTarget>& targets) {    if (f.aaRole || f.launcherHash == 0 || f.huntMode != 0) return false;  // 0.5.13 manhunt: hunters are ordered by manhuntPass
     float dist = 0.f;
     const KeroHandle vt = chooseVehicleTarget(f, targets, &dist);
     if (!handleValid(vt)) {
@@ -11921,7 +11924,7 @@ void wantedPass(double sinceLast) {
         int partners = 0, busters = 0;
         for (const Fighter& f : g_fighters) {
             if (!f.alive || f.despawned || f.wantedCop || f.truceCop) continue;
-            if (f.allyAssist || !wantedAssistFaction(f.faction)) continue;
+            if (f.allyAssist || f.huntMode != 0 || !wantedAssistFaction(f.faction)) continue;  // 0.5.13 manhunt
             ++partners;
             if (f.buster) ++busters;
         }
@@ -12149,7 +12152,7 @@ void backupOrderPass() {
         if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop ||
             f.launcherHash || ammoWalkingBack(f))
             continue;
-        if (f.allyAssist || !wantedAssistFaction(f.faction)) continue;
+        if (f.allyAssist || f.huntMode != 0 || !wantedAssistFaction(f.faction)) continue;  // 0.5.13 manhunt
         if (dist3(f.pos, playerAt) > radius) continue;
         const KeroHandle target = chooseWantedCopInRadius(f, playerAt, radius);
         if (!handleValid(target)) continue;
@@ -13823,30 +13826,43 @@ void allyOnShutdown() {
     // and the side handle is reused on the next call in this session.
 }
 // ---- 0.5.13 manhunt toggle ---------------------------------------------------------------------------
-// Saved toggle "Manhunt" (default off). Off = no code below runs. On:
-//  - police truce: partner gang fighters hunt hostile factions via areEnemiesEx (truce police, law factions,
-//    holdouts where the truce rules make them hostile, plus the unadopted ambient law handles the 1 Hz truce scan
-//    already found, validated by ped_info - no extra scan); gangs still do not fight each other.
-//  - ally assist: allies hunt hostile law targets from the existing 1 Hz scan widened to 150 m, searching before
-//    the no-law end applies (45 s instead of 8 s); 180 s timeout and player-left end unchanged.
-// Hunters run (ped_go_to 4 m/s) while the target is farther than 40 m, switch to ped_fight once near, re-issue the
-// move only when the target moved >= 8 m or after 5 s, and a hunter with no target searches varied points inside
-// the truce area + 50 m (or within 150 m of the player for allies). Stuck hunter (no progress 5 s): one ped_fight
-// fallback, that target avoided for 8 s, then re-pick. Targets are spread with a cap of 4 hunters per target when
-// more than one target exists. Work is sliced: at most 2 war hunters + 1 ally hunter per tick, round robin.
+// Saved toggle "Manhunt" (default off; off = no code here runs and behaviour is identical to before). On:
+//  - police truce: partner gang fighters, truce police and law plan fighters hunt enemies via areEnemiesEx
+//    (truce police, wanted cops, law factions, holdouts where the truce rules make them hostile) plus the
+//    unadopted ambient law handles (with positions) the 1 Hz truce scan already read - no extra scan; wanted cops
+//    stay with the wanted backup pass (not hunted here). Gangs still do not fight each other, relations unchanged.
+//  - ally assist: the existing 1 Hz law scan widens to 150 m; allies hunt hostile law from g_allyTargets and the
+//    no-law end waits 45 s (search time); 180 s timeout and player-left ends stay; a police truce still ends the
+//    encounter as before.
+//  - movement: run (ped_go_to 4 m/s) while farther than 35 m (hysteresis: keep fighting until 55 m, then run; while
+//    closing in from far, fight once within 35 m), re-issue the move only when the target moved >= 8 m or after 5 s;
+//    ped_fight is issued once on entering combat (re-issued only when the fighter is not in combat after 8 s, then
+//    he closes in to 12 m first). Stuck = 7 s without closing 3 m and without own displacement > 3 m / target move:
+//    one ped_fight fallback, target avoided 8 s, re-pick. Cap per target = max(4, ceil(hunters / targets)). Search
+//    keeps one goal until reached (6 m), stuck or 25 s; the last known enemy position is tried first.
+//  - slicing: each tick while serving: one O(n) claims scan, <= 2 war hunters + 1 ally hunter round robin, no
+//    ped_info for target picking (ambient positions come from the truce scan; only the chosen ambient target is
+//    validated with one ped_info), one O(n) state line every 10 s.
 int g_manhunt = 0;  // saved toggle, default off
-constexpr float kHuntFightDist = 40.f;       // switch from running to ped_fight within this distance
-constexpr float kHuntMoveRefreshS = 5.0;
-constexpr float kHuntMoveMoved = 8.f;
-constexpr float kHuntStuckS = 5.0;
-constexpr int kHuntPerTarget = 4;
+constexpr float kHuntFightIn = 35.f, kHuntFightOut = 55.f;  // hysteresis: enter fight / go back to running
+constexpr float kHuntCloseDist = 12.f;                       // close-in point when walled / not in combat
+constexpr float kHuntMoveRefreshS = 5.0, kHuntMoveMoved = 8.f;
+constexpr double kHuntStuckS = 7.0, kHuntStuckProgress = 3.0;
+constexpr double kHuntCombatStallS = 8.0, kHuntSearchTimeoutS = 25.0;
+constexpr float kHuntPerTargetMin = 4.f;
+constexpr float kHuntBandMargin = 50.f;
+double g_huntNow = 0.0;
 KeroHandle g_huntAmbient[kHuntAmbientMax];
+KeroVec3 g_huntAmbientPos[kHuntAmbientMax];
 int g_huntAmbientCount = 0;
-KeroVec3 g_huntAllyCentre{};
+KeroVec3 g_huntAllyCentre{}, g_huntLastEnemyPos{};
+double g_huntLastEnemyAt = -1e9;
 size_t g_huntCursorWar = 0, g_huntCursorAlly = 0;
 int g_huntOrders = 0, g_huntMoves = 0, g_huntFights = 0, g_huntSearches = 0, g_huntStuckTotal = 0;
+int g_huntWarStarts = 0, g_huntAllyStarts = 0, g_huntDeathsActive = 0;
+double g_huntWarTime = 0.0, g_huntAllyTime = 0.0;
+bool g_huntWarOn = false, g_huntAllyOn = false, g_huntServing = false;
 double g_huntLogAt = -1e9;
-bool g_huntServing = false;
 struct HuntClaims {
     KeroHandle h[96];
     int n[96];
@@ -13864,9 +13880,8 @@ struct HuntClaims {
     }
 };
 bool manhuntExcluded(const Fighter& f) {
-    if (!f.alive || f.despawned || f.animal || f.inVehicle || f.aaRole) return true;
-    if (f.truceCop || f.wantedCop) return true;
-    if (f.ammoEmptyAction != -1) return true;
+    if (!f.alive || f.despawned || f.animal || f.inVehicle || f.aaRole || f.wantedCop) return true;
+    if (ammoWalkingBack(f) || f.ammoEmptyAction != -1) return true;
     if (f.ammoMeleePending || f.ammoResupplyPending || f.ammoResupplyCounting || f.launcherEquipPending) return true;
     if (f.pendingReissue || f.pendingAirReissue) return true;
     if (retaliationWindowOpen(f)) return true;
@@ -13874,48 +13889,71 @@ bool manhuntExcluded(const Fighter& f) {
 }
 void manhuntResetFighter(Fighter& f) {
     f.huntMode = 0;
+    f.huntClose = false;
     f.huntTarget = KeroHandle{};
     f.huntAvoid = KeroHandle{};
     f.huntAvoidUntil = 0.0;
     f.huntStuck = 0;
+    f.huntBestAt = 0.0;
 }
+// Clears every hunt state. restoreOrders: normal orders resume at once (retargetAll for war fighters; for allies
+// the normal 70 m retarget plus an own-position hold when no ally target is left, so a hunt task cannot linger).
 void manhuntClearAll(bool restoreOrders) {
-    bool any = false;
-    for (Fighter& f : g_fighters)
-        if (f.huntMode != 0) { manhuntResetFighter(f); any = true; }
+    bool anyWar = false, anyAlly = false;
+    for (Fighter& f : g_fighters) {
+        if (f.huntMode == 0) continue;
+        const bool wasAlly = f.allyAssist;
+        manhuntResetFighter(f);
+        if (wasAlly) {
+            anyAlly = true;
+            if (restoreOrders && handleValid(f.h)) {
+                const KeroHandle t = allyNearestTarget(f);
+                if (!handleValid(t)) {
+                    KeroVec3 here{};
+                    pedCurrentPos(f, here);
+                    g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
+                }
+            }
+        } else {
+            anyWar = true;
+        }
+    }
+    g_huntWarOn = false;
+    g_huntAllyOn = false;
     if (g_huntServing) {
         g_huntServing = false;
         logLine(KEROSENE_LOG_INFO, "manhunt: off; hunt orders cleared");
     }
-    if (restoreOrders && any) {
-        if (g_warActive) { retargetAll(); g_retargetTimer = 0.0; }
-        if (g_allyActive) allyRetargetAll();
+    if (restoreOrders) {
+        if (g_warActive && anyWar) { retargetAll(); g_retargetTimer = 0.0; }
+        if (g_allyActive && anyAlly) allyRetargetAll();
     }
 }
 void KEROSENE_CALL onManhunt(void*, int32_t value) {
     const int v = value ? 1 : 0;
     if (v == g_manhunt) return;
     g_manhunt = v;
-    if (!g_manhunt) manhuntClearAll(true);  // 0.5.13 manhunt: off mid-hunt restores normal orders at once
+    if (!g_manhunt) manhuntClearAll(true);  // off mid-hunt: hunt orders cleared, normal orders resume at once
 }
-bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& pos) {
+// Target validation. ally: only g_allyTargets (the 1 Hz law scan). war: enemy fighters (g_fighters state) or the
+// stored ambient law handles; only the chosen ambient target is validated with one ped_info call.
+bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& pos, bool validateAmbient) {
     if (!handleValid(t)) return false;
+    if (ally) {
+        for (const AllyTarget& a : g_allyTargets)
+            if (sameHandle(a.h, t)) { pos = a.pos; return true; }
+        return false;
+    }
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned || o.allyAssist || !sameHandle(o.h, t)) continue;
-        if (ally) {
-            const bool law = o.truceCop || o.wantedCop ||
-                             (o.faction >= 0 && o.faction < g_planCount && g_plans[o.faction].type == FT_LAW);
-            if (!law) return false;
-        } else if (!areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout)) {
-            return false;
-        }
+        if (!areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout)) return false;
         pos = o.pos;
         return true;
     }
-    if (ally) return false;
     for (int i = 0; i < g_huntAmbientCount; ++i) {
         if (!sameHandle(g_huntAmbient[i], t)) continue;
         if (isOurPed(t)) return false;
+        if (!validateAmbient) { pos = g_huntAmbientPos[i]; return true; }
         KeroPedInfoV1 pi{};
         pi.size = sizeof pi;
         if (!g_api || g_api->ped_info(g_api->context, t, &pi) != KEROSENE_OK || !pi.alive) return false;
@@ -13926,162 +13964,247 @@ bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& p
     }
     return false;
 }
-void huntPickOrder(Fighter& f, bool ally, const KeroVec3& pos, bool near) {
-    if (near) {
-        if (f.huntMode == 1 && g_elapsed - f.huntOrderAt < 10.0) return;
-        if (g_api->ped_fight(g_api->context, f.h, f.huntTarget) == KEROSENE_OK) { ++g_huntOrders; ++g_huntFights; }
-        f.huntMode = 1;
-        f.huntOrderAt = g_elapsed;
-        return;
-    }
-    if (f.huntMode == 2 && dist3(f.huntGoal, pos) < kHuntMoveMoved && g_elapsed - f.huntOrderAt < kHuntMoveRefreshS)
-        return;
-    if (g_api->ped_go_to(g_api->context, f.h, pos, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntMoves; }
-    f.huntMode = 2;
-    f.huntGoal = pos;
-    f.huntOrderAt = g_elapsed;
-    (void)ally;
+bool huntIsEnemyProc(const Fighter& o, const Fighter& f, bool ally) {
+    if (!o.alive || o.despawned || o.allyAssist) return false;
+    if (ally) return false;  // allies only take g_allyTargets
+    return areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout);
 }
-void huntSearch(Fighter& f, size_t idx, bool ally, const KeroVec3& pp) {
-    if (f.huntMode == 3 && g_elapsed - f.huntOrderAt < 6.0) return;
-    const int bucket = int(g_elapsed / 8.0);
-    const float ang = 2.f * kPi * float((int(idx) * 7 + bucket) % 12) / 12.f;
-    KeroVec3 goal{};
-    if (ally) {
-        const float r = 35.f + 30.f * float((int(idx) + bucket) % 3);  // 35 / 65 / 95 m around the player
-        goal.x = pp.x + std::cos(ang) * r;
-        goal.y = pp.y + std::sin(ang) * r;
-        goal.z = pp.z;
-    } else {
-        const float lim = std::min(truceAreaRadius() * 0.6f, 150.f);
-        const float r = lim * (0.5f + 0.25f * float((int(idx) + bucket) % 3));
-        goal.x = g_zoneCentre.x + std::cos(ang) * r;
-        goal.y = g_zoneCentre.y + std::sin(ang) * r;
-        goal.z = g_zoneCentre.z;
+void huntOrderMove(Fighter& f, const KeroVec3& to, bool close) {
+    if (g_api->ped_go_to(g_api->context, f.h, to, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntMoves; }
+    f.huntMode = 2;
+    f.huntClose = close;
+    f.huntGoal = to;
+    f.huntOrderAt = g_huntNow;
+}
+void huntSearch(Fighter& f, int idx, bool ally, const KeroVec3& pp) {
+    // One goal kept until reached (6 m), stuck (no own movement 7 s) or 25 s old. The last known enemy position is
+    // tried first (clamped into the allowed band); otherwise a varied point (small deterministic groups share it).
+    const bool keep = f.huntMode == 3 && dist3(f.pos, f.huntGoal) > 6.f && g_huntNow - f.huntSearchAt < kHuntSearchTimeoutS;
+    if (keep) {
+        if (dist3(f.huntLastPos, f.pos) > 3.f) { f.huntLastPos = f.pos; f.huntBestAt = g_huntNow; return; }
+        if (g_huntNow - f.huntBestAt < kHuntStuckS) return;
     }
+    KeroVec3 goal{};
+    bool usedLast = false;
+    if (g_huntNow - g_huntLastEnemyAt < 60.0) {
+        goal = g_huntLastEnemyPos;
+        goal.z = ally ? pp.z : g_zoneCentre.z;
+        if (ally) {
+            const float dx = goal.x - pp.x, dy = goal.y - pp.y, d = std::sqrt(dx * dx + dy * dy);
+            if (d > 130.f) { goal.x = pp.x + dx / d * 130.f; goal.y = pp.y + dy / d * 130.f; }
+        } else {
+            const float dx = goal.x - g_zoneCentre.x, dy = goal.y - g_zoneCentre.y, d = std::sqrt(dx * dx + dy * dy);
+            const float lim = std::max(10.f, truceAreaRadius() - 5.f);
+            if (d > lim) { goal.x = g_zoneCentre.x + dx / d * lim; goal.y = g_zoneCentre.y + dy / d * lim; }
+        }
+        usedLast = true;
+    } else {
+        const float ang = 2.f * kPi * float(((idx / 3) * 5) % 12) / 12.f;  // small groups share a point
+        if (ally) {
+            goal.x = pp.x + std::cos(ang) * 80.f;
+            goal.y = pp.y + std::sin(ang) * 80.f;
+            goal.z = pp.z;
+        } else {
+            const float lim = std::max(10.f, truceAreaRadius() * 0.6f);
+            goal.x = g_zoneCentre.x + std::cos(ang) * lim;
+            goal.y = g_zoneCentre.y + std::sin(ang) * lim;
+            goal.z = g_zoneCentre.z;
+        }
+    }
+    (void)usedLast;
     if (g_api->ped_go_to(g_api->context, f.h, goal, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntSearches; }
     f.huntMode = 3;
+    f.huntClose = false;
     f.huntGoal = goal;
-    f.huntOrderAt = g_elapsed;
+    f.huntOrderAt = g_huntNow;
+    f.huntSearchAt = g_huntNow;
+    f.huntBestAt = g_huntNow;
+    f.huntLastPos = f.pos;
 }
-void manaHuntOne(Fighter& f, size_t idx, bool ally, HuntClaims& claims, int perLimit, const KeroVec3& pp) {
+void manhuntOne(Fighter& f, size_t idx, bool ally, HuntClaims& claims, int perLimit, const KeroVec3& pp) {
     if (manhuntExcluded(f)) { if (f.huntMode != 0) manhuntResetFighter(f); return; }
-    if (g_elapsed < f.huntNextAt) return;
+    if (g_huntNow < f.huntNextAt) return;
+    const float band = truceAreaRadius() + kHuntBandMargin;
     KeroVec3 tpos{};
-    bool have = huntTargetPos(f, ally, f.huntTarget, tpos);
-    if (have) {
-        if (ally) {
+    bool have = false;
+    if (handleValid(f.huntTarget)) {
+        have = huntTargetPos(f, ally, f.huntTarget, tpos, false);
+        if (have && !ally && dist3(tpos, g_zoneCentre) > band) have = false;
+        if (have && ally) {
             bool inScan = false;
             for (const AllyTarget& a : g_allyTargets)
                 if (sameHandle(a.h, f.huntTarget)) { inScan = true; tpos = a.pos; break; }
             if (!inScan) have = false;
         }
+        if (have && !ally) {
+            // one validation call, only for a chosen ambient law target
+            for (int i = 0; i < g_huntAmbientCount && have; ++i)
+                if (sameHandle(g_huntAmbient[i], f.huntTarget)) { KeroVec3 vp{}; have = huntTargetPos(f, false, f.huntTarget, vp, true); tpos = vp; }
+        }
     }
-    if (have && !ally) {
-        // stay inside the allowed truce band: truce area + 50 m margin around the zone centre
-        if (dist3(tpos, g_zoneCentre) > truceAreaRadius() + 50.f) have = false;
-    }
+    if (have) { g_huntLastEnemyPos = tpos; g_huntLastEnemyAt = g_huntNow; }
     if (!have) {
         f.huntTarget = KeroHandle{};
+        f.huntClose = false;
         if (f.huntMode == 1 || f.huntMode == 2) f.huntMode = 0;
-        // Pick a target: nearest valid enemy with fewer than perLimit hunters on it (spread), avoiding the
-        // recently stuck target.
         KeroHandle best{};
         KeroVec3 bpos{};
         float bestD = 1e9f;
+        const auto consider = [&](const KeroHandle& h, const KeroVec3& p) {
+            if (!handleValid(h) || claims.get(h) >= perLimit) return;
+            if (g_huntNow < f.huntAvoidUntil && sameHandle(h, f.huntAvoid)) return;
+            const float d = dist3(f.pos, p);
+            if (d < bestD) { bestD = d; best = h; bpos = p; }
+        };
         if (ally) {
-            for (const AllyTarget& a : g_allyTargets) {
-                if (claims.get(a.h) >= perLimit) continue;
-                const float d = dist3(f.pos, a.pos);
-                if (d < bestD) { bestD = d; best = a.h; bpos = a.pos; }
-            }
+            for (const AllyTarget& a : g_allyTargets) consider(a.h, a.pos);
         } else {
             for (const Fighter& o : g_fighters) {
-                if (!o.alive || o.despawned || o.allyAssist) continue;
-                if (!areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout)) continue;
-                if (claims.get(o.h) >= perLimit) continue;
-                if (g_elapsed < f.huntAvoidUntil && sameHandle(o.h, f.huntAvoid)) continue;
-                if (dist3(o.pos, g_zoneCentre) > truceAreaRadius() + 50.f) continue;
-                const float d = dist3(f.pos, o.pos);
-                if (d < bestD) { bestD = d; best = o.h; bpos = o.pos; }
+                if (!huntIsEnemyProc(o, f, false)) continue;
+                if (dist3(o.pos, g_zoneCentre) > band) continue;
+                consider(o.h, o.pos);
             }
             for (int i = 0; i < g_huntAmbientCount; ++i) {
-                const KeroHandle h = g_huntAmbient[i];
-                KeroVec3 apos{};
-                if (claims.get(h) >= perLimit) continue;
-                if (g_elapsed < f.huntAvoidUntil && sameHandle(h, f.huntAvoid)) continue;
-                if (!huntTargetPos(f, false, h, apos)) continue;
-                if (dist3(apos, g_zoneCentre) > truceAreaRadius() + 50.f) continue;
-                const float d = dist3(f.pos, apos);
-                if (d < bestD) { bestD = d; best = h; bpos = apos; }
+                if (dist3(g_huntAmbientPos[i], g_zoneCentre) > band) continue;
+                consider(g_huntAmbient[i], g_huntAmbientPos[i]);  // stored position: no ped_info during the pick
             }
         }
         if (handleValid(best)) {
+            if (!ally) {
+                // validate the chosen ambient target once (fighters need no extra call)
+                bool inF = false;
+                for (const Fighter& o : g_fighters) if (o.alive && !o.despawned && sameHandle(o.h, best)) { inF = true; break; }
+                if (!inF) {
+                    KeroVec3 vp{};
+                    if (!huntTargetPos(f, false, best, vp, true)) { f.huntNextAt = g_huntNow + 0.5; return; }
+                    bpos = vp;
+                }
+            }
             f.huntTarget = best;
             tpos = bpos;
             have = true;
             claims.add(best);
+            const float d0 = dist3(f.pos, tpos);
+            f.huntBestDist = d0;
+            f.huntBestAt = g_huntNow;
+            f.huntTargetLast = tpos;
+            f.huntLastPos = f.pos;
+            f.huntStuck = 0;
+            f.huntMode = 0;
+            f.huntClose = false;
         }
     }
-    if (!have) {
-        huntSearch(f, idx, ally, pp);
-        f.huntDist = -1.f;
-        return;
-    }
+    if (!have) { huntSearch(f, int(idx), ally, pp); f.huntDist = -1.f; return; }
     const float d = dist3(f.pos, tpos);
     f.huntDist = d;
-    if (d > kHuntFightDist) {
-        // stuck detection: no progress over kHuntStuckS while moving to this target
-        if (f.huntMode == 2 && d >= f.huntDist - 1.0f && g_elapsed - f.huntOrderAt >= kHuntStuckS) {
+    bool near = (f.huntMode == 1) ? (d <= kHuntFightOut) : (d <= kHuntFightIn);  // hysteresis 35 / 55 m
+    if (f.huntMode == 2 && f.huntClose && dist3(f.pos, f.huntGoal) <= 6.f) { f.huntMode = 0; f.huntClose = false; near = d <= kHuntFightIn; }
+    if (!near) {
+        // progress: own displacement, target movement, or closing 3 m since the best sample
+        if (dist3(f.huntLastPos, f.pos) > 3.f) { f.huntLastPos = f.pos; f.huntBestAt = g_huntNow; }
+        else if (dist3(f.huntTargetLast, tpos) > 5.f) { f.huntTargetLast = tpos; f.huntBestAt = g_huntNow; }
+        else if (d < f.huntBestDist - 3.f) { f.huntBestDist = d; f.huntBestAt = g_huntNow; }
+        if (f.huntMode == 2 && !f.huntClose && g_huntNow - f.huntBestAt >= kHuntStuckS) {
             ++g_huntStuckTotal;
             ++f.huntStuck;
-            g_api->ped_fight(g_api->context, f.h, f.huntTarget);  // fallback: face and fight from here
+            g_api->ped_fight(g_api->context, f.h, f.huntTarget);  // fallback: fight from here
             ++g_huntOrders; ++g_huntFights;
             f.huntAvoid = f.huntTarget;
-            f.huntAvoidUntil = g_elapsed + 8.0;
+            f.huntAvoidUntil = g_huntNow + 8.0;
             f.huntTarget = KeroHandle{};
             f.huntMode = 1;
-            f.huntOrderAt = g_elapsed;
-            f.huntNextAt = g_elapsed + 1.0;
+            f.huntOrderAt = g_huntNow;
+            f.huntBestAt = g_huntNow;
+            f.huntNextAt = g_huntNow + 1.0;
             return;
         }
-        if (f.huntMode != 2) f.huntOrderAt = -1e9;
-        huntPickOrder(f, ally, tpos, false);
-        f.huntDist = d;
-        if (f.huntStuck == 0) f.huntStuckAt = g_elapsed;
+        const bool need = f.huntMode != 2 || f.huntClose || dist3(f.huntGoal, tpos) >= kHuntMoveMoved ||
+                          g_huntNow - f.huntOrderAt >= kHuntMoveRefreshS;
+        if (need) huntOrderMove(f, tpos, false);
         return;
     }
-    huntPickOrder(f, ally, tpos, true);
+    // Within fight distance.
+    if (f.huntMode == 2 && f.huntClose && g_huntNow - f.huntOrderAt < 10.0) return;  // still closing the last metres
+    KeroPedInfoV1 pi{};
+    pi.size = sizeof pi;
+    const bool infoOk = g_api->ped_info(g_api->context, f.h, &pi) == KEROSENE_OK && pi.alive;
+    const bool inCombat = infoOk && (pi.flags & KEROSENE_PEDFLAG_IN_COMBAT);
+    if (f.huntMode == 1) {
+        if (inCombat) { f.huntBestAt = g_huntNow; return; }  // in combat on this target: never restart ped_fight
+        if (g_huntNow - f.huntBestAt >= kHuntCombatStallS) {
+            // not in combat and no progress for 8 s (wall between them): close to about 12 m first
+            float dx = f.pos.x - tpos.x, dy = f.pos.y - tpos.y;
+            float l = std::sqrt(dx * dx + dy * dy);
+            if (l < 0.5f) { dx = 1.f; dy = 0.f; l = 1.f; }
+            KeroVec3 cp{};
+            cp.x = tpos.x + dx / l * kHuntCloseDist;
+            cp.y = tpos.y + dy / l * kHuntCloseDist;
+            cp.z = f.pos.z;
+            huntOrderMove(f, cp, true);
+            f.huntBestAt = g_huntNow;
+            f.huntLastPos = f.pos;
+        }
+        return;
+    }
+    if (g_api->ped_fight(g_api->context, f.h, f.huntTarget) == KEROSENE_OK) { ++g_huntOrders; ++g_huntFights; }
+    f.huntMode = 1;
+    f.huntClose = false;
+    f.huntOrderAt = g_huntNow;
+    f.huntBestAt = g_huntNow;
+    f.huntBestDist = d;
+    f.huntTargetLast = tpos;
+    f.huntLastPos = f.pos;
 }
 void manhuntPass(double dt) {
-    (void)dt;
-    if (!g_manhunt) return;
-    if (!g_api) return;
+    if (!g_manhunt || !g_api) return;
     const bool warSrv = g_warActive && g_truceActive && g_warPoliceTruce && g_live;
     const bool allySrv = g_allyActive && g_live;
     if (!warSrv && !allySrv) {
         if (g_huntServing) manhuntClearAll(false);
         return;
     }
+    if (warSrv && !g_huntWarOn) { g_huntWarOn = true; ++g_huntWarStarts; }
+    if (!warSrv) g_huntWarOn = false;
+    if (allySrv && !g_huntAllyOn) { g_huntAllyOn = true; ++g_huntAllyStarts; }
+    if (!allySrv) g_huntAllyOn = false;
+    if (warSrv) g_huntWarTime += dt;
+    if (allySrv) g_huntAllyTime += dt;
     if (!g_huntServing) {
         g_huntServing = true;
         logf(KEROSENE_LOG_INFO, "manhunt: on (war truce hunters %s, ally hunters %s)", warSrv ? "on" : "off",
              allySrv ? "on" : "off");
     }
-    // Claims: how many hunters already hold each target (one O(n) scan per tick).
-    HuntClaims claims;
-    int hunters = 0, targetPool = 0;
-    for (const Fighter& o : g_fighters) {
-        if (o.huntMode != 0 && handleValid(o.huntTarget)) claims.add(o.huntTarget);
-        if (!o.alive || o.despawned || o.allyAssist) continue;
-        if (o.truceCop || o.wantedCop) ++targetPool;
-        else if (o.faction >= 0 && o.faction < g_planCount && g_plans[o.faction].type == FT_LAW) ++targetPool;
-    }
-    targetPool += g_huntAmbientCount + int(g_allyTargets.size());
-    const int perLimit = targetPool > 1 ? kHuntPerTarget : 99;
     const size_t total = g_fighters.size();
     if (total == 0) return;
-    // War hunters: at most 2 per tick, round robin.
+    // One O(n) scan: claims, eligible hunter counts and target pool sizes.
+    HuntClaims claims;
+    int huntersWar = 0, huntersAlly = 0, targetsWar = 0, targetsAlly = int(g_allyTargets.size());
+    for (const Fighter& o : g_fighters) {
+        if (o.huntMode != 0 && handleValid(o.huntTarget)) claims.add(o.huntTarget);
+        if (!o.alive || o.despawned) continue;
+        if (o.allyAssist) {
+            if (allySrv && !manhuntExcluded(o)) ++huntersAlly;
+            continue;
+        }
+        if (!o.allyAssist) {
+            const bool lawSide = o.truceCop || o.wantedCop ||
+                                 (o.faction >= 0 && o.faction < g_planCount && g_plans[o.faction].type == FT_LAW);
+            if (lawSide) ++targetsWar;
+            if (warSrv && !manhuntExcluded(o) && !g_truceActive == false) {
+                const bool hunterSide = o.truceCop || (o.faction >= 0 && o.faction < g_planCount &&
+                                        (isPartnerFaction(o.faction) || g_plans[o.faction].type == FT_LAW));
+                if (o.truceCop || o.faction == kPoliceFaction) {
+                    if (o.truceCop) ++huntersWar;
+                } else if (hunterSide) {
+                    ++huntersWar;
+                }
+            }
+        }
+    }
+    targetsWar += g_huntAmbientCount;
+    const int targetsWarAll = targetsWar + huntersWar / 2;  // includes partner holdouts/main bodies as targets too
+    const int limWar = (targetsWarAll > 0) ? std::max(4, (huntersWar + targetsWarAll - 1) / targetsWarAll) : 4;
+    const int limAlly = (targetsAlly > 0) ? std::max(4, (huntersAlly + targetsAlly - 1) / targetsAlly) : 4;
     if (warSrv) {
         int done = 0;
         for (size_t k = 0; k < total && done < 2; ++k) {
@@ -14089,16 +14212,13 @@ void manhuntPass(double dt) {
             Fighter& f = g_fighters[idx];
             if (f.allyAssist) continue;
             ++done;
-            if (!(f.faction >= 0 && f.faction < g_planCount && isPartnerFaction(f.faction))) {
-                if (f.huntMode != 0) manhuntResetFighter(f);
-                continue;
-            }
-            ++hunters;
-            manaHuntOne(f, idx, false, claims, perLimit, KeroVec3{});
+            const bool partner = f.faction >= 0 && f.faction < g_planCount && isPartnerFaction(f.faction);
+            const bool lawPlan = f.faction >= 0 && f.faction < g_planCount && g_plans[f.faction].type == FT_LAW;
+            if (!(f.truceCop || partner || lawPlan)) { if (f.huntMode != 0) manhuntResetFighter(f); continue; }
+            manhuntOne(f, idx, false, claims, limWar, KeroVec3{});
         }
         g_huntCursorWar = (g_huntCursorWar + 2) % total;
     }
-    // Ally hunters: at most 1 per tick, round robin.
     if (allySrv) {
         int done = 0;
         for (size_t k = 0; k < total && done < 1; ++k) {
@@ -14106,16 +14226,15 @@ void manhuntPass(double dt) {
             Fighter& f = g_fighters[idx];
             if (!f.allyAssist) continue;
             ++done;
-            ++hunters;
-            manaHuntOne(f, idx, true, claims, perLimit, g_huntAllyCentre);
+            manhuntOne(f, idx, true, claims, limAlly, g_huntAllyCentre);
         }
         g_huntCursorAlly = (g_huntCursorAlly + 1) % total;
     }
-    // Rate-limited state line every 10 s.
-    if (g_elapsed - g_huntLogAt >= 10.0) {
-        g_huntLogAt = g_elapsed;
+    if (g_huntNow - g_huntLogAt >= 10.0) {
+        g_huntLogAt = g_huntNow;
         int moving = 0, fighting = 0, searching = 0, stuckAny = 0, targets = 0, totalHunt = 0;
-        float sumD = 0.f; int nD = 0;
+        float sumD = 0.f;
+        int nD = 0;
         HuntClaims tset;
         for (const Fighter& f : g_fighters) {
             if (f.huntMode == 0) continue;
@@ -14132,8 +14251,7 @@ void manhuntPass(double dt) {
              moving, fighting, searching, stuckAny, totalHunt, targets, nD ? double(sumD / float(nD)) : -1.0,
              g_huntOrders);
     }
-}
-void buildMenus() {
+}void buildMenus() {
     void* ctx = g_api->context;
     g_root = g_api->menu_create(ctx, "Ped War");
     if (!g_root) return;
@@ -14666,8 +14784,8 @@ int32_t addonInit(const KeroseneApiV1* api) {
             drainAircraft();
             drainTransports();
             // 0.5.13 review H1: the ally-assist clock runs with no war active too, and the pass is called from
-            // this outer tick regardless of the war state (no double call: tickWar no longer calls it).
-            if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
+            // this outer tick regardless of the war state (no double call: tickWar no longer calls it).            if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
+            if (g_live) g_huntNow += dt;  // 0.5.13 manhunt: one monotonic clock for all hunt timers (standalone + war)
             if (g_warActive && g_live) tickWar(dt);
             if (g_live) allyAssistPass(dt);
             if (g_live && !g_warActive) manhuntPass(dt);  // standalone ally hunters (no war tick runs)
