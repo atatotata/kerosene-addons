@@ -47,6 +47,16 @@ No setting, menu label or gameplay rule changed.
   hold check so a long scan cannot starve it.
 - Lights debug line: adds the measured duration of the object and vehicle pool reads (average/max ms and
   how many reads were made in the window).
+- Lights at night: map lamps/streetlights are no longer scanned. In a live night session the game's object
+  pool (`VH_WORLD_OBJECTS`) held no streetlights at all (0 lamps found while costing about 4 ms every 2 s),
+  so the object-pool read and its lamp tables are gone; lights come only from vehicle headlights, interiors
+  and gunfire flash.
+- Lights at night: the light scan is demand-driven. It runs only while looks are being scored (within 10 s
+  of the last one); an idle session costs no natives at all. The vehicle pool is read every 10 s instead of
+  2 s and the interval backs off (doubling, up to 60 s) when a read itself takes more than 4 ms, resetting
+  on a fast read or when demand restarts. The lights debug line drops the object-pool fields, lamps and last
+  key; it keeps the vehicle pool, cars, vehicle read timing, tick timing and player lit/source, and now also
+  shows the current vehicle scan interval.
 
 ## 0.1.1 — searches last, peds need a moment to react, no instant re-search
 

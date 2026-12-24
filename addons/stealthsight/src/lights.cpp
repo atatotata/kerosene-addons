@@ -1,18 +1,24 @@
-// Part 3: how lit a spot is at night (0 dark .. 1 fully lit). No native reads light level, lamp state or
-// headlight state, so this is an estimate built from what the world pools show:
-//   lamps       world objects whose model is in lamps.cpp's table; lit until HAS_OBJECT_BEEN_BROKEN says otherwise
+// Part 3: how lit a spot is at night (0 dark .. 1 fully lit). No native reads light level or headlight state,
+// so this is an estimate built from what the game shows:
 //   headlights  a car with a living driver at night is ASSUMED to have its lights on; forward cone
 //   interior    GET_INTERIOR_FROM_ENTITY(who) != 0: indoors, assumed lit
 //   flash       IS_PED_SHOOTING, every frame for the player and in turn (round-robin) for recently asked peds
-// tick() keeps bounded tables by reading the pools a few objects per frame under a QPC cap; lit() only
-// reads those tables and never calls a native. No rays (that budget belongs to core), rain changes
-// nothing, and an unknown (no answer) counts as 0 (dark). Never call GET_CURRENT_TARGET_FOR_PED.
-// Cost (0.2.0 perf): pool snapshots are timed with QPC and reported on the 5 s debug line, sized to the
-// measured pools, spread so a snapshot frame never also runs a classification slice, and kept off each
-// other's frame; IS_PED_SHOOTING for the recently asked peds runs round-robin, not for all of them per frame.
+// Map lamps/streetlights are not scanned: in a live night session the game's world object pool
+// (VH_WORLD_OBJECTS) held no streetlights at all (0 lamps found across the whole session), so the object-pool
+// read only cost ~4 ms every pass and was removed. lamps.cpp stays as unused data.
+// Demand gate: lit() is only called from core when scoring a look. tick() does no pool scan, no refresh and no
+// native sampling unless lit() was called within the last kDemandWindow; an idle session (no fights) costs zero
+// natives. When the window lapses the tables are dropped once. The first looks of a fight therefore have no
+// car data until the first vehicle scan and its classification slices finish (a few frames after demand
+// starts); an already tracked car's cone follows it every kCarFwdEvery from the stored handle.
+// Cost: the vehicle snapshot is timed with QPC and reported on the 5 s debug line; if the worldGetAll call
+// itself takes longer than kCarSlowMs the interval doubles (up to kCarScanMax) and resets to kCarScanEvery on
+// a fast call or when demand restarts. The snapshot frame returns before classification (slices run on later
+// frames); IS_PED_SHOOTING for the recently asked peds runs round-robin, not for all of them per frame.
+// No rays (that budget belongs to core), rain changes nothing, and an unknown (no answer) counts as 0 (dark).
+// Never call GET_CURRENT_TARGET_FOR_PED.
 #include "sight.h"
 #include "native.h"   // guarded natives; brings windows.h (NOMINMAX) and ViceHook's main.h
-#include "lamps.h"
 
 #include <cmath>
 #include <cstdio>
@@ -26,32 +32,23 @@ using sight::nat::toEntity;
 
 // ---- native ids, copied from third_party/vicehook/inc/natives.h ----
 constexpr uint64_t kExists   = 0xD1F0E9882BD42914ull;  // DOES_ENTITY_EXIST(entity) -> BOOL
-constexpr uint64_t kModel    = 0x6DEF2C9A2589560Cull;  // GET_ENTITY_MODEL(entity) -> model key (64-bit in the return slot)
 constexpr uint64_t kCoords   = 0x6C660BB25792A0F9ull;  // GET_ENTITY_COORDS(entity, FALSE) -> Vector3
-constexpr uint64_t kBroken   = 0xB633BC1D754048F3ull;  // HAS_OBJECT_BEEN_BROKEN(object, FALSE) -> BOOL
 constexpr uint64_t kSeat     = 0x8F49AC9944BF22DDull;  // GET_PED_IN_VEHICLE_SEAT(vehicle, -1) -> Entity
 constexpr uint64_t kDead     = 0x7736AFC7CCE82124ull;  // IS_PED_DEAD_OR_DYING(ped, TRUE) -> BOOL
 constexpr uint64_t kForward  = 0xA44F6468DBED263Full;  // GET_ENTITY_FORWARD_VECTOR(entity) -> Vector3
 constexpr uint64_t kInterior = 0xA89B909E4BE89767ull;  // GET_INTERIOR_FROM_ENTITY(entity) -> int, 0 = outdoors
 constexpr uint64_t kShooting = 0x32F80E5ECB9E97D7ull;  // IS_PED_SHOOTING(ped) -> BOOL
 
-// ---- tuning constants: named guesses, none measured in the game yet ----
-constexpr double kLampScanEvery     = 2.0;    // s between object-pool snapshots
-constexpr int    kObjBufCap         = 1024;   // object handles held per snapshot (measured 177-243 in one night runtime);
-                                              // a larger pool is logged once and only its first kObjBufCap are checked
-constexpr int    kObjPerFrame       = 256;    // pool objects classified per frame at most
-constexpr double kObjMsCap          = 0.3;    // ms per frame the lamp classification may take (QPC)
-constexpr float  kLampKeepRange     = 150.f;  // m from the player: lamps farther away are not kept
-constexpr int    kLampMax           = 512;    // lamps kept at once
-constexpr int    kNoLampSlots       = 8192;   // "not a lamp" memory, one handle per hash slot (power of two)
+// ---- tuning constants: named guesses, none measured in the game yet unless noted ----
+constexpr double kDemandWindow      = 10.0;   // s after the last lit() ask that tick() keeps working; after that
+                                              // it drops its tables once and costs no natives at all
 constexpr double kWorldRetry        = 5.0;    // s before asking again when ViceHook says it can not list the pools (yet)
-constexpr double kNoLampTtl         = 10.0;   // s a "not a lamp" memory is trusted before it is checked again
-constexpr float  kLampSameLevel     = 12.f;   // m: a lamp this far above or below pos does not light pos
-constexpr float  kLampFullFrac      = 0.4f;   // full brightness inside this fraction of a lamp's radius
-constexpr double kCarScanEvery      = 2.0;    // s between vehicle-pool snapshots (was 0.5). A car already in cars_
+constexpr double kCarScanEvery      = 10.0;   // s between vehicle-pool snapshots (base). A car already in cars_
                                               // keeps following the road: its position and forward vector are
                                               // refreshed every kCarFwdEvery from the stored handle. A car not seen
                                               // yet (new in range, new driver) is picked up up to this much later.
+constexpr double kCarScanMax        = 60.0;   // s: cap for the adaptive vehicle scan interval
+constexpr double kCarSlowMs         = 4.0;    // ms: a worldGetAll(vehicles) call slower than this doubles the interval
 constexpr int    kCarBufCap         = 256;    // vehicle handles held per snapshot (measured 80-131 at night; pool max
                                               // 700); a larger pool is logged once and only its first kCarBufCap are checked
 constexpr int    kCarPerFrame       = 16;     // pool vehicles classified per frame at most
@@ -70,14 +67,12 @@ constexpr int    kRecentPerFrame    = 12;     // recent peds given exists + IS_P
                                               // kRecentMax / kRecentPerFrame = 4 frames per turn: ~0.13 s at 30 Hz,
                                               // so a shot is caught within ~0.13 s and still gets its full flash.
 constexpr double kRecentTtl         = 2.0;    // s without a lit() ask before a ped is forgotten
-constexpr double kSnapStagger       = 0.5;    // s: object and vehicle snapshots are kept at least this far apart, so
-                                              // one frame never pays both worldGetAll walks
 constexpr double kFlashFull         = 0.5;    // s a shot lights the shooter at 1.0
 constexpr double kFlashFade         = 0.5;    // s over which the flash then fades to 0
 constexpr double kDebugEvery        = 5.0;    // s between debug lines (g_set.debug)
 
 // ---- clock / small helpers ----
-// QPC seconds (GetTickCount64 steps ~15 ms, too coarse for a 0.3 ms cap).
+// QPC seconds (GetTickCount64 steps ~15 ms, too coarse for the scan timing and the demand gate).
 double perfNow() {
     static const double freq = [] {
         LARGE_INTEGER f{};
@@ -117,11 +112,9 @@ bool forwardH(H h, KeroVec3& out) {
 }
 
 // ---- worldGetAll: ViceHook pool reader, checked once and guarded by SEH ----
-bool worldOff_ = false;       // faulted: lamps and headlights stay off for the session (logged once)
-uint64_t dbgKey_ = 0;         // last model key that was not a lamp, for the debug line
+bool worldOff_ = false;        // faulted: headlights stay off for the session (logged once)
 bool worldWaitLogged_ = false; // "worldGetAll not available (yet)" has been logged once
-bool objPoolLogged_ = false;  // "object pool larger than the buffer" has been logged once
-bool vehPoolLogged_ = false;  // "vehicle pool larger than the buffer" has been logged once
+bool vehPoolLogged_ = false;   // "vehicle pool larger than the buffer" has been logged once
 
 // Only POD locals live in this function (__try cannot hold C++ objects with destructors).
 int worldAllSeh(int kind, Entity* out, int cap) {
@@ -139,51 +132,25 @@ int worldAll(int kind, Entity* out, int cap) {
     const int n = worldAllSeh(kind, out, cap);
     if (n >= 0) return n;
     if (n != -11) {   // not ready (ViceHook answers 0 until it has searched the game) or not supported: ask again later
-        if (!worldWaitLogged_) logf("stealthsight: lights: worldGetAll not available (yet); no lamps or headlights until it is");
+        if (!worldWaitLogged_) logf("stealthsight: lights: worldGetAll not available (yet); no headlights until it is");
         worldWaitLogged_ = true;
         return -1;
     }
     worldOff_ = true;
-    logf("stealthsight: lights: worldGetAll faulted; lamps and headlights off for the session");
+    logf("stealthsight: lights: worldGetAll faulted; headlights off for the session");
     return -1;
 }
 
 // ---- state ----
-enum Src { kSrcNone = 0, kSrcLamp, kSrcHead, kSrcInterior, kSrcFlash };
+enum Src { kSrcNone = 0, kSrcHead, kSrcInterior, kSrcFlash };
 const char* srcName(int s) {
     switch (s) {
-    case kSrcLamp: return "lamp";
     case kSrcHead: return "headlight";
     case kSrcInterior: return "interior";
     case kSrcFlash: return "flash";
     default: return "none";
     }
 }
-
-// Lamps (world objects). A kept lamp is re-checked every pool pass; lamps not seen in a pass are dropped.
-struct LampLit {
-    H        h{};
-    KeroVec3 foot{};
-    float    radius = 0.f;
-    bool     on = false;        // not broken (HAS_OBJECT_BEEN_BROKEN answered FALSE)
-    uint32_t seenSeq = 0;       // pass that last saw it
-};
-LampLit  lamps_[kLampMax];
-int      lampN_ = 0;
-
-// Objects whose model is not a lamp, so a pass does not ask the game about them again. One handle per hash slot (a
-// clash just asks again), trusted for kNoLampTtl in case the game hands the same handle bits to a new object.
-struct NoLamp {
-    H        h{};
-    double   checkedAt = -1e9;  // last exists + model answer
-};
-NoLamp   noLamps_[kNoLampSlots];
-
-Entity   objSnap_[kObjBufCap];
-int      objSnapN_ = 0, objPool_ = 0, objCursor_ = 0;
-uint32_t objSeq_ = 0;
-bool     objPassOpen_ = false;
-double   objNextAt_ = 0.0;
 
 // Cars with a living driver (headlights assumed on at night).
 struct CarLit {
@@ -201,6 +168,7 @@ int      vehSnapN_ = 0, vehPool_ = 0, vehCursor_ = 0;
 uint32_t vehSeq_ = 0;
 bool     vehPassOpen_ = false;
 double   vehNextAt_ = 0.0;
+double   carScanEvery_ = kCarScanEvery;   // current vehicle scan interval (adaptive backoff, see carsStep)
 
 // Recently asked peds: per-ped muzzle flash and cached interior, sampled every frame by tick().
 struct Recent {
@@ -220,23 +188,21 @@ int      interiorLeft_ = 0;     // interior lookup budget left this frame
 KeroVec3 playerPos_{};
 bool     havePlayer_ = false;
 double   now_ = 0.0;
-bool     cleared_ = true;       // tables are empty (off, day, weather off, or before the first tick)
+double   lastLitAt_ = -1e9;     // QPC seconds of the last lit() ask (demand gate)
+bool     cleared_ = true;       // tables are empty (off, day, weather off, demand lapsed, or before the first tick)
 float    lastPlayerLit_ = -1.f; // last lit(player, ...) answer; negative = not asked since the last clear
 int      lastPlayerSrc_ = kSrcNone;
 
 double   dbgNextAt_ = -1.0;     // negative: window not running (g_set.debug off)
 double   dbgTickSum_ = 0.0, dbgTickMax_ = 0.0;
-long long dbgTicks_ = 0, dbgObjsWin_ = 0, dbgHitsWin_ = 0;
-double   dbgObjSnapSum_ = 0.0, dbgObjSnapMax_ = 0.0;   // ms spent inside worldGetAll(objects) in this window
+long long dbgTicks_ = 0;
 double   dbgVehSnapSum_ = 0.0, dbgVehSnapMax_ = 0.0;   // ms spent inside worldGetAll(vehicles) in this window
-long long dbgObjSnapsWin_ = 0, dbgVehSnapsWin_ = 0;    // snapshot calls in this window (for the averages)
+long long dbgVehSnapsWin_ = 0;                         // snapshot calls in this window (for the average)
 
 void clearState() {
-    lampN_ = 0;
-    for (NoLamp& e : noLamps_) e = NoLamp{};
-    objSnapN_ = 0; objPool_ = 0; objCursor_ = 0; objPassOpen_ = false; objNextAt_ = 0.0;
     carN_ = 0; carRefCursor_ = 0;
     vehSnapN_ = 0; vehPool_ = 0; vehCursor_ = 0; vehPassOpen_ = false; vehNextAt_ = 0.0;
+    carScanEvery_ = kCarScanEvery;   // demand (re)starting: scan at the base interval again
     recentN_ = 0; recentCursor_ = 0;
     for (int i = 0; i < kRecentMax; ++i) recents_[i] = Recent{};
     playerRec_ = Recent{};
@@ -244,129 +210,18 @@ void clearState() {
     havePlayer_ = false;
     interiorLeft_ = 0;
     now_ = 0.0;
+    lastLitAt_ = -1e9;
     lastPlayerLit_ = -1.f;
     lastPlayerSrc_ = kSrcNone;
-    dbgNextAt_ = -1.0; dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;
-    dbgObjSnapSum_ = 0.0; dbgObjSnapMax_ = 0.0; dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0;
-    dbgObjSnapsWin_ = 0; dbgVehSnapsWin_ = 0;
+    dbgNextAt_ = -1.0; dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0;
+    dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0; dbgVehSnapsWin_ = 0;
     cleared_ = true;
     // worldOff_ and the poolLogged_ flags are ViceHook session facts and log-once guards: they survive stop().
 }
 
 void dropWorldLists() {
-    lampN_ = 0;
-    objSnapN_ = 0; objPool_ = 0; objCursor_ = 0; objPassOpen_ = false;
     carN_ = 0; carRefCursor_ = 0;
     vehSnapN_ = 0; vehPool_ = 0; vehCursor_ = 0; vehPassOpen_ = false;
-}
-
-// ---- lamps ----
-LampLit* findLampLit(H h) {
-    for (int i = 0; i < lampN_; ++i)
-        if (sight::same(lamps_[i].h, h)) return &lamps_[i];
-    return nullptr;
-}
-NoLamp& noLampSlot(H h) {
-    uint64_t x = (uint64_t(h.a) ^ (uint64_t(h.b) << 1)) * 0x9E3779B97F4A7C15ull;
-    return noLamps_[(x >> 40) & uint64_t(kNoLampSlots - 1)];
-}
-void removeLamp(LampLit* e) {
-    const int i = int(e - lamps_);
-    lamps_[i] = lamps_[--lampN_];
-}
-// A pool pass finished: any lamp it did not see is forgotten (gone, changed model or out of range).
-void finishObjPass() {
-    for (int i = 0; i < lampN_;) {
-        if (lamps_[i].seenSeq != objSeq_) lamps_[i] = lamps_[--lampN_];
-        else ++i;
-    }
-}
-
-void lampsStep(double now) {
-    if (worldOff_) return;
-    if (!objPassOpen_ && now >= objNextAt_) {
-        // One pool snapshot per frame: keep the vehicle snapshot off this frame (kSnapStagger), and do not also
-        // run the classification slice below on it: the next frame starts the slice.
-        if (!vehPassOpen_ && vehNextAt_ < now + kSnapStagger) vehNextAt_ = now + kSnapStagger;
-        const double ts = perfNow();
-        const int n = worldAll(VH_WORLD_OBJECTS, objSnap_, kObjBufCap);
-        if (g_set.debug) {
-            const double ms = (perfNow() - ts) * 1000.0;
-            dbgObjSnapSum_ += ms; ++dbgObjSnapsWin_;
-            if (ms > dbgObjSnapMax_) dbgObjSnapMax_ = ms;
-        }
-        if (n < 0) { if (worldOff_) dropWorldLists(); objNextAt_ = now + kWorldRetry; return; }
-        objPool_ = n;
-        objSnapN_ = n > kObjBufCap ? kObjBufCap : n;
-        objCursor_ = 0;
-        objNextAt_ = now + kLampScanEvery;
-        ++objSeq_;
-        objPassOpen_ = true;
-        if (n > kObjBufCap && !objPoolLogged_) {
-            objPoolLogged_ = true;
-            logf("stealthsight: lights: object pool %d is larger than the %d buffer; only the first %d handles are checked",
-                 n, kObjBufCap, kObjBufCap);
-        }
-        if (objSnapN_ == 0) {
-            finishObjPass();
-            objPassOpen_ = false;
-        }
-        return;   // snapshot frame: the slice starts on the next frame
-    }
-    if (!objPassOpen_) return;
-
-    const double t0 = perfNow();
-    int done = 0;
-    while (objCursor_ < objSnapN_ && done < kObjPerFrame) {
-        if (done > 0 && (perfNow() - t0) * 1000.0 >= kObjMsCap) break;   // one object at least per frame: progress is sure
-        const H h{objSnap_[objCursor_].a, objSnap_[objCursor_].b};
-        ++objCursor_;
-        ++done;
-        if (!sight::valid(h)) continue;
-
-        NoLamp& c = noLampSlot(h);
-        if (sight::same(c.h, h) && (now - c.checkedAt) < kNoLampTtl) {   // known not to be a lamp: no natives
-            ++dbgHitsWin_;
-            continue;
-        }
-        ++dbgObjsWin_;                // classified: exists -> model -> findLamp -> (lamp) coords -> broken
-        if (!existsH(h)) {
-            if (LampLit* old = findLampLit(h)) removeLamp(old);
-            continue;
-        }
-        uint64_t key = 0;             // natives.h types GET_ENTITY_MODEL as a 32-bit Hash; the key is 64-bit
-        if (!nat::call<uint64_t>(kModel, "GET_ENTITY_MODEL", &key, toEntity(h))) continue;   // no answer: retry next pass
-        const Lamp* lm = findLamp(key);
-        if (!lm) {
-            c.h = h; c.checkedAt = now; dbgKey_ = key;
-            if (LampLit* old = findLampLit(h)) removeLamp(old);   // was a lamp; this handle is not one now
-            continue;
-        }
-        KeroVec3 foot;
-        if (!coordsH(h, foot)) continue;
-        if (!havePlayer_ || dist3(foot, playerPos_) > kLampKeepRange) continue;   // unseen: dropped at pass end
-        BOOL broken = FALSE;          // p1 = "also count detached": untested guess FALSE (only broken counts)
-        const bool answered = nat::call<BOOL>(kBroken, "HAS_OBJECT_BEEN_BROKEN", &broken, toEntity(h), BOOL(FALSE));
-        const bool on = answered && broken == FALSE;   // broken = not lit; no answer = dark too
-        LampLit* e = findLampLit(h);
-        if (!e) {
-            if (lampN_ < kLampMax) e = &lamps_[lampN_++];
-            else {
-                for (int i = 0; i < lampN_; ++i)
-                    if (lamps_[i].seenSeq != objSeq_) { e = &lamps_[i]; break; }
-            }
-        }
-        if (!e) continue;             // bounded: kLampMax lamps already kept and all seen this pass
-        e->h = h;
-        e->foot = foot;
-        e->radius = lm->radius;
-        e->on = on;
-        e->seenSeq = objSeq_;
-    }
-    if (objCursor_ >= objSnapN_) {
-        finishObjPass();
-        objPassOpen_ = false;
-    }
 }
 
 // ---- cars (headlights) ----
@@ -386,19 +241,27 @@ void finishVehPass() {
 void carsStep(double now) {
     if (worldOff_) return;
     if (!vehPassOpen_ && now >= vehNextAt_) {
-        if (!objPassOpen_ && objNextAt_ < now + kSnapStagger) objNextAt_ = now + kSnapStagger;
         const double ts = perfNow();
         const int n = worldAll(VH_WORLD_VEHICLES, vehSnap_, kCarBufCap);
+        const double ms = (perfNow() - ts) * 1000.0;   // timed always: the adaptive backoff needs it
         if (g_set.debug) {
-            const double ms = (perfNow() - ts) * 1000.0;
             dbgVehSnapSum_ += ms; ++dbgVehSnapsWin_;
             if (ms > dbgVehSnapMax_) dbgVehSnapMax_ = ms;
         }
         if (n < 0) { if (worldOff_) dropWorldLists(); vehNextAt_ = now + kWorldRetry; return; }
+        // Adaptive backoff: the vehicle pool walk is expensive (measured 13.2-13.7 ms for 60-308 cars), so a
+        // call slower than kCarSlowMs doubles the next interval (up to kCarScanMax); a fast call (or demand
+        // restarting, see clearState) puts it back to kCarScanEvery.
+        if (ms > kCarSlowMs) {
+            carScanEvery_ *= 2.0;
+            if (carScanEvery_ > kCarScanMax) carScanEvery_ = kCarScanMax;
+        } else {
+            carScanEvery_ = kCarScanEvery;
+        }
         vehPool_ = n;
         vehSnapN_ = n > kCarBufCap ? kCarBufCap : n;
         vehCursor_ = 0;
-        vehNextAt_ = now + kCarScanEvery;
+        vehNextAt_ = now + carScanEvery_;
         ++vehSeq_;
         vehPassOpen_ = true;
         if (n > kCarBufCap && !vehPoolLogged_) {
@@ -562,18 +425,6 @@ void sampleRecent(double now) {
     if (recentN_ == 0) recentCursor_ = 0;
 }
 
-float lampBrightness(const LampLit& l, const KeroVec3& pos) {
-    if (!l.on || l.radius <= 0.f) return 0.f;
-    const float dz = pos.z - l.foot.z;
-    if (dz > kLampSameLevel || dz < -kLampSameLevel) return 0.f;   // lamp on another level
-    const float dx = pos.x - l.foot.x, dy = pos.y - l.foot.y;
-    const float d = std::sqrt(dx * dx + dy * dy);                  // horizontal distance to the foot
-    const float full = l.radius * kLampFullFrac;
-    if (d <= full) return 1.f;                                     // full inside 40% of the radius
-    if (d >= l.radius) return 0.f;                                 // nothing at the radius
-    return 1.f - smooth01((d - full) / (l.radius - full));         // smooth in between
-}
-
 float headlightBrightness(const CarLit& c, const KeroVec3& pos) {
     const float dx = pos.x - c.pos.x, dy = pos.y - c.pos.y, dz = pos.z - c.pos.z;
     const float d2 = dx * dx + dy * dy + dz * dz;
@@ -589,9 +440,8 @@ void debugStep(double now, double tickMs) {
     if (!g_set.debug) { dbgNextAt_ = -1.0; return; }
     if (dbgNextAt_ < 0.0) {   // switched on: a fresh window starts here
         dbgNextAt_ = now + kDebugEvery;
-        dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;
-        dbgObjSnapSum_ = 0.0; dbgObjSnapMax_ = 0.0; dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0;
-        dbgObjSnapsWin_ = 0; dbgVehSnapsWin_ = 0;
+        dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0;
+        dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0; dbgVehSnapsWin_ = 0;
     }
     dbgTickSum_ += tickMs;
     ++dbgTicks_;
@@ -599,26 +449,20 @@ void debugStep(double now, double tickMs) {
     if (now < dbgNextAt_) return;
     dbgNextAt_ = now + kDebugEvery;
 
-    int on = 0;
-    for (int i = 0; i < lampN_; ++i) if (lamps_[i].on) ++on;
     char pbuf[48];
     if (lastPlayerLit_ < 0.f) std::snprintf(pbuf, sizeof pbuf, "n/a (not asked yet)");
     else std::snprintf(pbuf, sizeof pbuf, "%.2f (%s)", double(lastPlayerLit_), srcName(lastPlayerSrc_));
     const double avg = dbgTicks_ > 0 ? dbgTickSum_ / double(dbgTicks_) : 0.0;
-    // objsnap/vehsnap: time spent inside the worldGetAll calls themselves (not the slices): average/max ms per
-    // call and how many calls were made in this window. A window can have 2-3 object and vehicle snapshots.
-    const double objSnapAvg = dbgObjSnapsWin_ > 0 ? dbgObjSnapSum_ / double(dbgObjSnapsWin_) : 0.0;
+    // vehsnap: time spent inside the worldGetAll(vehicles) call itself (not the slices): average/max ms per
+    // call and how many calls were made in this window. "veh every" is the current scan interval (backoff).
     const double vehSnapAvg = dbgVehSnapsWin_ > 0 ? dbgVehSnapSum_ / double(dbgVehSnapsWin_) : 0.0;
-    logf("stealthsight: lights: obj pool %d snap %d/%d, veh pool %d snap %d/%d, objs %lld cached %lld, last key %016llX, "
-         "objsnap avg %.3f max %.3f ms (%lld), vehsnap avg %.3f max %.3f ms (%lld), "
-         "lamps %d on of %d, cars %d, recent %d, tick avg %.3f ms worst %.3f ms (%lld), player lit %s",
-         objPool_, objSnapN_, kObjBufCap, vehPool_, vehSnapN_, kCarBufCap, dbgObjsWin_, dbgHitsWin_, (unsigned long long)dbgKey_,
-         objSnapAvg, dbgObjSnapMax_, dbgObjSnapsWin_, vehSnapAvg, dbgVehSnapMax_, dbgVehSnapsWin_,
-         on, lampN_, carN_, recentN_, avg, dbgTickMax_, dbgTicks_, pbuf);
+    logf("stealthsight: lights: veh pool %d snap %d/%d, cars %d, recent %d, veh every %.1f s, "
+         "vehsnap avg %.3f max %.3f ms (%lld), tick avg %.3f ms worst %.3f ms (%lld), player lit %s",
+         vehPool_, vehSnapN_, kCarBufCap, carN_, recentN_, carScanEvery_,
+         vehSnapAvg, dbgVehSnapMax_, dbgVehSnapsWin_, avg, dbgTickMax_, dbgTicks_, pbuf);
 
-    dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0; dbgObjsWin_ = 0; dbgHitsWin_ = 0;
-    dbgObjSnapSum_ = 0.0; dbgObjSnapMax_ = 0.0; dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0;
-    dbgObjSnapsWin_ = 0; dbgVehSnapsWin_ = 0;
+    dbgTickSum_ = 0.0; dbgTickMax_ = 0.0; dbgTicks_ = 0;
+    dbgVehSnapSum_ = 0.0; dbgVehSnapMax_ = 0.0; dbgVehSnapsWin_ = 0;
 }
 
 }  // namespace
@@ -630,10 +474,16 @@ void tick() {
     }
     const double t = perfNow();
     now_ = t;
+    // Demand gate: lit() is only called when a look is scored. Without a look in the last kDemandWindow there
+    // is nobody to light, so drop the tables once (cheap) and return without touching any native. The first
+    // looks after a gap have no car data until the vehicle scan and its slices finish; that is acceptable.
+    if ((t - lastLitAt_) > kDemandWindow) {
+        if (!cleared_) clearState();
+        return;
+    }
     cleared_ = false;
     refreshPlayer();
     sampleRecent(t);
-    lampsStep(t);
     carsStep(t);
     carsRefresh(t);
     const double tickMs = g_set.debug ? (perfNow() - t) * 1000.0 : 0.0;
@@ -645,14 +495,13 @@ void stop() { clearState(); }
 float lit(KeroHandle who, KeroVec3 pos) {
     // Day, weather off or the setting off: dark (tick() drops its tables itself).
     if (!g_set.lights || !g_set.weather || !core::night()) return 0.f;
+    // Demand: tick() keeps scanning and sampling while looks keep coming (QPC directly, so an ask registers
+    // even before the next tick). No natives are called here.
+    lastLitAt_ = perfNow();
     const Recent* r = cleared_ ? nullptr : recentSlot(who);   // registers the ask (or touches it) for sampling
 
     float best = 0.f;
     int src = kSrcNone;
-    for (int i = 0; i < lampN_; ++i) {
-        const float v = lampBrightness(lamps_[i], pos);
-        if (v > best) { best = v; src = kSrcLamp; }
-    }
     for (int i = 0; i < carN_; ++i) {
         const float v = headlightBrightness(cars_[i], pos);
         if (v > best) { best = v; src = kSrcHead; }
@@ -671,11 +520,9 @@ float lit(KeroHandle who, KeroVec3 pos) {
     return best;
 }
 
-// Light sources known now (lit lamps and driven cars), for the menu.
+// Light sources known now (driven cars), for the menu.
 int count() {
-    int n = carN_;
-    for (int i = 0; i < lampN_; ++i) if (lamps_[i].on) ++n;
-    return n;
+    return carN_;
 }
 
 }  // namespace sight::lights
