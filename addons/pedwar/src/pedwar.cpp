@@ -14366,7 +14366,7 @@ void manhuntPass(double dt) {
                                  "Share of each gang that keeps fighting during a truce. Takes effect next war.",
                                  kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr));
         saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Manhunt",
-                                   "With Police truce active, partner gangs actively hunt hostile factions and truce police (and other law), and with Ally assist active allies hunt hostile law out to 150 m instead of standing around. Default off.",
+                                   "When on, truce gangs and truce police hunt their enemies in the truce area, and Ally assist allies hunt hostile law out to 150 m. Default off.",
                                    g_manhunt, onManhunt, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce area",
                                  "Area around the zone centre where ambient police count for the truce and truce police "
