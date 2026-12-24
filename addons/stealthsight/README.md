@@ -3,8 +3,8 @@
 Stealth Sight is a Kerosene addon for GTA VI (`StealthSight.asi`). It makes peds aim worse when they cannot
 see their target well, can make a ped that loses sight of you stop and search the last place it saw you
 instead of fighting on (experimental), and can make calm peds ignore you when they can hardly see you
-(experimental). At night, an option makes nearby vehicle headlights, being indoors or just having fired
-count as light.
+(experimental). At night, an option makes nearby lit lamps, vehicle headlights, being indoors or just
+having fired count as light.
 
 ## What it does
 
@@ -40,14 +40,17 @@ changes its look-around step while it can see you.
 ### Lights at night
 
 "Lights at night" (under General, off by default) needs "Weather and night" on. At night, a target's spot
-counts as lit when it is near vehicle headlights, indoors, or just after a shot was fired.
+counts as lit when it is near a lit lamp, near vehicle headlights, indoors, or just after a shot was fired.
+Lamps are found by scanning the game's object pool for the models listed in `src/lamps.cpp`, and only while
+looks are being scored. Streetlights have not been seen in the object pool in a live probe; the one lamp kind
+that did appear there was a wall light (`prop_am_walllight_54a`). The table still covers every lamp model
+from `objects.txt` in case others appear.
 Light only eases the night part of the score toward no night penalty: it never makes a target easier to see
 than in daylight, weather still applies in full, and no penalty is floored, capped or softened. With
-the option off, light changes nothing. Map lamps and streetlights are not scanned, because the game's
-object pool does not contain them in game tests; lights come from vehicle headlights, interiors and
-gunfire flash. It is an estimate: headlights are assumed to be on, and no game function reads the actual
-light level, so the cone, brightness and timing values in `src/lights.cpp` are untested guesses. The light
-scan only runs while a look is being scored, so a session without fights costs nothing.
+the option off, light changes nothing. It is an estimate: headlights are assumed to be on, and no game
+function reads the actual light level, so the lamp radii, cone, brightness and timing values in
+`src/lights.cpp` and `src/lamps.cpp` are untested guesses. The light scans only run while a look is being
+scored, so a session without fights costs nothing.
 
 ### Calm peds
 
@@ -84,8 +87,9 @@ deliberately conservative because ray cost is unmeasured:
   0.5 s poll; named in `src/player.cpp`) are untested guesses too;
 - calm peds and the light estimate have never been probed in the game. For lights, headlights are
   assumed on and no function reads light level; the headlight cone, interior brightness and flash timing
-  are guesses named in `src/lights.cpp` (map lamps are not scanned: the game's object pool held none in
-  game tests). The calm peds thresholds and radius are guesses
+  are guesses named in `src/lights.cpp`. Lamps are scanned from the object pool while looks are scored, but
+  a live probe only ever found one lamp model there (`prop_am_walllight_54a`); streetlights were not observed
+  in the pool, so lamp coverage in real play is largely unmeasured. The calm peds thresholds and radius are guesses
   named in `src/calm.cpp`, and the side effect that a calm ped ignoring you also ignores other things
   around it is unmeasured.
 
@@ -98,8 +102,8 @@ deliberately conservative because ray cost is unmeasured:
 - `src/pairs.cpp` — part 2: peds fighting each other.
 - `src/calm.cpp` — part 3: calm peds that notice you less.
 - `src/lights.cpp` — Lights at night: how lit a target's spot is (0 to 1) from nearby light sources.
-- `src/lamps.cpp` — lamp model data, kept for reference but no longer used by `src/lights.cpp` (the game's
-  object pool contained no streetlights in game tests).
+- `src/lamps.cpp` — lamp model table (280 models from `objects.txt`, with per-kind radius guesses), used by
+  `src/lights.cpp` to recognise lamp objects in the game's object pool.
 - `src/main.cpp` — addon entry points, menu, settings, tick order.
 - `src/sight.h` — the shared contract between core and its users. Do not edit it casually.
 - `src/native.h`, `src/lamps.h` — shared native guard and lamp interface.
