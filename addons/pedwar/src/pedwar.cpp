@@ -1487,6 +1487,13 @@ struct AircraftRun {
     int seatLauncherTries[kAirCrewCap] = {};     // launcher arm attempts for this designation
     int seatLauncherGives[kAirCrewCap] = {};     // re-equip attempts since the launcher was last confirmed in hand
     int seatLauncherTotal[kAirCrewCap] = {};     // re-equip attempts for this designation (cap kAirLauncherEquipTotalMax)
+    // 0.5.13 launcher-hold diagnostic: the give only proves the item is in the inventory; the summary's "armed" and
+    // the in-hand lines follow the weapon-0 read instead. Counted = this designation was confirmed in hand at least
+    // once (counted in the summary once); LostLogged = the loss after that confirmation was logged once;
+    // InHandAt = g_elapsed when the tracked launcher was last seen in hand (time from loss to detection).
+    bool seatLauncherCounted[kAirCrewCap] = {};
+    bool seatLauncherLostLogged[kAirCrewCap] = {};
+    double seatLauncherInHandAt[kAirCrewCap] = {};
     // launcher gunner vehicle-target scan (once a second, see updateAircraft)
     double vehScanAt = -1e9;
     KeroHandle vehTarget{};
@@ -1960,12 +1967,20 @@ struct AirLauncherResult {
     uint32_t hash = 0;
     unsigned seq = 0;    // arm-queue seq of the item that produced this result (stale results are dropped)
     unsigned epoch = 0;  // war the result belongs to
+    // 0.5.13 launcher-hold diagnostic: what the weapon-0 ammo read (`ped_ammo_get(ped, 0)`) answered at the verdict
+    // (KEROSENE_OK = the tracked launcher was the weapon in hand, KEROSENE_UNSUPPORTED = another, untracked weapon
+    // was in hand, KEROSENE_BAD_ARG = nothing in hand, KEROSENE_ERROR = the give itself failed) and the tracked
+    // launcher rounds at the verdict (-1 = untracked / read failed).
+    int32_t heldRc = 0;
+    int32_t tracked = -1;
 };
 std::vector<AirLauncherResult> g_airLauncherResults;
 std::mutex g_airLauncherResultMutex;
-void postAirLauncherResult(const KeroHandle& h, int kind, bool ok, uint32_t hash, unsigned seq, unsigned epoch) {
+void postAirLauncherResult(const KeroHandle& h, int kind, bool ok, uint32_t hash, unsigned seq, unsigned epoch,
+                           int32_t heldRc = 0, int32_t tracked = -1) {
     std::lock_guard<std::mutex> lock(g_airLauncherResultMutex);
-    g_airLauncherResults.push_back(AirLauncherResult{h, kind, ok, hash, seq, epoch ? epoch : g_warEpoch.load()});
+    g_airLauncherResults.push_back(
+        AirLauncherResult{h, kind, ok, hash, seq, epoch ? epoch : g_warEpoch.load(), heldRc, tracked});
 }
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
                     int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
@@ -3288,23 +3303,41 @@ void armJob(void* user) {
                                 }
                             }
                         }
-                        postAirLauncherResult(it.h, 0, ok, ok ? gotHash : 0, it.seq, itemEpoch);
+                        // 0.5.13 launcher-hold diagnostic: ped_give_weapon OK only proves the item is in the
+                        // inventory (tracked by hash), not that the ped holds it. Read the weapon in hand right
+                        // away so the arm verdict says which it was and how many seconds the hand holds it.
+                        int32_t heldRc = KEROSENE_ERROR;
+                        int32_t trackedRounds = -1;
+                        if (ok && hasAmmoGet()) {
+                            int32_t total = 0;
+                            heldRc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
+                            if (g_api->ped_ammo_get(g_api->context, it.h, gotHash, &trackedRounds) != KEROSENE_OK)
+                                trackedRounds = -1;
+                        }
+                        postAirLauncherResult(it.h, 0, ok, ok ? gotHash : 0, it.seq, itemEpoch, heldRc, trackedRounds);
                     }
                 } else if (it.kind == ARM_AIR_LAUNCHER_EQUIP) {
                     // 0.5.13 aircraft launchers: put the already tracked launcher back in hand while seated. Ammo 0
                     // is the same single-round re-equip as reequipTrackedGun and no ped_ammo_set runs here, so the
                     // tracked launcher rounds are never refilled. In hand = tracker holds the hash AND weapon 0 is
-                    // the tracked weapon (same proof as ARM_LAUNCHER_EQUIP).
+                    // the tracked weapon (same proof as ARM_LAUNCHER_EQUIP). 0.5.13 launcher-hold diagnostic: the
+                    // weapon-0 rc and the tracked rounds are reported with the verdict.
                     bool inHand = false;
+                    int32_t heldRc = KEROSENE_ERROR;
+                    int32_t trackedRounds = -1;
                     if (it.gunHash && hasGiveWeapon() && reequipTrackedGun(it.h, it.gunHash) == KEROSENE_OK) {
-                        if (!hasAmmoGet()) inHand = true;
-                        else {
+                        if (!hasAmmoGet()) {
+                            inHand = true;
+                            heldRc = KEROSENE_OK;
+                        } else {
                             int32_t tracked = 0, total = 0;
-                            inHand = g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked) == KEROSENE_OK &&
-                                     g_api->ped_ammo_get(g_api->context, it.h, 0u, &total) == KEROSENE_OK;
+                            const int32_t trc = g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked);
+                            if (trc == KEROSENE_OK) trackedRounds = tracked;
+                            heldRc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
+                            inHand = trc == KEROSENE_OK && heldRc == KEROSENE_OK;
                         }
                     }
-                    postAirLauncherResult(it.h, 1, inHand, it.gunHash, it.seq, itemEpoch);
+                    postAirLauncherResult(it.h, 1, inHand, it.gunHash, it.seq, itemEpoch, heldRc, trackedRounds);
                 } else if (it.kind == ARM_RESTORE) {
                     // 0.5.13 review B4/M2: normal current-tier loadout after a launcher role ended. carryRounds is
                     // the restored round count (the saved pre-launcher rifle count, else the launcher rounds left,
@@ -6221,6 +6254,19 @@ void resetAirLauncherSeat(AircraftRun& a, int c) {
     a.seatLauncherTries[c] = 0;
     a.seatLauncherGives[c] = 0;
     a.seatLauncherTotal[c] = 0;
+    a.seatLauncherCounted[c] = false;
+    a.seatLauncherLostLogged[c] = false;
+    a.seatLauncherInHandAt[c] = 0.0;
+}
+// 0.5.13 launcher-hold diagnostic: the tracked launcher was confirmed as the weapon in hand for this seat. The first
+// confirmation is what the war summary's "armed" counts (a landed give alone no longer counts); every confirmation
+// stamps the time so a later loss can log how long ago it was last in hand.
+void launcherConfirmedInHand(AircraftRun& a, int c) {
+    if (!a.seatLauncherCounted[c]) {
+        a.seatLauncherCounted[c] = true;
+        ++g_airLArmed;
+    }
+    a.seatLauncherInHandAt[c] = g_elapsed;
 }
 // Queue the worker arm item (ARM_AIR_LAUNCHER) for a designated seat; counts the attempt. Returns the item seq
 // (0 = not queued).
@@ -6308,7 +6354,6 @@ void applyAirLauncherResults() {
                         a.seatLauncherHash[c] = r.hash;
                         a.seatLauncherSeq[c] = 0;
                         a.seatLauncherGives[c] = 0;
-                        ++g_airLArmed;
                         int32_t rounds = -1;
                         if (warAmmoOn() && hasAmmoGet() &&
                             g_api->ped_ammo_get(g_api->context, a.crew[c], r.hash, &rounds) != KEROSENE_OK)
@@ -6316,8 +6361,21 @@ void applyAirLauncherResults() {
                         char roundsText[24];
                         if (rounds >= 0) std::snprintf(roundsText, sizeof roundsText, "%d rounds tracked", int(rounds));
                         else std::snprintf(roundsText, sizeof roundsText, "ammo untracked");
-                        logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher gunner armed (%08X, %s)", a.index, c, r.hash,
-                             roundsText);
+                        // 0.5.13 launcher-hold: the give only proves the item is in the inventory, tracked by hash.
+                        // In hand is the worker's weapon-0 read taken right after the give; it is logged either
+                        // way (never "armed" without saying which), and the summary's "armed" counts this
+                        // designation only once the launcher is confirmed in hand. With the launcher untracked
+                        // (Finite Ammo off) there is no in-hand proof to read, as in the maintenance pass.
+                        const bool trackedRead = warAmmoOn() && hasAmmoGet();
+                        char handText[64];
+                        if (!trackedRead || r.heldRc == KEROSENE_OK) {
+                            launcherConfirmedInHand(a, c);
+                            std::snprintf(handText, sizeof handText, "in hand");
+                        } else {
+                            std::snprintf(handText, sizeof handText, "out of hand, held read rc %d", int(r.heldRc));
+                        }
+                        logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher gunner armed (%08X, %s, %s)", a.index, c,
+                             r.hash, roundsText, handText);
                     } else if (!airGunnerAlive(a.crew[c])) {
                         dropAirLauncherSeat(a, c, "gunner gone before the arm finished");
                     } else {
@@ -6330,15 +6388,26 @@ void applyAirLauncherResults() {
                         }
                     }
                 } else {
+                    const double sinceGive = g_elapsed - a.seatLauncherAt[c];  // queueing of the re-equip give -> verdict
                     if (r.ok) {
                         a.seatLauncherSeq[c] = 0;
                         a.seatLauncherGives[c] = 0;
                         if (ammoWarnDue(AMMO_WARN_LAUNCHER))
                             logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher back in hand (%08X)", a.index, c, r.hash);
+                        launcherConfirmedInHand(a, c);
                     } else if (!airGunnerAlive(a.crew[c])) {
                         dropAirLauncherSeat(a, c, "gunner gone before the launcher came back");
                     } else {
                         a.seatLauncherSeq[c] = 0;
+                        // 0.5.13 launcher-hold diagnostic: one line per re-equip give (bounded by the 3-attempt cap,
+                        // at least kAirLauncherEquipGapS apart per seat): the give landed or failed, the tracked
+                        // rounds, what the weapon-0 read answered, and the seconds from the give to the verdict.
+                        // KEROSENE_OK would have been r.ok; KEROSENE_UNSUPPORTED = another, untracked weapon is in
+                        // hand; KEROSENE_BAD_ARG = nothing in hand; KEROSENE_ERROR = the give itself failed.
+                        logf(KEROSENE_LOG_INFO,
+                             "air %d: seat %d launcher re-equip %d/%d did not put it in hand (%d rounds tracked, held read rc %d, %.1f s after the give)",
+                             a.index, c, a.seatLauncherGives[c], kAirLauncherEquipMax, int(r.tracked), int(r.heldRc),
+                             sinceGive);
                         if (a.seatLauncherGives[c] >= kAirLauncherEquipMax ||
                             a.seatLauncherTotal[c] >= kAirLauncherEquipTotalMax) {
                             endAirLauncher(a, c, "launcher could not be put back in hand");
@@ -6612,12 +6681,23 @@ void updateAircraft(double dt) {
                             continue;
                         }
                         bool inHand = true;
+                        int32_t heldRc = KEROSENE_OK;
                         if (trackedRead) {
                             int32_t total = 0;
-                            inHand = tracked >= 0 &&
-                                     g_api->ped_ammo_get(g_api->context, a.crew[c], 0u, &total) == KEROSENE_OK;
+                            heldRc = g_api->ped_ammo_get(g_api->context, a.crew[c], 0u, &total);
+                            inHand = tracked >= 0 && heldRc == KEROSENE_OK;
                         }
-                        if (!inHand) {
+                        if (inHand) {
+                            launcherConfirmedInHand(a, c);
+                        } else {
+                            // 0.5.13 launcher-hold diagnostic: once per designation, the first maintenance pass that
+                            // finds a previously confirmed launcher gone, with how long ago it was last in hand.
+                            if (a.seatLauncherCounted[c] && !a.seatLauncherLostLogged[c]) {
+                                a.seatLauncherLostLogged[c] = true;
+                                logf(KEROSENE_LOG_INFO,
+                                     "air %d: seat %d launcher left the hand (last in hand %.1f s earlier; %d rounds tracked, held read rc %d)",
+                                     a.index, c, g_elapsed - a.seatLauncherInHandAt[c], int(tracked), int(heldRc));
+                            }
                             if (a.seatLauncherSeq[c]) {
                                 if (g_elapsed - a.seatLauncherAt[c] < kAirLauncherPendingS)
                                     continue;  // re-equip item still in flight: keep the current target/order
@@ -6716,17 +6796,19 @@ void updateAircraft(double dt) {
                     } else {
                         int32_t lr = -1;
                         bool lInHand = true;
+                        int32_t lHeldRc = KEROSENE_OK;
                         if (warAmmoOn() && hasAmmoGet()) {
                             int32_t lw = 0;
                             if (g_api->ped_ammo_get(g_api->context, a.crew[lSeat], a.seatLauncherHash[lSeat], &lr) !=
                                 KEROSENE_OK)
                                 lr = -1;
-                            lInHand = lr >= 0 && g_api->ped_ammo_get(g_api->context, a.crew[lSeat], 0u, &lw) ==
-                                                     KEROSENE_OK;
+                            lHeldRc = g_api->ped_ammo_get(g_api->context, a.crew[lSeat], 0u, &lw);
+                            lInHand = lr >= 0 && lHeldRc == KEROSENE_OK;
                         }
                         if (lr >= 0 && lInHand) std::snprintf(launcherText, sizeof launcherText, "yes (%d rds)", int(lr));
                         else if (lr >= 0)
-                            std::snprintf(launcherText, sizeof launcherText, "yes (%d rds, out of hand)", int(lr));
+                            std::snprintf(launcherText, sizeof launcherText, "yes (%d rds, out of hand, held rc %d)",
+                                          int(lr), int(lHeldRc));
                         else if (lInHand) std::snprintf(launcherText, sizeof launcherText, "yes");
                         else std::snprintf(launcherText, sizeof launcherText, "armed, not in hand");
                     }

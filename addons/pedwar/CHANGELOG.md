@@ -74,6 +74,22 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
+- **Aircraft launcher hold: honest in-hand accounting and diagnostics (0.5.13-dev, build-validated only, not verified
+  in game)**: in the 2026-12-24 game log the launcher give landed and the launcher stayed tracked (5 rounds) on all
+  four rolled aircraft, but `ped_ammo_get(ped, 0)` never reported the launcher as the weapon in hand - not right
+  after the arm give and not after any of the three re-equips - so each designation ran into the re-equip cap about
+  12 s after arming, fell back to the T2 seat gun and never issued a launcher order. No addon pass takes the weapon
+  away (seat gun, tier upgrade, crew arming, orders and finite-ammo STRIP are ruled out) and no host or ABI change
+  was made; why the game does not report it in hand is unproven, so the fallback is unchanged and diagnostics were
+  added instead: the arm line now ends with `in hand | out of hand, held read rc R` (the worker's weapon-0 read right
+  after the give: 0 = tracked launcher in hand, 11 = another untracked weapon in hand, 2 = nothing in hand, 1 = the
+  give failed); each re-equip verdict logs `air N: seat S launcher re-equip G/3 did not put it in hand (T rounds
+  tracked, held read rc R, S s after the give)`; a launcher confirmed in hand and then found gone logs once `air N:
+  seat S launcher left the hand (last in hand S s earlier; T rounds tracked, held read rc R)`; the 10 s combat line
+  shows `out of hand, held rc R`. The war summary's `aircraft launchers: ... armed A` now counts designations where
+  the tracked launcher was confirmed as the weapon in hand at least once (previously it counted the landed give), so
+  a give that never reaches the hand no longer counts or logs as armed; `failed to arm` stays "never got a tracked
+  launcher given". README updated; firing from the seat stays unverified in game.
 - **No safe spawn point from Kerosene `spawn_ped_placed` (0.5.13-dev, compiled only, not tested ingame; needs a
   future host that returns `KEROSENE_NOT_FOUND` for placement)**: `KEROSENE_NOT_FOUND` now returns from `spawnOne`
   without blacklisting the model and without trying other models. Initial deployment keeps trying a group's
