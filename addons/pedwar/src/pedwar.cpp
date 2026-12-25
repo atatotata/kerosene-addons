@@ -74,6 +74,9 @@ constexpr int kSideCount = 6;
 constexpr int kHoldoutBase = kSideCount;
 constexpr int kOwnedSideCount = kSideCount + kMaxFactions;
 constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a whole war
+constexpr int kNoSafeRunSkip = 6;  // consecutive KEROSENE_NOT_FOUND answers that skip one deployment group
+constexpr int kWaveNoSafeBreak = 3;  // consecutive KEROSENE_NOT_FOUND answers that stop one reinforcement wave
+constexpr double kWaveAnchorCooldownS = 90.0;  // a faction whose wave anchor had no safe place waits this long
 constexpr float kPi = 3.14159265358979f;
 constexpr double kCorpseDespawnDelay = 8.0;  // dead fighters free their world-ped slot after this many seconds
 constexpr int kCoverCarCap = 4;
@@ -381,6 +384,9 @@ bool g_world = false;
 std::atomic<bool> g_live{false};
 std::atomic<bool> g_cancelSpawn{false};
 std::atomic<bool> g_spawnFailed{false};
+std::atomic<bool> g_spawnNoSafe{false};  // why g_spawnFailed was raised: no safe place, not a model/other failure
+std::atomic<unsigned> g_noSafeDeployMask{0};  // sides with zero spawned peds whose deployment group hit no-safe answers
+std::atomic<double> g_waveAnchorCooldownUntil[kMaxFactions]{};  // per faction; reset in startWar
 std::atomic<unsigned> g_warEpoch{0};
 
 KeroMenu g_root = 0, g_zoneMenu = 0, g_factionsMenu = 0, g_reinfMenu = 0, g_youMenu = 0, g_safetyMenu = 0;
@@ -4522,6 +4528,10 @@ struct StartCtx {
     int animalsDone = 0;
     int made = 0;
     // fighters this deployment has spawned in total
+    int noSafeRun = 0;  // consecutive KEROSENE_NOT_FOUND answers in the current group (reset on success/switch)
+    bool groupMade = false;  // the current faction/animal group has spawned at least one ped
+    bool noSafeSeen = false;  // any no-safe answer in this deployment job
+    bool failedOther = false;  // any non-no-safe spawn failure in this job
     int reserve = 0;
     // 0.5.13 review M1: peds this job still has to spawn (counted as in flight in the room maths)
     KeroVec3 centre;
@@ -4545,6 +4555,8 @@ void startJob(void* user) {
             if (ctx->k >= p.count) {
                 ++ctx->fi;
                 ctx->k = 0;
+                ctx->noSafeRun = 0;
+                ctx->groupMade = false;
                 continue;
             }
             const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], float(g_spawnMin),
@@ -4556,14 +4568,29 @@ void startJob(void* user) {
                 break;
             }
             if (rc == KEROSENE_NOT_FOUND) {
-                // No safe place here: keep the rest of the deployment for later instead of failing the war.
-                logLine(KEROSENE_LOG_WARNING, "spawn: no safe place here; deployment paused and the rest left to later waves");
-                stopped = true;
-                break;
+                // The place, not the model: count the attempt as batch work and keep trying the remaining peds. After
+                // kNoSafeRunSkip consecutive no-safe answers skip the rest of THIS group; other factions still try.
+                ++inBatch;
+                ++ctx->noSafeRun;
+                ctx->noSafeSeen = true;
+                if (!ctx->groupMade) g_noSafeDeployMask.fetch_or(1u << unsigned(ctx->fi));
+                if (ctx->noSafeRun >= kNoSafeRunSkip) {
+                    logf(KEROSENE_LOG_WARNING,
+                         "spawn: no safe place near faction %d after %d consecutive tries; skipping its remaining %d ped(s) for this deployment",
+                         ctx->fi, ctx->noSafeRun, p.count - ctx->k);
+                    ctx->k = p.count;
+                    ctx->noSafeRun = 0;
+                }
+                continue;
             }
+            ctx->noSafeRun = 0;
             if (rc == KEROSENE_OK) {
                 ++inBatch;
                 ++ctx->made;
+                ctx->groupMade = true;
+                g_noSafeDeployMask.fetch_and(~(1u << unsigned(ctx->fi)));
+            } else {
+                ctx->failedOther = true;
             }
         } else if (ctx->animalsDone < ctx->animals) {
             const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
@@ -4576,13 +4603,27 @@ void startJob(void* user) {
                 break;
             }
             if (rc == KEROSENE_NOT_FOUND) {
-                logLine(KEROSENE_LOG_WARNING, "spawn: no safe place here; deployment paused and the rest left to later waves");
-                stopped = true;
-                break;
+                ++inBatch;
+                ++ctx->noSafeRun;
+                ctx->noSafeSeen = true;
+                if (!ctx->groupMade) g_noSafeDeployMask.fetch_or(1u << unsigned(kAnimalFaction));
+                if (ctx->noSafeRun >= kNoSafeRunSkip) {
+                    logf(KEROSENE_LOG_WARNING,
+                         "spawn: no safe place near the animal anchor after %d consecutive tries; skipping the remaining %d animal(s) for this deployment",
+                         ctx->noSafeRun, ctx->animals - ctx->animalsDone);
+                    ctx->animalsDone = ctx->animals;
+                    ctx->noSafeRun = 0;
+                }
+                continue;
             }
+            ctx->noSafeRun = 0;
             if (rc == KEROSENE_OK) {
                 ++inBatch;
                 ++ctx->made;
+                ctx->groupMade = true;
+                g_noSafeDeployMask.fetch_and(~(1u << unsigned(kAnimalFaction)));
+            } else {
+                ctx->failedOther = true;
             }
         } else {
             break;
@@ -4599,7 +4640,10 @@ void startJob(void* user) {
     if (staleNow || stopped || !more) {
         releaseWaveReserve(epoch, ctx->reserve);  // peds this job will never spawn
         ctx->reserve = 0;
-        if (!staleNow && !stopped && ctx->made == 0) g_spawnFailed = true;
+        if (!staleNow && !stopped && ctx->made == 0) {
+            if (ctx->noSafeSeen && !ctx->failedOther) g_spawnNoSafe = true;
+            g_spawnFailed = true;
+        }
         delete ctx;
         return;
     }
@@ -4623,6 +4667,9 @@ struct WaveCtx {
     unsigned epoch;
     SpawnSide side;  // 0.5.13 review 1: side snapshot taken on the UI fiber when this wave was posted
     int reserve = 0;  // 0.5.13 review M1: peds this wave/relocate job still has to spawn (counted in flight)
+    int noSafeRun = 0;  // consecutive KEROSENE_NOT_FOUND answers in this job (reset on success)
+    int made = 0;  // peds this job has spawned (for the relocate lost-count log)
+    bool relocate = false;  // posted by relocatePass after reclaiming fighters
 };
 
 void waveJob(void* user) {
@@ -4631,6 +4678,7 @@ void waveJob(void* user) {
     const unsigned epoch = ctx->epoch;
     std::vector<Fighter> batch;
     bool stopped = false;
+    bool stoppedByNoSafe = false;
     int inBatch = 0;
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
@@ -4640,16 +4688,26 @@ void waveJob(void* user) {
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
+            ctx->noSafeRun = 0;
             stopped = true;
             break;
         }
         if (rc == KEROSENE_NOT_FOUND) {
-            // No safe place here: drop the rest of this wave (reserve released below); the next wave tries again.
-            logLine(KEROSENE_LOG_WARNING, "spawn: no safe place here; reinforcement wave ended early");
-            stopped = true;
-            break;
+            // No safe place here: stop after kWaveNoSafeBreak consecutive answers (reserve released below) and
+            // leave this faction's anchor out of wave selection for kWaveAnchorCooldownS seconds.
+            ++ctx->noSafeRun;
+            if (ctx->noSafeRun >= kWaveNoSafeBreak) {
+                stopped = true;
+                stoppedByNoSafe = true;
+                break;
+            }
+            continue;
         }
-        if (rc == KEROSENE_OK) ++inBatch;
+        ctx->noSafeRun = 0;
+        if (rc == KEROSENE_OK) {
+            ++inBatch;
+            ++ctx->made;
+        }
     }
     logSpawnBatch(batch, ctx->centre, ctx->anchors);
     // 0.5.13 review M1: exactly the committed peds leave the reserve; whatever the job will not spawn (stopped on a
@@ -4659,6 +4717,21 @@ void waveJob(void* user) {
     releaseWaveReserve(epoch, committed);
     ctx->reserve = std::max(0, ctx->reserve - committed);
     const bool stale = g_cancelSpawn || epoch != g_warEpoch.load();
+    const bool noSafeEnded = !stale && (stoppedByNoSafe || (ctx->done >= ctx->count && ctx->noSafeRun > 0));
+    if (noSafeEnded) {
+        // Remember the bad anchor so wave selection gives other factions a turn (bounded wait, not permanent).
+        if (ctx->faction >= 0 && ctx->faction < kMaxFactions)
+            g_waveAnchorCooldownUntil[ctx->faction].store(g_elapsed + kWaveAnchorCooldownS);
+        const int notSpawned = std::max(0, ctx->count - ctx->made);
+        if (ctx->relocate)
+            logf(KEROSENE_LOG_WARNING,
+                 "relocate: no safe place near faction %d anchor after %d consecutive tries; %d of %d reclaimed fighter(s) could not be respawned (lost)",
+                 ctx->faction, ctx->noSafeRun, notSpawned, ctx->count);
+        else
+            logf(KEROSENE_LOG_WARNING,
+                 "spawn: no safe place near faction %d anchor after %d consecutive tries; reinforcement wave stopped (%d of %d not spawned)",
+                 ctx->faction, ctx->noSafeRun, notSpawned, ctx->count);
+    }
     if (stopped || stale || ctx->done >= ctx->count) {
         releaseWaveReserve(epoch, ctx->reserve);
         ctx->reserve = 0;
@@ -4769,6 +4842,7 @@ void relocatePass() {
         for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
         ctx->epoch = g_warEpoch.load();
         ctx->reserve = count;
+        ctx->relocate = true;
         addWaveReserve(ctx->epoch, count);  // 0.5.13 review M1: in flight until committed (or released below)
         g_waveIndex += count;
         room -= count;
@@ -4911,6 +4985,8 @@ void drainPending() {
         f.buster = rollingBusterFor(f.faction);  // 0.5.8: vehicle-buster roll, once at Fighter creation
         configureFighter(f);
         if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: armed with a finite budget
+        if (f.faction >= 0 && f.faction <= kAnimalFaction)
+            g_noSafeDeployMask.fetch_and(~(1u << unsigned(f.faction)));  // this side did deploy after all
         g_fighters.push_back(f);
     }
 }
@@ -9713,6 +9789,9 @@ void startWar() {
     g_coverHintLogged = false;
     const unsigned epoch = ++g_warEpoch;
     resetWaveReserve(epoch);  // 0.5.13 review M1: no in-flight wave peds from the last war
+    g_spawnNoSafe = false;
+    g_noSafeDeployMask = 0;
+    for (int i = 0; i < kMaxFactions; ++i) g_waveAnchorCooldownUntil[i].store(0.0);
     refreshStartLabel();
     char line[160];
     std::snprintf(line, sizeof line, "Ped War: deploying %d x %d fighters%s.", g_planCount, g_perFaction,
@@ -11401,15 +11480,20 @@ void updateWaves(double dt) {
         return;
     }
 
-    int faction = 0;
-    int fewest = factionAlive(0);
-    for (int i = 1; i < g_planCount; ++i) {
+    // Skip an anchor whose recent wave met no safe spawn point (kWaveAnchorCooldownS); if every faction is waiting,
+    // skip this interval and try again next time.
+    int faction = -1;
+    int fewest = 0;
+    const double now = g_elapsed;
+    for (int i = 0; i < g_planCount; ++i) {
+        if (now < g_waveAnchorCooldownUntil[i].load()) continue;
         const int n = factionAlive(i);
-        if (n < fewest) {
-            fewest = n;
+        if (faction < 0 || n < fewest) {
             faction = i;
+            fewest = n;
         }
     }
+    if (faction < 0) return;
 
     KeroVec3 centre = g_zoneCentre;
     if (g_zoneMode == 1 && g_api->player_pos(g_api->context, &centre) != KEROSENE_OK) centre = g_zoneCentre;
@@ -11444,8 +11528,21 @@ void updateStatusEnd(double dt) {
         stopWar("War over: time.");
         return;
     }
-    if (g_endCondition == 1 && !g_fighters.empty() && aliveGroups() <= 1) {
-        stopWar("War over: one side left standing.");
+    // Last standing waits until no deployment/wave/relocate reserve is in flight, so a side still deploying cannot
+    // look eliminated; if a side never deployed because of no-safe answers, say so instead of blaming the war.
+    if (g_endCondition == 1 && !g_fighters.empty() && aliveGroups() <= 1 && waveReservePending() == 0) {
+        const int groups = aliveGroups();
+        const unsigned noSafeMask = g_noSafeDeployMask.load();
+        bool sideNeverDeployed = false;
+        for (int i = 0; i < g_planCount && i < kMaxFactions; ++i)
+            if (noSafeMask & (1u << unsigned(i))) sideNeverDeployed = true;
+        if (g_animalCount > 0 && (noSafeMask & (1u << unsigned(kAnimalFaction)))) sideNeverDeployed = true;
+        if (groups == 0)
+            stopWar("War over: no side left standing.");
+        else if (sideNeverDeployed)
+            stopWar("War over: one side left standing; the other side could not be deployed (no safe spawn point).");
+        else
+            stopWar("War over: one side left standing.");
         return;
     }
     (void)dt;
@@ -13422,7 +13519,9 @@ void tickWar(double dt) {
 
     if (g_spawnFailed && g_fighters.empty()) {
         g_spawnFailed = false;
-        stopWar("Ped War: no peds could be spawned here.");
+        const bool noSafe = g_spawnNoSafe.exchange(false);
+        stopWar(noSafe ? "Ped War: no safe place to spawn peds here."
+                       : "Ped War: no peds could be spawned here.");
         return;
     }
     updateStatusEnd(dt);
@@ -14310,7 +14409,6 @@ void allyRetargetAll() {
     g_allyEngaged = engaged;
 }
 void allyDrainSpawnResults(bool adopt);
-int allyAliveCount();
 void endAllyAssist(const char* why, bool cooldown) {
     if (!g_allyActive) return;
     ++g_allyGen;  // in-flight spawn results from this encounter are stale from now on and drained into cleanup
@@ -14379,9 +14477,11 @@ void allyDrainSpawnResults(bool adopt) {
         }
         allyAdoptSpawnBatch(r.fs, r.areaValid, r.areaCx, r.areaCy, r.areaR);
         if (r.noSafe) {
-            if (allyAliveCount() == 0) {
-                // Nothing came from any stage because there was no safe place: end through the normal path with
-                // relations and counters restored, but no cooldown so the player can retry once outside/on open ground.
+            if (g_allySpawned == 0) {
+                // No ally has spawned this encounter and none can here: end through the normal path with
+                // relations and counters restored, but no cooldown so the player can retry once outside/on open
+                // ground. If earlier stages did spawn allies (even if they have since died), fall through and keep
+                // the encounter and any in-flight stages running.
                 logf(KEROSENE_LOG_WARNING,
                      "ally: no safe spawn point here (gen %u, stage %d); ending with %d spawned, %d short", r.gen,
                      g_allyStage, g_allySpawned, g_allyShort);

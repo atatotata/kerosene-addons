@@ -76,12 +76,19 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 - **No safe spawn point from Kerosene `spawn_ped_placed` (0.5.13-dev, compiled only, not tested ingame; needs a
   future host that returns `KEROSENE_NOT_FOUND` for placement)**: `KEROSENE_NOT_FOUND` now returns from `spawnOne`
-  without blacklisting the model and without trying other models; deployment/animal/reinforcement jobs treat it as
-  "nothing safe here" (stop that job, release its reserve, war keeps running; the next wave tries again), and the
-  ally encounter carries it through `AllySpawnResult`: if no ally is alive when it arrives the encounter ends through
-  `endAllyAssist` (relations restored, counters balanced) without the 30 s cooldown and shows "Ped War: no safe
-  place to spawn allies here. Move outside or to open ground and try again."; if allies already exist they are kept
-  and the shortfall counted, logged once. Hosts that never return `KEROSENE_NOT_FOUND` behave exactly as before.
+  without blacklisting the model and without trying other models. Initial deployment keeps trying a group's
+  remaining peds and skips that faction (or the remaining animals) only after 6 consecutive no-safe answers,
+  still trying other factions; if nothing could be deployed and no other failure occurred the war stops with "Ped
+  War: no safe place to spawn peds here." Reinforcement waves stop after 3 consecutive no-safe answers, skip that
+  faction's anchor for 90 s so other factions get waves, and log how many peds were not spawned; relocation
+  respawns failing that way log how many reclaimed fighters were lost (they are not restored). Last standing waits
+  until no deployment/wave/relocate reserve is in flight, and says when the other side could not be deployed.
+  The ally encounter carries `KEROSENE_NOT_FOUND` through `AllySpawnResult`: if no ally has been spawned this
+  encounter yet, it ends through `endAllyAssist` (relations restored, counters balanced) without the 30 s cooldown
+  and shows "Ped War: no safe place to spawn allies here. Move outside or to open ground and try again."; if
+  allies were already spawned they are kept (the normal ending still applies if they later die) and the shortfall
+  is counted and logged once. Hosts that never return `KEROSENE_NOT_FOUND` take the same spawn paths as before;
+  ally spawns still emit the Info breadcrumbs below and read `ped_info` before arming.
 - **Ally spawn breadcrumbs (0.5.13-dev, compiled only)**: ally spawns only log `ally spawn: gen G idx I: ...` Info
   lines before the spawn call, after it (rc, actual position, height difference from the UI-side player snapshot),
   before/after arming (verdict, gun hash) and after adoption (`configured`), at most five per ally.

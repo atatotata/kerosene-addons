@@ -749,10 +749,17 @@ enforcement. The aim is assistance for the player character, not a police factio
   and despawns the allies in one worker job (direct fallback if the job cannot be queued), resets the ally side
   relations and logs `ally assist: ended (...)`. Summary counters: calls, spawned, short, law seen, engaged.
   With a host returning `KEROSENE_NOT_FOUND` (no safe spawn point), the model is not blacklisted: a later stage
-  keeps allies already spawned and logs the shortfall once; if none is alive the encounter ends without the 30 s
-  cooldown and notes "Ped War: no safe place to spawn allies here. Move outside or to open ground and try again."
-  Older hosts never return it, so behaviour there is unchanged. War deployment/reinforcement jobs pause on it and
-  leave the rest to later waves.
+  keeps allies already spawned and logs the shortfall once; if no ally has been spawned in the encounter yet the
+  encounter ends without the 30 s cooldown and notes "Ped War: no safe place to spawn allies here. Move outside or
+  to open ground and try again." (allies that spawned earlier and died keep the normal ending and in-flight stages).
+  Older hosts never return it: their spawn paths are as before, while ally spawns still emit the Info breadcrumbs
+  and read `ped_info` before arming. Initial deployment tries a group's remaining peds and skips that faction (or
+  the remaining animals) only after 6 consecutive no-safe answers, still trying other factions; if nothing could be
+  deployed it stops the war with "Ped War: no safe place to spawn peds here." Reinforcement waves stop after 3
+  consecutive no-safe answers, skip that faction's anchor for 90 s so other factions get waves, and log the
+  shortfall; relocation respawns failing that way log how many reclaimed fighters were lost (not restored). Last
+  standing waits until no deployment/wave/relocate reserve is in flight and says when the other side could not be
+  deployed.
 - **Logs**: `ally assist: called ...`, `ally: active ...` every 5 s while running, `ally: offer ...`,
   `ally assist: ended (...)`; per-ally breadcrumbs `ally spawn: gen G idx I: ...` (spawn call, result and actual
   position with height difference from the player, arm verdict/gun hash, adoption) are Info lines on the ally path
