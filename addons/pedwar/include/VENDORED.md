@@ -12,4 +12,3 @@ It is vendored so Ped War builds without a Kerosene trainer checkout.
 
 Do not edit the header by hand. Refresh it with `tools/vendor-header.ps1`, which
 copies a current header from a trainer include directory and rewrites this file.
-
