@@ -103,6 +103,11 @@ struct Settings {
     // Auto-collect: gives nearby collectible markers to the inventory through the fork World API item_give. Off by default.
     bool autoCollect = false;
     int collectRadius = 8;
+    // Container auto-collect (marker-based stand-in rewards): one toggle per marker kind, all off by default.
+    bool containerLoot = false;   // group loot, kind "loot": yellow loot boxes
+    bool containerScoop = false;  // group loot, kind "scoop": SCOOP containers
+    bool containerSafe = false;   // group loot, kind "safe": safes
+    int containerRadius = 8;
 };
 Settings S;
 
@@ -399,7 +404,8 @@ struct Marker {
     float x = 0, y = 0;
     int group = G_OTHER;
     std::string base;  // "type: name", shortened once
-    // Collectible markers only (empty otherwise): kind field, name field and a stable key for auto-collect.
+    // Auto-collect markers only (empty otherwise): kind field, name field and a stable key. Filled for collectible
+    // markers, and for container markers whose kind has a container reward pool (loot, scoop, safe).
     std::string kind;
     std::string name;
     uint64_t key = 0;
@@ -471,7 +477,7 @@ std::vector<std::string> splitBar(const std::string& line) {
     return f;
 }
 
-// ---- auto-collect: collectible kind -> item pool, stable marker keys, collected state ---------
+// ---- auto-collect: collectible/container kind -> item pool, stable marker keys, collected state ---
 // The pools live in collect_items.inc (generated from Kerosene's data/items.txt by tools/gen_collect_items.py).
 struct Collectible {
     float x = 0, y = 0;
@@ -482,9 +488,29 @@ struct Collectible {
     bool collected = false;
 };
 
-std::mutex g_acMu;                           // guards g_acCollected
-std::unordered_set<uint64_t> g_acCollected;  // keys collected this session and loaded from collect_state.txt
-std::shared_ptr<std::vector<Collectible>> g_collect;  // guarded by g_mu, like g_markers
+// Container auto-collect: marker-based stand-in rewards. Group "loot" markers with kind "loot" (yellow loot boxes),
+// "scoop" (SCOOP containers) or "safe" (safes). Each pays one item from its own pool; the real container is never
+// opened or emptied. Other loot kinds (towatm, smash) are not part of this.
+enum ContainerKind { CK_LOOT = 0, CK_SCOOP, CK_SAFE, CK_COUNT };
+const char* const kContainerKeys[CK_COUNT] = {"loot", "scoop", "safe"};  // marker kind field = pool kind = state tag
+const char* const kContainerLogKind[CK_COUNT] = {"loot box", "SCOOP container", "safe"};
+
+struct Container {
+    float x = 0, y = 0;
+    uint64_t key = 0;    // domain-separated FNV-1a 64 of the marker: never equal to a collectible key
+    uint32_t item = 0;   // item hash given for this marker: pool[key % pool.count]
+    const char* itemName = "";
+    const char* pool = "";
+    int kind = CK_LOOT;
+    std::string name;    // for the log line
+    bool collected = false;
+};
+
+std::mutex g_acMu;                                      // guards g_acCollected and g_ctCollected
+std::unordered_set<uint64_t> g_acCollected;             // collectible keys, collected or loaded from collect_state.txt
+std::unordered_set<uint64_t> g_ctCollected[CK_COUNT];   // container keys, one set per container kind
+std::shared_ptr<std::vector<Collectible>> g_collect;    // guarded by g_mu, like g_markers
+std::shared_ptr<std::vector<Container>> g_containers;   // guarded by g_mu, like g_markers
 
 uint64_t acFnv(uint64_t h, const char* s, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -513,6 +539,46 @@ const CollectPool* poolForKind(const std::string& kind) {
     return &kCollectPools[n - 1];  // kind "": the fallback pool for unknown kinds
 }
 
+int containerKindOf(const std::string& kind) {
+    for (int i = 0; i < CK_COUNT; ++i)
+        if (kind == kContainerKeys[i]) return i;
+    return -1;
+}
+
+bool containerKindOn(int k) {
+    switch (k) {
+        case CK_LOOT: return S.containerLoot;
+        case CK_SCOOP: return S.containerScoop;
+        case CK_SAFE: return S.containerSafe;
+        default: return false;
+    }
+}
+
+bool anyContainerOn() { return S.containerLoot || S.containerScoop || S.containerSafe; }
+
+// Container keys are domain-separated from collectible keys: the hashed text starts with a NUL byte, which cannot
+// occur in any trimmed marker field, so a container key can never equal a collectible key.
+uint64_t containerKey(const std::string& kind, const std::string& rawX, const std::string& rawY, const std::string& name) {
+    static const char kTag[] = "\0mapesp-container";
+    const std::string ax = trim(rawX), ay = trim(rawY);
+    uint64_t h = 14695981039346656037ull;
+    h = acFnv(h, kTag, sizeof(kTag) - 1);
+    h = acFnv(h, kind.data(), kind.size());
+    h = acFnv(h, "|", 1);
+    h = acFnv(h, ax.data(), ax.size());
+    h = acFnv(h, "|", 1);
+    h = acFnv(h, ay.data(), ay.size());
+    h = acFnv(h, "|", 1);
+    return acFnv(h, name.data(), name.size());
+}
+
+const ContainerPool* containerPoolForKind(const std::string& kind) {
+    const size_t n = sizeof(kContainerPools) / sizeof(kContainerPools[0]);
+    for (size_t i = 0; i < n; ++i)
+        if (kind == kContainerPools[i].kind) return &kContainerPools[i];
+    return nullptr;  // no fallback: only loot, scoop and safe have container pools
+}
+
 std::vector<Collectible> buildCollectibles(const std::vector<Marker>& markers) {
     std::vector<Collectible> out;
     std::lock_guard<std::mutex> lock(g_acMu);
@@ -538,6 +604,38 @@ std::vector<Collectible> buildCollectibles(const std::vector<Marker>& markers) {
 std::shared_ptr<std::vector<Collectible>> snapshotCollect() {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_collect;
+}
+
+std::vector<Container> buildContainers(const std::vector<Marker>& markers) {
+    std::vector<Container> out;
+    std::lock_guard<std::mutex> lock(g_acMu);
+    out.reserve(markers.size() / 4);
+    for (const Marker& m : markers) {
+        if (m.group != G_LOOT) continue;
+        const int k = containerKindOf(m.kind);
+        if (k < 0) continue;
+        const ContainerPool* p = containerPoolForKind(m.kind);
+        if (!p || !p->items || !p->names || p->count == 0) continue;
+        Container c;
+        c.x = m.x;
+        c.y = m.y;
+        c.key = m.key;
+        c.kind = k;
+        const uint64_t ix = m.key % p->count;
+        c.item = p->items[ix];
+        if (!c.item) continue;
+        c.itemName = p->names[ix];
+        c.pool = p->kind;
+        c.name = m.name.empty() ? m.base : m.name;
+        c.collected = g_ctCollected[k].count(m.key) != 0;
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::shared_ptr<std::vector<Container>> snapshotContainers() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_containers;
 }
 
 std::wstring collectStateFile() { return g_dir + L"collect_state.txt"; }
@@ -573,10 +671,20 @@ bool parseFile(const std::wstring& path, std::vector<Marker>& out, int* bad) {
         m.group = group;
         const std::string joined = name.empty() ? type : type.empty() ? name : type + ": " + name;
         m.base = utf8Prefix(joined, kLabelChars);
+        const std::string kind = trim(f[1]);
         if (group == G_COLLECTIBLE) {
-            m.kind = trim(f[1]);
+            m.kind = kind;
             m.name = name;
             m.key = collectKey(m.kind, f[2], f[3], name);
+        } else if (group == G_LOOT) {
+            // Only container kinds with a reward pool get a key and name; other loot kinds (towatm, smash) stay plain markers.
+            const int ck = containerKindOf(kind);
+            const ContainerPool* cp = ck >= 0 ? containerPoolForKind(kind) : nullptr;
+            if (cp && cp->count > 0) {
+                m.kind = kind;
+                m.name = name;
+                m.key = containerKey(m.kind, f[2], f[3], name);
+            }
         }
         out.push_back(std::move(m));
     }
@@ -647,11 +755,15 @@ void runLoad() {
     std::shared_ptr<std::vector<Collectible>> collect;
     if (source != 2) collect = std::make_shared<std::vector<Collectible>>(buildCollectibles(out));
     else collect = std::make_shared<std::vector<Collectible>>();
+    std::shared_ptr<std::vector<Container>> containers;
+    if (source != 2) containers = std::make_shared<std::vector<Container>>(buildContainers(out));
+    else containers = std::make_shared<std::vector<Container>>();
 
     {
         std::lock_guard<std::mutex> lock(g_mu);
         g_markers = std::make_shared<std::vector<Marker>>(std::move(out));
         g_collect = collect;
+        g_containers = containers;
         g_count.store(g_markers->size());
         g_sig.store(sig);
         g_source.store(source);
@@ -863,14 +975,18 @@ constexpr double kAcSweepEvery = 0.25;  // seconds between proximity sweeps
 constexpr double kAcRetry = 5.0;        // global retry backoff after a failed item_give
 
 std::atomic<bool> g_acSupported{false};  // host has item_give (fork World API, added at fork minor 6)
-std::atomic<bool> g_acBusy{false};       // one item_give job in flight
+std::atomic<bool> g_acBusy{false};       // one item_give job in flight, shared by collectibles and containers
 std::atomic<bool> g_acHasResult{false};
 std::atomic<int32_t> g_acJobResult{KEROSENE_ERROR};
 std::atomic<uint32_t> g_acJobItem{0};
 std::atomic<uint64_t> g_acJobKey{0};
 std::atomic<const char*> g_acJobPool{""};
+std::atomic<const char*> g_acJobItemName{""};  // container payouts: item name for the log line
+std::atomic<int> g_acJobSource{0};       // 0 collectible marker, 1 container marker
+std::atomic<int> g_acJobCKind{CK_LOOT};  // container kind of the job in flight
 std::string g_acJobName;                 // written by the tick before the job starts, read after it ends
 std::atomic<bool> g_acForce{false};      // "Collect nearby now": next sweep ignores throttle and backoff
+std::atomic<int> g_acLastSource{-1};     // feature of the last posted job, so both get turns when both are due
 double g_acNextSweep = 0;
 double g_acBackoffUntil = 0;
 int32_t g_acLastFail = 0;
@@ -885,21 +1001,36 @@ const char* acResultName(int32_t r) {
     }
 }
 
+// collect_state.txt: one hex FNV-1a 64 key per line. A plain key is a collectible marker (the 0.1.x format, unchanged);
+// container keys carry their marker kind after the key ("<hex> loot", "<hex> scoop" or "<hex> safe"). Builds before
+// 0.2.0 read such a line as the same hex key and, since container keys never equal collectible keys, ignore it harmlessly.
 void loadCollectState() {
     std::ifstream in(collectStateFile(), std::ios::binary);
     if (!in) return;  // no saved state: start empty (in-memory only until the first save)
     std::unordered_set<uint64_t> keys;
+    std::unordered_set<uint64_t> ct[CK_COUNT];
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         char* end = nullptr;
         const unsigned long long v = std::strtoull(line.c_str(), &end, 16);
-        if (end != line.c_str() && (*end == '\0' || *end == ' ' || *end == '\t')) keys.insert(uint64_t(v));
+        if (end == line.c_str()) continue;
+        if (*end == '\0') {
+            keys.insert(uint64_t(v));
+        } else if (*end == ' ' || *end == '\t') {
+            const int ck = containerKindOf(trim(std::string(end)));
+            if (ck >= 0) ct[ck].insert(uint64_t(v));
+            else keys.insert(uint64_t(v));  // no or unrecognised tag: a collectible key, read as older builds did
+        }
     }
     std::lock_guard<std::mutex> lock(g_acMu);
     g_acCollected.clear();
     for (uint64_t k : keys) g_acCollected.insert(k);
+    for (int ck = 0; ck < CK_COUNT; ++ck) {
+        g_ctCollected[ck].clear();
+        for (uint64_t k : ct[ck]) g_ctCollected[ck].insert(k);
+    }
 }
 
 void writeCollectFileThunk(void* user) {
@@ -908,8 +1039,10 @@ void writeCollectFileThunk(void* user) {
 }
 
 void autoCollectSave() {
-    std::string t = "# Map ESP auto-collect state: one hex FNV-1a 64 key per collected collectible (kind|x|y|name)\n";
-    char buf[32];
+    std::string t = "# Map ESP auto-collect state: one hex FNV-1a 64 key per collected marker.\n"
+                    "# Collectible keys (collectible kind|x|y|name) are plain; container keys are followed by their marker "
+                    "kind (loot, scoop or safe).\n";
+    char buf[48];
     {
         std::lock_guard<std::mutex> lock(g_acMu);
         std::vector<uint64_t> keys(g_acCollected.begin(), g_acCollected.end());
@@ -917,6 +1050,14 @@ void autoCollectSave() {
         for (uint64_t k : keys) {
             std::snprintf(buf, sizeof buf, "%016llX\n", static_cast<unsigned long long>(k));
             t += buf;
+        }
+        for (int ck = 0; ck < CK_COUNT; ++ck) {
+            std::vector<uint64_t> ckeys(g_ctCollected[ck].begin(), g_ctCollected[ck].end());
+            std::sort(ckeys.begin(), ckeys.end());
+            for (uint64_t k : ckeys) {
+                std::snprintf(buf, sizeof buf, "%016llX %s\n", static_cast<unsigned long long>(k), kContainerKeys[ck]);
+                t += buf;
+            }
         }
     }
     std::string* heap = new std::string(std::move(t));
@@ -936,22 +1077,53 @@ void autoCollectJob(void*) {
     g_acBusy.store(false);
 }
 
-void autoCollectStep(std::vector<Collectible>& list, const Vector3& at, double now) {
+// True when the key is in the persisted collected set. The set is authoritative even if a marker list rebuilt while the
+// job was in flight was built just before the key was inserted and still shows collected == false.
+bool acCollectedInSet(int source, int ckind, uint64_t key) {
+    std::lock_guard<std::mutex> lock(g_acMu);
+    if (source == 1) return ckind >= 0 && ckind < CK_COUNT && g_ctCollected[ckind].count(key) != 0;
+    return g_acCollected.count(key) != 0;
+}
+
+// UI side of auto-collect: handles the finished job first (whatever the toggles say now, since the payout already
+// happened), then starts at most one new job for the nearest due marker across both features.
+void autoCollectStep(std::vector<Collectible>* list, std::vector<Container>* clist, const Vector3* at, double now,
+                     bool wantCollect, bool wantContainer) {
     if (!g_acBusy.load() && g_acHasResult.exchange(false)) {
         const int32_t r = g_acJobResult.load();
         if (r == KEROSENE_OK) {
             const uint64_t key = g_acJobKey.load();
-            for (Collectible& c : list)
-                if (c.key == key) c.collected = true;
-            {
-                std::lock_guard<std::mutex> lock(g_acMu);
-                g_acCollected.insert(key);
+            const bool container = g_acJobSource.load() == 1;
+            const int ckind = g_acJobCKind.load();
+            if (container) {
+                if (ckind >= 0 && ckind < CK_COUNT) {
+                    {
+                        std::lock_guard<std::mutex> lock(g_acMu);
+                        g_ctCollected[ckind].insert(key);
+                    }
+                    if (clist)
+                        for (Container& c : *clist)
+                            if (c.key == key) c.collected = true;
+                }
+            } else {
+                if (list)
+                    for (Collectible& c : *list)
+                        if (c.key == key) c.collected = true;
+                {
+                    std::lock_guard<std::mutex> lock(g_acMu);
+                    g_acCollected.insert(key);
+                }
             }
             g_acLastFail = 0;
             if (g_api) {
                 char buf[384];
-                std::snprintf(buf, sizeof buf, "mapesp: auto-collect %s -> item 0x%08X (%s)", g_acJobName.c_str(),
-                              static_cast<unsigned>(g_acJobItem.load()), g_acJobPool.load());
+                if (container && ckind >= 0 && ckind < CK_COUNT)
+                    std::snprintf(buf, sizeof buf, "mapesp: container-collect %s: %s -> item 0x%08X (%s)",
+                                  kContainerLogKind[ckind], g_acJobName.c_str(), static_cast<unsigned>(g_acJobItem.load()),
+                                  g_acJobItemName.load());
+                else
+                    std::snprintf(buf, sizeof buf, "mapesp: auto-collect %s -> item 0x%08X (%s)", g_acJobName.c_str(),
+                                  static_cast<unsigned>(g_acJobItem.load()), g_acJobPool.load());
                 g_api->log(g_api->context, KEROSENE_LOG_INFO, buf);
             }
             autoCollectSave();
@@ -967,28 +1139,79 @@ void autoCollectStep(std::vector<Collectible>& list, const Vector3& at, double n
             }
         }
     }
-    if (g_acBusy.load()) return;
+    if (g_acBusy.load() || !at || !g_api) return;
+    if (!wantCollect && !wantContainer) return;
     const bool force = g_acForce.exchange(false);
     if (!force && (now < g_acNextSweep || now < g_acBackoffUntil)) return;
     g_acNextSweep = now + kAcSweepEvery;
-    const float radius = float(S.collectRadius > 0 ? S.collectRadius : 8);
-    const float r2 = radius * radius;
-    const Collectible* best = nullptr;
-    float bestD2 = r2;
-    for (const Collectible& c : list) {
-        if (c.collected) continue;
-        const float dx = c.x - at.x, dy = c.y - at.y;
-        const float d2 = dx * dx + dy * dy;
-        if (d2 <= r2 && (!best || d2 < bestD2)) {
-            best = &c;
-            bestD2 = d2;
+
+    // Nearest uncollected marker per feature, each within its own radius. Lists are scanned once per sweep, no allocation.
+    Collectible* bestC = nullptr;
+    if (wantCollect && list && !list->empty()) {
+        const float radius = float(S.collectRadius > 0 ? S.collectRadius : 8);
+        const float r2 = radius * radius;
+        float bestD2 = r2;
+        for (Collectible& c : *list) {
+            if (c.collected) continue;
+            const float dx = c.x - at->x, dy = c.y - at->y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 > r2) continue;
+            if (acCollectedInSet(0, 0, c.key)) {
+                c.collected = true;
+                continue;
+            }
+            if (!bestC || d2 < bestD2) {
+                bestC = &c;
+                bestD2 = d2;
+            }
         }
     }
-    if (!best || !g_api) return;
-    g_acJobItem.store(best->item);
-    g_acJobKey.store(best->key);
-    g_acJobPool.store(best->pool);
-    g_acJobName = best->name;
+    Container* bestK = nullptr;
+    if (wantContainer && clist && !clist->empty()) {
+        const float radius = float(S.containerRadius > 0 ? S.containerRadius : 8);
+        const float r2 = radius * radius;
+        float bestD2 = r2;
+        for (Container& c : *clist) {
+            if (c.collected || !containerKindOn(c.kind)) continue;
+            const float dx = c.x - at->x, dy = c.y - at->y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 > r2) continue;
+            if (acCollectedInSet(1, c.kind, c.key)) {
+                c.collected = true;
+                continue;
+            }
+            if (!bestK || d2 < bestD2) {
+                bestK = &c;
+                bestD2 = d2;
+            }
+        }
+    }
+
+    // One give job in flight. When both features have a candidate, take turns so neither starves the other.
+    bool useContainer = false;
+    if (bestC && bestK) useContainer = g_acLastSource.load() == 0;
+    else if (bestK) useContainer = true;
+    else if (!bestC) return;
+
+    if (useContainer) {
+        g_acJobSource.store(1);
+        g_acJobCKind.store(bestK->kind);
+        g_acJobItem.store(bestK->item);
+        g_acJobKey.store(bestK->key);
+        g_acJobPool.store(bestK->pool);
+        g_acJobItemName.store(bestK->itemName);
+        g_acJobName = bestK->name;
+        g_acLastSource.store(1);
+    } else {
+        g_acJobSource.store(0);
+        g_acJobCKind.store(CK_LOOT);
+        g_acJobItem.store(bestC->item);
+        g_acJobKey.store(bestC->key);
+        g_acJobPool.store(bestC->pool);
+        g_acJobItemName.store("");
+        g_acJobName = bestC->name;
+        g_acLastSource.store(0);
+    }
     g_acBusy.store(true);
     if (g_api->post_job(g_api->context, "MapEsp auto-collect", autoCollectJob, nullptr) != KEROSENE_OK) {
         g_acBusy.store(false);
@@ -1002,17 +1225,25 @@ void autoCollectStep(std::vector<Collectible>& list, const Vector3& at, double n
 
 // Called from the tick. at == nullptr on the paths that do not fetch the player position yet (display off).
 void autoCollectTick(double now, const Vector3* at) {
-    if (!S.autoCollect || !g_acSupported.load()) return;
+    if (!g_acSupported.load()) return;
+    const bool wantCollect = S.autoCollect;
+    const bool wantContainer = anyContainerOn();
+    const bool pending = g_acBusy.load() || g_acHasResult.load();
+    if (!wantCollect && !wantContainer && !pending) return;
     auto list = snapshotCollect();
-    if (!list || list->empty()) return;
+    auto clist = snapshotContainers();
     Vector3 pos{};
-    if (at) {
-        pos = *at;
-    } else {
-        const Entity me = playerPed();
-        if (!me.valid() || !entityCoords(me, &pos)) return;
+    const Vector3* ppos = nullptr;
+    if (wantCollect || wantContainer) {
+        if (at) {
+            pos = *at;
+            ppos = &pos;
+        } else {
+            const Entity me = playerPed();
+            if (me.valid() && entityCoords(me, &pos)) ppos = &pos;
+        }
     }
-    autoCollectStep(*list, pos, now);  // the tick is the only writer of the published snapshot's collected flags
+    autoCollectStep(list.get(), clist.get(), ppos, now, wantCollect, wantContainer);
 }
 
 // A hot reload unloads the copy that made the blips without removing them: take away what the last copy of this game
@@ -1346,7 +1577,7 @@ void onAutoCollectToggle(void* user, int32_t v) {
     dst = now;
     if (!g_api) return;
     if (!now) {
-        g_acForce.store(false);
+        if (!anyContainerOn()) g_acForce.store(false);
         g_api->log(g_api->context, KEROSENE_LOG_INFO, "mapesp: auto-collect off");
     } else if (!g_acSupported.load()) {
         g_api->log(g_api->context, KEROSENE_LOG_WARNING,
@@ -1356,10 +1587,40 @@ void onAutoCollectToggle(void* user, int32_t v) {
     }
 }
 
+// Container toggles: one per container marker kind, each independent of the others and of Auto-collect collectibles.
+struct ContainerToggle {
+    bool* value;
+    int kind;
+};
+ContainerToggle g_ctToggle[CK_COUNT] = {{&S.containerLoot, CK_LOOT}, {&S.containerScoop, CK_SCOOP}, {&S.containerSafe, CK_SAFE}};
+
+void onContainerToggle(void* user, int32_t v) {
+    ContainerToggle* t = static_cast<ContainerToggle*>(user);
+    const bool now = v != 0;
+    if (*t->value == now) return;
+    *t->value = now;
+    if (!g_api) return;
+    char buf[160];
+    if (!now) {
+        if (!S.autoCollect && !anyContainerOn()) g_acForce.store(false);
+        std::snprintf(buf, sizeof buf, "mapesp: container-collect %s off", kContainerLogKind[t->kind]);
+        g_api->log(g_api->context, KEROSENE_LOG_INFO, buf);
+    } else if (!g_acSupported.load()) {
+        std::snprintf(buf, sizeof buf,
+                      "mapesp: container-collect %s on, but this Kerosene has no fork World API (item_give); it stays inert",
+                      kContainerLogKind[t->kind]);
+        g_api->log(g_api->context, KEROSENE_LOG_WARNING, buf);
+    } else {
+        std::snprintf(buf, sizeof buf, "mapesp: container-collect %s on", kContainerLogKind[t->kind]);
+        g_api->log(g_api->context, KEROSENE_LOG_INFO, buf);
+    }
+}
+
 void onCollectNow(void*) {
     if (!g_api) return;
-    if (!S.autoCollect) {
-        g_api->log(g_api->context, KEROSENE_LOG_INFO, "mapesp: auto-collect is off; turn Auto-collect collectibles on first");
+    if (!S.autoCollect && !anyContainerOn()) {
+        g_api->log(g_api->context, KEROSENE_LOG_INFO,
+                   "mapesp: auto-collect is off; turn Auto-collect collectibles or a container toggle on first");
         return;
     }
     if (!g_acSupported.load()) {
@@ -1369,22 +1630,32 @@ void onCollectNow(void*) {
     g_acForce.store(true);  // one sweep on the next tick, ignoring the throttle and backoff
 }
 
+// Status row: collectibles collected/total, then collected/total for each container kind.
 void acStatusText(void*, char* out, uint32_t capacity) {
     if (!g_acSupported.load()) {
         std::snprintf(out, capacity, "needs Kerosene World API fork (item_give)");
         return;
     }
-    size_t n = 0;
+    size_t n = 0, ccol[CK_COUNT] = {};
     {
         std::lock_guard<std::mutex> lock(g_acMu);
         n = g_acCollected.size();
+        for (int k = 0; k < CK_COUNT; ++k) ccol[k] = g_ctCollected[k].size();
     }
     auto list = snapshotCollect();
     const size_t total = list ? list->size() : 0;
-    if (!S.autoCollect) std::snprintf(out, capacity, "Off, %zu collected", n);
-    else if (total) std::snprintf(out, capacity, "On, %zu of %zu collected", n, total);
-    else std::snprintf(out, capacity, "On, %zu collected (waiting for markers)", n);
+    auto clist = snapshotContainers();
+    size_t ctot[CK_COUNT] = {};
+    if (clist)
+        for (const Container& c : *clist)
+            if (c.kind >= 0 && c.kind < CK_COUNT) ++ctot[c.kind];
+    const bool anyOn = S.autoCollect || anyContainerOn();
+    std::snprintf(out, capacity, "%s, collectibles %zu/%zu; loot boxes %zu/%zu, SCOOP %zu/%zu, safes %zu/%zu",
+                  anyOn ? "On" : "Off", n, total, ccol[CK_LOOT], ctot[CK_LOOT], ccol[CK_SCOOP], ctot[CK_SCOOP],
+                  ccol[CK_SAFE], ctot[CK_SAFE]);
 }
+
+void ctHelpText(void*, char* out, uint32_t capacity) { std::snprintf(out, capacity, "1 reward item per marker"); }
 
 void acCountText(void*, char* out, uint32_t capacity) {
     size_t n = 0;
@@ -1410,7 +1681,7 @@ void buildMenus(const KeroseneApiV1* api) {
     api->add_link(c, main, "Categories", "Loot, collectible, weapon, activity and other marker groups.", cat);
     api->add_link(c, main, "On Screen", "3D markers: range, count, distance, arrows, style and opacity.", scr);
     api->add_link(c, main, "Radar & Pause Map", "The game's own minimap and pause-map blips.", rad);
-    api->add_link(c, main, "Auto-Collect", "Give nearby collectible markers to your inventory (needs the fork World API).", ac);
+    api->add_link(c, main, "Auto-Collect", "Give nearby collectible and container markers a reward item (needs the fork World API).", ac);
 
     for (int i = 0; i < G_COUNT; ++i) {
         char desc[96];
@@ -1462,8 +1733,30 @@ void buildMenus(const KeroseneApiV1* api) {
                        S.collectRadius, 3, 150, 1, "%d m", onInt, &S.collectRadius));
     api->add_info(c, ac, "Collectibles collected", "Collectible markers already given to the inventory (in this file's marker set).",
                   acCountText, nullptr);
-    api->add_action(c, ac, "Collect nearby now", "Run one collection sweep right away; needs Auto-collect collectibles on.",
-                    onCollectNow, nullptr);
+    api->add_action(c, ac, "Collect nearby now",
+                    "Run one collection sweep right away; needs Auto-collect collectibles or a container toggle on.", onCollectNow,
+                    nullptr);
+
+    // Container auto-collect: stand-in rewards for container markers, independent of each other and of the collectible toggle.
+    api->add_header(c, ac, "Container rewards (stand-in items)");
+    api->add_info(c, ac, "How container rewards work",
+                  "Pays a reward item chosen by the addon, once per marker, saved in collect_state.txt. It does not open or "
+                  "empty the real container. Needs the Kerosene World API fork (item_give).",
+                  ctHelpText, nullptr);
+    saved(api->add_toggle(c, ac, "Auto-collect loot boxes",
+                          "Yellow loot box markers within Container radius: pays one reward item chosen by the addon, once per "
+                          "marker. Does not open or empty the real container.",
+                          S.containerLoot ? 1 : 0, onContainerToggle, &g_ctToggle[CK_LOOT]));
+    saved(api->add_toggle(c, ac, "Auto-collect SCOOP containers",
+                          "SCOOP container markers within Container radius: pays one reward item chosen by the addon, once per "
+                          "marker. Does not open or empty the real container.",
+                          S.containerScoop ? 1 : 0, onContainerToggle, &g_ctToggle[CK_SCOOP]));
+    saved(api->add_toggle(c, ac, "Auto-collect safes",
+                          "Safe markers within Container radius: pays one reward item chosen by the addon, once per marker. "
+                          "Does not open or empty the real container.",
+                          S.containerSafe ? 1 : 0, onContainerToggle, &g_ctToggle[CK_SAFE]));
+    saved(api->add_int(c, ac, "Container radius", "Container markers this close to you (2D) pay out. Default 8 m.",
+                       S.containerRadius, 3, 150, 1, "%d m", onInt, &S.containerRadius));
 }
 
 // ---- tick --------------------------------------------------------------------------------------
@@ -1598,7 +1891,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->abi_minor = 1u;
     std::snprintf(out->id, sizeof out->id, "io.github.atatotata.mapesp");
     std::snprintf(out->name, sizeof out->name, "Map ESP");
-    std::snprintf(out->version, sizeof out->version, "0.1.0");
+    std::snprintf(out->version, sizeof out->version, "0.2.0");
     return KEROSENE_OK;
 }
 
@@ -1615,6 +1908,10 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     g_acHasResult.store(false);
     g_acForce.store(false);
     g_acJobResult.store(KEROSENE_ERROR);
+    g_acJobSource.store(0);
+    g_acJobCKind.store(CK_LOOT);
+    g_acJobItemName.store("");
+    g_acLastSource.store(-1);
     g_acNextSweep = 0;
     g_acBackoffUntil = 0;
     g_acLastFail = 0;
@@ -1636,6 +1933,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     {
         std::lock_guard<std::mutex> lock(g_mu);
         g_collect.reset();
+        g_containers.reset();
     }
     g_shown.clear();
     g_scan.active = false;
@@ -1654,8 +1952,8 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     if (g_api) {
         if (!g_acSupported.load())
             g_api->log(g_api->context, KEROSENE_LOG_INFO,
-                       "mapesp: auto-collect needs the Kerosene World API fork (item_give); the option stays inert on this host");
-        g_api->log(g_api->context, KEROSENE_LOG_INFO, "Map ESP addon ready");
+                       "mapesp: auto-collect needs the Kerosene World API fork (item_give); the auto-collect options stay inert on this host");
+        g_api->log(g_api->context, KEROSENE_LOG_INFO, "Map ESP addon ready (v0.2.0)");
     }
     return KEROSENE_OK;
 }
@@ -1676,6 +1974,7 @@ KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown(void) {
     {
         std::lock_guard<std::mutex> lock(g_mu);
         g_collect.reset();
+        g_containers.reset();
     }
     g_api = nullptr;
 }
