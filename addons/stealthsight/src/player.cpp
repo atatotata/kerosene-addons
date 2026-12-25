@@ -1,5 +1,7 @@
 // Stealth Sight, part 1: peds fighting the player. Accuracy follows how well a ped sees you (core::Look), and the
 // experimental lose/search makes a ped that stays blind to you for a while stop and go to the last place it saw you.
+// Since 0.1.1 a searching ped walks to lastSeen, then looks around spots near it; it must see you continuously for a
+// short reaction time before it fights again, and after ANY search ends it is left alone for a cooldown.
 // Everything here is off by default; tick() returns at once while both features are off.
 #include "sight.h"
 
@@ -8,6 +10,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <vector>
 
 #include "nativecaller.h"  // ViceHook SDK: vh::invoke for the guarded reads and the one task clear below
@@ -26,7 +30,9 @@ constexpr uint64_t kExists     = 0xD1F0E9882BD42914ull;  // DOES_ENTITY_EXIST(en
 // ---- tuning constants: untested guesses ----------------------------------------------------------------------------
 constexpr float  kScanRadius  = 120.f;   // candidates are gathered this far around the player
 constexpr int    kScanBuffer  = 128;     // peds_near buffer: look at 128 nearest, not 48 (P4)
-constexpr int    kScanInfoMax = 4;       // ped_info calls per frame while scanning, spread over frames (P4)
+constexpr int    kScanInfoMax = 4;       // ped_info calls per frame while scanning, spread over frames (P4); kept at
+                                         // 4 in 0.2.0 perf (pairs.cpp and calm.cpp were cut to 2): part 1 is the
+                                         // most latency-sensitive list, and scanning already costs at most 4 a frame
 constexpr double kScanGap     = 0.5;     // seconds between scan starts
 constexpr int    kMaxTracked  = 12;      // nearest candidates handled at once
 constexpr float  kWantAge     = 0.3f;    // want() maxAge for the accuracy feature
@@ -42,6 +48,28 @@ constexpr int    kMaxFailures = 2;       // after this many failed searches, nev
 constexpr size_t kRefusedMax  = 64;      // bounded per-ped failure/refusal memory, survives leaving g_cands (P1)
 constexpr int    kGuardsMax   = 16;      // bodyguard-flagged peds kept for the lose/search refusal (P8)
 constexpr float  kWalkSpeed   = 2.5f;    // ped_go_to speed while searching
+
+// ---- 0.1.1 search tuning: all untested guesses ----------------------------------------------------------------------
+// Reaction: a searching ped must see you continuously for this long before ped_fight is issued, instead of on one clear
+// look. Linear in distance: kReactFar at kReactFarDist and beyond, kReactNear at kReactNearDist and nearer.
+constexpr double kReactFar       = 0.8;   // seconds, at kReactFarDist or more
+constexpr double kReactNear      = 0.2;   // seconds, at kReactNearDist or less
+constexpr float  kReactFarDist   = 25.f;  // metres
+constexpr float  kReactNearDist  = 8.f;   // metres
+constexpr double kReactMaxGap    = 0.6;   // clear looks further apart than this add no reaction time (looks ~0.35 s)
+constexpr double kSearchCooldown = 6.0;   // s after ANY search ends on a ped: no new search on it for this long
+constexpr size_t kCooldownMax    = 64;    // bounded per-ped cooldown memory, survives leaving g_cands (like kRefusedMax)
+// Looking around lastSeen once the ped is there (or stuck): spots walked to one after another, never the player.
+constexpr float  kArriveLastSeen = 3.f;   // within this of lastSeen the ped starts looking around instead, m
+constexpr double kNoProgress     = 4.0;   // not closer to lastSeen for this long: look around instead, s
+constexpr float  kProgressEps    = 0.5f;  // getting at least this much closer counts as progress, m
+constexpr int    kLookPoints     = 3;     // spots around lastSeen, in order
+constexpr float  kLookRMin       = 4.f;   // spot radius around lastSeen, metres (kLookRMin..kLookRMax)
+constexpr float  kLookRMax       = 8.f;
+constexpr float  kPointArrive    = 1.5f;  // within this of a spot counts as reached, m
+constexpr double kPointPause     = 1.5;   // pause at each reached spot before moving on, s
+constexpr double kPointTimeout   = 5.0;   // a spot not reached in this long is left for the next one, s
+constexpr double kSearchPoll     = 0.5;   // ped_info poll while searching: other-fight check + position, s
 
 // ---- SEH guards (file-local copy of core's pattern; a faulting native is off for the session, logged once) -------
 uint64_t g_off[16];
@@ -80,6 +108,9 @@ bool callVoid(uint64_t id, const char* name, A... a) {
 }
 
 Entity toEntity(H h) { return Entity{h.a, h.b}; }
+// Handle fields for log lines, printed as %llx:%llx the way pairs.cpp does.
+unsigned long long ua(H h) { return (unsigned long long)h.a; }
+unsigned long long ub(H h) { return (unsigned long long)h.b; }
 bool existsH(H h) {
     if (!sight::valid(h)) return false;
     BOOL b = FALSE;
@@ -120,6 +151,28 @@ bool playerFiring(double now) {
 }
 bool firingUnknown() { return !g_firingRead; }  // not having fired yet is a known "no"
 
+// Reaction time (0.1.1): how long a searching ped must see you continuously before it fights again. Linear from
+// kReactFar at kReactFarDist and beyond down to kReactNear at kReactNearDist and nearer. Unknown distance: the long end.
+double reactTimeFor(float d) {
+    if (d < 0.f || d >= kReactFarDist) return kReactFar;
+    if (d <= kReactNearDist) return kReactNear;
+    return kReactNear + (double(d) - double(kReactNearDist)) * (kReactFar - kReactNear) /
+                            double(kReactFarDist - kReactNearDist);
+}
+
+// ---- search accounting (0.1.1): cumulative since the addon loaded, never reset ---------------------------------------
+// Every search that starts ends exactly once: starts == searching + sum(ended) holds at every moment. player::searchSummary
+// formats this for main.cpp's 60 s summary line.
+enum SearchEnd { kEndSeen = 0, kEndFoughtBlind, kEndHeld, kEndGaveUp, kEndLimit, kEndOtherFight, kEndGone, kEndCount };
+const char* const kEndNames[kEndCount] = {"seen", "fought_blind", "held", "gave_up", "limit", "other_fight", "gone"};
+struct SearchTally {
+    long long starts = 0;               // searches started
+    long long ended[kEndCount] = {};    // searches ended, by reason (see SearchEnd)
+    double    durSum = 0.0;             // total length of the ended searches, s (for the mean)
+    long long endTotal() const { long long n = 0; for (long long v : ended) n += v; return n; }
+};
+SearchTally g_tally;
+
 // ---- tracked candidates ----------------------------------------------------------------------------------------------
 enum class LoseState { Watching, Searching, Refused };
 struct Cand {
@@ -129,8 +182,25 @@ struct Cand {
     double   hiddenSince = -1;  // when continuous fresh blocking began; -1 = seeing you now
     LoseState lose = LoseState::Watching;
     double   searchedAt = 0;    // when the search task was issued
-    bool     foughtAgain = false;  // ped_fight issued once for this episode
     int      failures = 0;      // failed searches; at kMaxFailures the ped is refused for good (while tracked)
+    float    lastDist = -1.f;   // latest known distance to the player (search log lines)
+    // ---- 0.1.1 search state: reset at every search start and end ----
+    double   reactAt = 0;           // lk.at of the first clear look of the current reaction chain; 0 = not reacting
+    double   reactLastClearAt = 0;  // lk.at of the last clear look counted in that chain
+    double   reactSpan = 0;         // continuous clear time counted from look timestamps, s
+    int      reactLooks = 0;        // clear looks counted in the chain (one look alone never fights)
+    bool     reactPaused = false;   // an unknown look came since the last clear look: the next gap adds no time
+    double   reactLookAt = 0;       // lk.at of the last look processed while searching; starts at searchedAt
+    float    reactDist = -1.f;      // distance of the latest clear look counted (sets the required reaction time)
+    bool     arriveWalk = true;     // true: walking to lastSeen; false: looking around the spots
+    float    bestDist = 0.f;        // closest to lastSeen so far while walking to it
+    double   bestDistAt = 0;        // when bestDist last improved
+    int      lookIdx = 0;           // index of the look-around spot being walked to
+    bool     pausing = false;       // pausing at the spot just reached
+    double   pauseEnd = 0;          // when that pause ends
+    KeroVec3 stepPoint{};           // the spot of the current walk task (computed once, from lastSeen only)
+    double   stepAt = 0;            // when the current walk task was issued
+    double   pollAt = 0;            // next ped_info poll while searching
 };
 std::vector<Cand> g_cands;
 H      g_player = KEROSENE_HANDLE_NONE;
@@ -159,6 +229,29 @@ void noteFailure(H ped, double now) {
     }
 }
 
+// Search cooldowns (0.1.1): after ANY search ends on a ped, no new search is started on it for kSearchCooldown
+// seconds. Kept apart from g_cands, like the failure memory above, so it survives the ped leaving and re-entering
+// tracking; bounded (kCooldownMax), the record that expires first drops when a new one would overflow it.
+struct CoolRec { H ped; double until; };
+std::vector<CoolRec> g_cooldowns;
+double cooldownOf(H ped) {
+    for (const CoolRec& r : g_cooldowns) if (sight::same(r.ped, ped)) return r.until;
+    return -1e9;
+}
+void startCooldown(H ped, double now) {
+    const double until = now + kSearchCooldown;
+    for (CoolRec& r : g_cooldowns) {
+        if (sight::same(r.ped, ped)) { r.until = until; return; }
+    }
+    g_cooldowns.push_back({ped, until});
+    while (g_cooldowns.size() > kCooldownMax) {
+        size_t old = 0;
+        for (size_t i = 1; i < g_cooldowns.size(); ++i) if (g_cooldowns[i].until < g_cooldowns[old].until) old = i;
+        g_cooldowns[old] = g_cooldowns.back();
+        g_cooldowns.pop_back();
+    }
+}
+
 Cand* findCand(H ped) {
     for (Cand& c : g_cands) if (sight::same(c.ped, ped)) return &c;
     return nullptr;
@@ -166,6 +259,95 @@ Cand* findCand(H ped) {
 float dist3(const KeroVec3& a, const KeroVec3& b) {
     const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
     return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// ---- 0.1.1 search walk helpers ----------------------------------------------------------------------------------------
+// A look-around spot: on the ground kLookRMin..kLookRMax metres from lastSeen, at a per-ped rotated angle. Uses
+// lastSeen only, never the player's current position.
+KeroVec3 lookPoint(const KeroVec3& lastSeen, H ped, int i) {
+    const double twoPi = 6.28318530717958647692;
+    const double rot = double((ped.a ^ ped.b) % 360ull) * twoPi / 360.0;        // varied per ped
+    const double ang = rot + 0.4 + double(i) * (twoPi / double(kLookPoints));   // spots spread around the circle
+    const float r = kLookRMin + (kLookRMax - kLookRMin) * float((i * 37 + 11) % 100) / 100.f;  // varied radii
+    KeroVec3 p = lastSeen;
+    p.x += float(std::cos(ang)) * r;
+    p.y += float(std::sin(ang)) * r;
+    return p;
+}
+// Forget every piece of 0.1.1 search state (the walk task already issued is left as it is in the game).
+void clearSearchState(Cand& c) {
+    c.searchedAt = 0;
+    c.reactAt = 0; c.reactLastClearAt = 0; c.reactSpan = 0; c.reactLooks = 0; c.reactPaused = false;
+    c.reactLookAt = 0; c.reactDist = -1.f;
+    c.arriveWalk = true; c.bestDist = 0.f; c.bestDistAt = 0;
+    c.lookIdx = 0; c.pausing = false; c.pauseEnd = 0; c.stepPoint = KeroVec3{}; c.stepAt = 0; c.pollAt = 0;
+}
+// One search ended: tally, debug log (handle, duration, distance, reason), cooldown, state back to `next`.
+// hiddenSince is reset here, so the hidden timer can never carry over into the state after a search.
+void endSearch(Cand& c, double now, SearchEnd why, LoseState next) {
+    const double dur = now - c.searchedAt;
+    ++g_tally.ended[int(why)];
+    g_tally.durSum += dur;
+    dbg("stealthsight: search %llx:%llx end dur=%.2fs dist=%.1fm reason=%s",
+        ua(c.ped), ub(c.ped), dur, double(c.lastDist), kEndNames[int(why)]);
+    startCooldown(c.ped, now);
+    c.lose = next;
+    c.hiddenSince = -1;
+    clearSearchState(c);
+}
+// Issue the walk task for look-around spot c.lookIdx. Called only on a step change, never per frame.
+void goLookPoint(Cand& c, double now) {
+    c.stepPoint = lookPoint(c.lastSeen, c.ped, c.lookIdx);
+    c.stepAt = now;
+    if (sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_go_to))
+        sight::g_api->ped_go_to(sight::g_api->context, c.ped, c.stepPoint, kWalkSpeed);
+}
+// Walk to the newest lastSeen from the start: used when a glimpse during a search moved it.
+void goLastSeen(Cand& c, double now) {
+    c.arriveWalk = true;
+    c.bestDist = 1e9f;  // the next polled position sets it
+    c.bestDistAt = now;
+    c.lookIdx = 0;
+    c.pausing = false;
+    c.stepAt = now;
+    if (sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_go_to))
+        sight::g_api->ped_go_to(sight::g_api->context, c.ped, c.lastSeen, kWalkSpeed);
+}
+// One frame of the searching walk (0.1.1). `pos` is a freshly polled ped position, or null when this frame has none.
+// First the ped walks to lastSeen. Within kArriveLastSeen of it, or when it has not got closer for kNoProgress, it
+// looks around instead of standing idle: up to kLookPoints spots around lastSeen, one after another, pausing
+// kPointPause at each reached spot and leaving a spot not reached in kPointTimeout for the next. Tasks are issued
+// ONLY on a step change. Every coordinate comes from lastSeen, never from the player's current position.
+// Returns true when the spots have run out: the search is over ("gave up"), and no task is issued for that.
+bool searchStep(Cand& c, double now, const KeroVec3* pos) {
+    if (c.arriveWalk) {
+        if (!pos) return false;
+        const float d = dist3(*pos, c.lastSeen);
+        if (d < c.bestDist - kProgressEps) { c.bestDist = d; c.bestDistAt = now; }
+        if (d > kArriveLastSeen && (now - c.bestDistAt) < kNoProgress) return false;
+        c.arriveWalk = false;  // arrived, or stopped getting closer: look around there
+        c.pausing = false;
+        c.lookIdx = 0;
+        goLookPoint(c, now);
+        return false;
+    }
+    if (c.pausing) {
+        if (now < c.pauseEnd) return false;
+        c.pausing = false;
+        if (++c.lookIdx >= kLookPoints) return true;  // spots run out: gave up, no further task
+        goLookPoint(c, now);
+        return false;
+    }
+    if (pos && dist3(*pos, c.stepPoint) <= kPointArrive) {
+        c.pausing = true;  // reached the spot: pause there, then move on
+        c.pauseEnd = now + kPointPause;
+        return false;
+    }
+    if ((now - c.stepAt) >= kPointTimeout) {
+        if (++c.lookIdx >= kLookPoints) return true;  // never reached, and spots run out: gave up
+        goLookPoint(c, now);
+    }
+    return false;
 }
 
 // The scan is incremental (P4): peds_near returns up to kScanBuffer nearest peds at once, but the ped_info
@@ -182,8 +364,9 @@ std::vector<H>    g_scanGuards;
 void scanStep(double now) {
     if (g_scanDone) {
         if ((now - g_scanAt) < kScanGap) return;
-        g_scanAt = now;
         if (!sight::g_api || !KEROSENE_API_HAS(sight::g_api, peds_near) || !KEROSENE_API_HAS(sight::g_api, player_pos)) return;
+        if (!sight::core::takeNearSlot()) return;  // another part already ran peds_near this tick: try the next frame
+        g_scanAt = now;
         KeroVec3 pp{};
         if (sight::g_api->player_pos(sight::g_api->context, &pp) != KEROSENE_OK) return;
         g_playerPos = pp;
@@ -193,6 +376,7 @@ void scanStep(double now) {
         g_scanPicked.clear();
         g_scanGuards.clear();
         g_scanDone = false;
+        return;  // 0.2.0 scanfix: the ped_info reads start next frame, not on the peds_near frame itself
     }
     int budget = kScanInfoMax;
     while (budget > 0 && g_scanNext < g_scanN) {
@@ -241,16 +425,29 @@ void scanStep(double now) {
             bool kept = false;
             for (const Cand& old : next) if (sight::same(old.ped, c.ped)) kept = true;
             if (kept) continue;
-            if (!existsH(c.ped)) continue;  // gone: drop
-            if ((now - c.searchedAt) > kSearchLimit) continue;  // time limit: drop
+            if (!existsH(c.ped)) { endSearch(c, now, kEndGone, LoseState::Watching); continue; }  // gone: drop, counted
+            if ((now - c.searchedAt) > kSearchLimit) {  // time limit: drop (tick() normally gets here first)
+                endSearch(c, now, kEndLimit, LoseState::Watching);
+                continue;
+            }
             KeroPedInfoV1 info{};
-            if (pedInfoOf(c.ped, info) && g_havePos && dist3(info.pos, g_playerPos) > kFarDrop) continue;  // far: drop
+            if (pedInfoOf(c.ped, info) && g_havePos && dist3(info.pos, g_playerPos) > kFarDrop) {  // far: drop, counted
+                endSearch(c, now, kEndGone, LoseState::Watching);
+                continue;
+            }
             next.push_back(c);  // still searching: keep tracking regardless of combat flags
         }
         // Nearest 12 of the fighting set (peds_near order is nearest-first; Searching carry-overs append last).
         // Searching peds go first so the cap never drops one half way through its search.
         std::stable_partition(next.begin(), next.end(), [](const Cand& c) { return c.lose == LoseState::Searching; });
-        if (int(next.size()) > kMaxTracked) next.resize(kMaxTracked);
+        // endSearch only counts, logs, records the cooldown and resets that Cand: it never touches g_cands.
+        if (next.size() > size_t(std::max(0, kMaxTracked))) {
+            // Only fighting candidates can be cut here (Searching ones sit in front), but account for one if it ever is.
+            const size_t keep = size_t(std::max(0, kMaxTracked));
+            for (size_t i = keep; i < next.size(); ++i)
+                if (next[i].lose == LoseState::Searching) endSearch(next[i], now, kEndGone, LoseState::Watching);
+            next.resize(keep);
+        }
         g_cands.swap(next);
         g_guards = g_scanGuards;  // bodyguards from this completed scan (P8)
         g_scanDone = true;
@@ -261,6 +458,11 @@ void scanStep(double now) {
 // Switching the features off does NOT restore here (P6): pairs may still be dimming the same peds, and the
 // 1-second ask lapse in core puts our dims back by itself.
 void resetTracked(bool restore) {
+    // Every search still running leaves tracking here without a game outcome: count it as gone before forgetting it,
+    // so starts == ends + searching stays true (feature off, player death, stop, shutdown).
+    const double now = sight::core::now();
+    for (Cand& c : g_cands)
+        if (c.lose == LoseState::Searching) endSearch(c, now, kEndGone, LoseState::Watching);
     g_cands.clear();
     g_guards.clear();
     g_scanPicked.clear();
@@ -277,7 +479,6 @@ void resetTracked(bool restore) {
 }  // namespace
 
 namespace sight {
-long long g_loseAttemptsP = 0, g_loseReturnsP = 0;  // read by main.cpp's summary line
 
 namespace player {
 
@@ -298,12 +499,15 @@ void tick() {
         // Lose/search turned off alone: forget lose state (and the failure list above it), keep the accuracy
         // candidates. Dimming is unaffected either way (P9: searching peds are never dimmed from part 1).
         for (Cand& c : g_cands) {
+            // A search still running when the ped goes away is counted as gone ("gone", 0.1.1).
+            if (c.lose == LoseState::Searching) endSearch(c, now, kEndGone, LoseState::Watching);
             c.lose = LoseState::Watching;
             c.hiddenSince = -1;
-            c.foughtAgain = false;
             c.failures = 0;
+            clearSearchState(c);
         }
         g_failures.clear();
+        g_cooldowns.clear();  // lose/search was switched off: no stale cooldown memory either
         g_lastFiredAt = -1e9;
     }
 
@@ -316,7 +520,7 @@ void tick() {
         g_player = cur;
     }
     KeroPedInfoV1 pinfo{};
-    if (!pedInfoOf(g_player, pinfo)) { if (valid(g_player)) resetTracked(true); return; }
+    if (!core::playerInfo(pinfo)) { if (valid(g_player)) resetTracked(true); return; }  // read once a frame, shared with calm
     if (!pinfo.alive) { resetTracked(true); return; }
     g_playerPos = pinfo.pos;
     g_havePos = true;
@@ -326,9 +530,14 @@ void tick() {
 
     const float maxAge = g_set.playerLose ? kLoseAge : kWantAge;
     for (Cand& c : g_cands) {
-        if (!existsH(c.ped)) continue;  // gone mid-frame; the next scan drops it
+        if (!existsH(c.ped)) {
+            // Gone mid-frame: account for a running search as gone, then the next scan drops the ped.
+            if (c.lose == LoseState::Searching) endSearch(c, now, kEndGone, LoseState::Watching);
+            continue;
+        }
         core::want(c.ped, g_player, maxAge, true);
         const core::Look lk = core::look(c.ped, g_player);
+        if (lk.distance >= 0.f) c.lastDist = lk.distance;
 
         // Record where it saw you, only while it sees you: that is the search destination.
         const bool sees = lk.known && !lk.blocked;
@@ -336,7 +545,6 @@ void tick() {
             c.lastSeen = g_playerPos;
             c.hasSeen = true;
             c.hiddenSince = -1;
-            c.foughtAgain = false;
         } else if (lk.known && lk.blocked) {
             if (c.hiddenSince < 0) c.hiddenSince = now;
         } else {
@@ -355,40 +563,101 @@ void tick() {
 
         if (!g_set.playerLose) continue;
 
-        // --- lose/search (experimental) ---
+        // --- lose/search (experimental, 0.1.1) ---
         if (c.lose == LoseState::Searching) {
-            // Came back to fighting (against you) within the window? That search failed. Fighting is free
-            // against the cached player (core P4), so a 0 answer here is a real "no longer fighting".
+            // Came back to fighting (against you)? That search failed. Fighting is free against the cached player
+            // (core P4), so a 0 answer here is a real "no longer fighting".
             const int f = core::fighting(c.ped, g_player);
-            // Sees you again on a look measured AFTER we sent it: fight once (P2). A look stamped before
-            // searchedAt proves nothing about the present.
-            const bool seesNow = lk.known && !lk.blocked && lk.at > c.searchedAt;
-            if (seesNow && !c.foughtAgain) {
+
+            // Reaction (0.1.1): a searching ped must SEE you continuously for reactTimeFor(distance) seconds before
+            // ped_fight is issued, not on one clear look. Only looks measured AFTER searchedAt count, and each look
+            // is used once (its timestamp moves when a new one is measured). The time is the sum of the gaps
+            // between consecutive clear look timestamps, so it never runs while no new look arrives: one look alone
+            // gives 0 s and can never satisfy it. A blocked look resets it; an unknown look neither counts as seeing
+            // nor adds time (the gap across it is not counted).
+            if (lk.at > c.reactLookAt) {
+                c.reactLookAt = lk.at;
+                if (!lk.known) {
+                    if (c.reactAt > 0) c.reactPaused = true;  // unknown: pause the reaction clock, no reset
+                } else if (lk.blocked) {
+                    // Glimpsed you, then lost you again: lastSeen moved with the glimpse, so walk there instead of to
+                    // the old place, and start the look-around over.
+                    if (c.reactAt > 0) goLastSeen(c, now);
+                    c.reactAt = 0; c.reactLastClearAt = 0; c.reactSpan = 0; c.reactLooks = 0; c.reactPaused = false;
+                } else {
+                    const float cd = lk.distance >= 0.f ? lk.distance : c.lastDist;
+                    if (c.reactAt <= 0) {
+                        // First clear look: the reaction begins here; its timestamp starts the clock.
+                        c.reactAt = lk.at; c.reactLastClearAt = lk.at; c.reactLooks = 1; c.reactSpan = 0;
+                        c.reactPaused = false; c.reactDist = cd;
+                        dbg("stealthsight: search %llx:%llx first_sight dur=%.2fs dist=%.1fm react=%.2fs",
+                            ua(c.ped), ub(c.ped), lk.at - c.searchedAt, double(cd), reactTimeFor(cd));
+                    } else {
+                        const double gap = lk.at - c.reactLastClearAt;
+                        if (!c.reactPaused && gap > 0.0 && gap <= kReactMaxGap) c.reactSpan += gap;
+                        c.reactPaused = false;
+                        c.reactLastClearAt = lk.at;
+                        ++c.reactLooks;
+                        c.reactDist = cd;
+                    }
+                }
+            }
+
+            // Sees you long enough (two clear looks at the least), or you fired while it sees you: fight once (P2).
+            const bool reacting = c.reactAt > 0;
+            const bool firedWhileSeen = reacting && lk.known && !lk.blocked && lk.at > c.searchedAt && playerFiring(now);
+            if (reacting && ((c.reactLooks >= 2 && c.reactSpan >= reactTimeFor(c.reactDist)) || firedWhileSeen)) {
                 if (sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_fight))
                     sight::g_api->ped_fight(sight::g_api->context, c.ped, g_player);
-                c.foughtAgain = true;
-                c.lose = LoseState::Watching;
-                c.hiddenSince = -1;
-                dbg("stealthsight: searching ped sees you again; ped_fight issued once");
-            } else if (f == 1 && (now - c.searchedAt) < kSettle) {
-                // combat may take a moment to end after the clear: not a failure yet
-            } else if (f == 1 && (now - c.searchedAt) > kReturnWin) {
-                c.lose = LoseState::Watching;  // the search held, and it found the fight again later
-                c.hiddenSince = -1;
-            } else if (f == 1) {
-                // Came back to fighting on its own within 3 s, still blind: a failed search (P2).
-                noteFailure(c.ped, now);
-                ++g_loseReturnsP;
-                c.failures = failuresOf(c.ped);
-                c.lose = c.failures >= kMaxFailures ? LoseState::Refused : LoseState::Watching;
-                if (c.lose == LoseState::Refused)
-                    sight::logf("stealthsight: ped gave up twice after lose/search; not trying again on it");
-                dbg("stealthsight: ped fought again %d time(s) after search; state now %d",
-                    c.failures, int(c.lose));
-            } else if ((now - c.searchedAt) > kSearchLimit) {
-                c.lose = LoseState::Watching;
-                c.hiddenSince = -1;
-                dbg("stealthsight: search time limit reached; watching again");
+                endSearch(c, now, kEndSeen, LoseState::Watching);
+                continue;
+            }
+            // While it is reacting (clear looks) the fight-again branches wait: it is not "still blind".
+            if (f == 1 && !reacting) {
+                const double el = now - c.searchedAt;
+                if (el < kSettle) {
+                    // combat may take a moment to end after the clear: not a failure yet
+                } else if (el > kReturnWin) {
+                    // the search held, and it found the fight again later
+                    endSearch(c, now, kEndHeld, LoseState::Watching);
+                    continue;
+                } else {
+                    // Came back to fighting on its own within 3 s, still blind: a failed search (P2).
+                    noteFailure(c.ped, now);
+                    c.failures = failuresOf(c.ped);
+                    const bool refused = c.failures >= kMaxFailures;
+                    endSearch(c, now, kEndFoughtBlind, refused ? LoseState::Refused : LoseState::Watching);
+                    if (refused)
+                        sight::logf("stealthsight: ped %llx:%llx gave up twice after lose/search; not trying again on it",
+                                    ua(c.ped), ub(c.ped));
+                    continue;
+                }
+            }
+            if ((now - c.searchedAt) > kSearchLimit) {  // backstop: a search never lasts longer than this (P1)
+                endSearch(c, now, kEndLimit, LoseState::Watching);
+                continue;
+            }
+
+            // Walk to lastSeen, then look around spots near it. ped_info is polled at most every kSearchPoll
+            // seconds; that poll is also where "fighting someone else" is checked (IN_COMBAT set while not
+            // fighting you, e.g. a bodyguard): the search ends there and no further movement task is issued.
+            KeroPedInfoV1 info{};
+            const KeroVec3* pos = nullptr;
+            if (now >= c.pollAt) {
+                c.pollAt = now + kSearchPoll;
+                if (pedInfoOf(c.ped, info)) {
+                    if (f == 0 && (info.flags & KEROSENE_PEDFLAG_IN_COMBAT)) {
+                        endSearch(c, now, kEndOtherFight, LoseState::Watching);
+                        continue;
+                    }
+                    pos = &info.pos;
+                }
+            }
+            // Never give up or change step while it is looking at you: a blocked look restarts the walk above.
+            if (c.reactAt > 0) continue;
+            if (searchStep(c, now, pos)) {  // spots run out: gave up, no further task, cooldown applies
+                endSearch(c, now, kEndGaveUp, LoseState::Watching);
+                continue;
             }
             continue;
         }
@@ -396,6 +665,7 @@ void tick() {
         if (!c.hasSeen || c.hiddenSince < 0) continue;
         if ((now - c.hiddenSince) < double(g_set.loseAfter)) continue;
         if (!lk.known || !lk.blocked || (now - lk.at) > double(kLoseAge)) continue;  // continuous FRESH blocked
+        if (now < cooldownOf(c.ped)) continue;  // 0.1.1: 6 s after ANY search ended on this ped, no new search
         KeroPedInfoV1 info{};  // read only once everything cheap has passed
         if (!pedInfoOf(c.ped, info) || info.in_vehicle) continue;              // on foot only (unknown: refuse)
         if (info.category == KEROSENE_CATEGORY_LAW) continue;  // never send law peds searching
@@ -412,22 +682,47 @@ void tick() {
         }
         if (busyGuard) continue;
 
-        // Clear its tasks, then walk to the last place it saw you. One task per episode: the state machine
-        // refuses to re-enter until it has seen you again or the return window passed.
+        // Clear its tasks, then walk to the last place it saw you. The search is now bounded by the reaction, the
+        // look-around and the 30 s backstop; the cooldown and failure memory keep it from restarting right away.
         callVoid(kClearTasks, "CLEAR_PED_TASKS", toEntity(c.ped), BOOL(FALSE), BOOL(FALSE));
         if (sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_go_to))
             sight::g_api->ped_go_to(sight::g_api->context, c.ped, c.lastSeen, kWalkSpeed);
+        clearSearchState(c);
         c.lose = LoseState::Searching;
         c.searchedAt = now;
         c.hiddenSince = -1;
-        ++g_loseAttemptsP;
-        dbg("stealthsight: ped blind for %.1f s at %.0f m; searching last seen", double(g_set.loseAfter), double(d));
+        c.lastDist = d;
+        c.reactDist = d;
+        c.reactLookAt = now;  // only looks measured after searchedAt count for the reaction
+        c.bestDist = dist3(info.pos, c.lastSeen);
+        c.bestDistAt = now;
+        c.stepAt = now;
+        c.pollAt = now + kSearchPoll;  // first ped_info poll half a second in (info above is this frame's)
+        ++g_tally.starts;
+        dbg("stealthsight: search %llx:%llx start dur=%.2fs dist=%.1fm", ua(c.ped), ub(c.ped), 0.0, double(d));
     }
 }
 
 void stop() { resetTracked(true); g_seenOn = false; }
 
 int count() { return int(g_cands.size()); }
+
+// Cumulative search tally for main.cpp's 60 s summary (one formatted string; never reset, so "start == searching +
+// ended" can be checked on every summary line). Every way a search can end, including a ped despawning or the
+// feature going off, is counted exactly once.
+int searchSummary(char* out, uint32_t cap) {
+    if (!out || !cap) return 0;
+    int searching = 0;
+    for (const Cand& c : g_cands) if (c.lose == LoseState::Searching) ++searching;
+    const long long ended = g_tally.endTotal();
+    const double mean = ended > 0 ? g_tally.durSum / double(ended) : 0.0;
+    return snprintf(out, cap,
+                    "searches start %lld searching %d ended %lld [seen %lld fought_blind %lld held %lld gave_up %lld "
+                    "limit %lld other_fight %lld gone %lld] mean %.1f s",
+                    g_tally.starts, searching, ended, g_tally.ended[kEndSeen], g_tally.ended[kEndFoughtBlind],
+                    g_tally.ended[kEndHeld], g_tally.ended[kEndGaveUp], g_tally.ended[kEndLimit],
+                    g_tally.ended[kEndOtherFight], g_tally.ended[kEndGone], mean);
+}
 
 }  // namespace player
 }  // namespace sight

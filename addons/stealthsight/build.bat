@@ -30,7 +30,7 @@ if defined VHLIBDIR goto have_lib
 lib /nologo /machine:x64 /def:"%VICEHOOK_SDK%\ViceHook.def" /out:build\ViceHook.lib >nul || goto fail
 set "VHLIBDIR=%CD%\build"
 :have_lib
-cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /LD /utf-8 /D_CRT_SECURE_NO_WARNINGS /I"%KEROSENE_INCLUDE%" /I"%VICEHOOK_SDK%\inc" /Isrc /Fobuild\ src\main.cpp src\core.cpp src\player.cpp src\pairs.cpp /Fe:build\StealthSight.asi /link /NOLOGO /LIBPATH:"%VHLIBDIR%" ViceHook.lib user32.lib
+cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /LD /utf-8 /D_CRT_SECURE_NO_WARNINGS /I"%KEROSENE_INCLUDE%" /I"%VICEHOOK_SDK%\inc" /Isrc /Fobuild\ src\main.cpp src\core.cpp src\player.cpp src\pairs.cpp src\calm.cpp src\lights.cpp src\lamps.cpp /Fe:build\StealthSight.asi /link /NOLOGO /LIBPATH:"%VHLIBDIR%" ViceHook.lib user32.lib
 if errorlevel 1 goto fail
 del build\StealthSight.exp build\StealthSight.lib 2>nul
 echo Built build\StealthSight.asi

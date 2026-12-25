@@ -3,15 +3,12 @@
 // and logged once; `known=false` on a Look means no effect, never "hidden".
 #include "sight.h"
 
-#define NOMINMAX  // std::min/std::max, not the windows macros
-#include <windows.h>
+#include "native.h"  // guarded natives (windows.h with NOMINMAX, ViceHook SDK)
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
-
-#include "nativecaller.h"  // ViceHook SDK: vh::invoke, nativeExists
 
 // Native ids from third_party/vicehook/inc/natives.h. Do not guess others.
 namespace {
@@ -45,16 +42,13 @@ constexpr double  kDimWriteGap    = 0.25;  // at most ~4 accuracy writes a secon
 constexpr int     kMinAccuracy    = 1;     // never write accuracy below this, and never above the original (C6)
 constexpr int     kRateOn         = 50;    // fire rate while dimmed (only with the setting on; no getter, so restore is this in reverse)
 constexpr int     kRateDefault    = 100;   // assumed default the rate is restored to; only peds we changed are set back
-constexpr float   kCoverFloor     = 0.15f; // game says clear but every ray blocked: never report 0, the game's answer wins
-constexpr float   kScoreFloor     = 0.02f; // lowest nonzero score kept, so a barely-seen ped is not treated as fully hidden
 constexpr float   kNightFactor    = 0.6f;  // hour >= 21 or < 6
 constexpr float   kDistNear       = 0.25f; // distance falloff starts here, as a fraction of the ped's seeing range
-constexpr float   kDistFar        = 1.0f;  // ...and reaches the floor at the seeing range itself
-constexpr float   kDistFloor      = 0.35f; // score floor at/past the seeing range
+constexpr float   kDistFar        = 1.0f;  // ...and the score reaches 0 at the seeing range itself
 constexpr float   kDefaultSeeing  = 60.f;  // used when the seeing-range read fails or is implausible
 constexpr float   kMinSeeing      = 40.f;  // used-range floor: probes read 14.4 m (and 72/108 m) on ordinary peds,
                                            // so the raw read plainly varies with state; a 14 m range would force
-                                           // the 0.35 distance floor at 14 m in the open by day (C9)
+                                           // a score of 0 at 14 m in the open by day (C9)
 constexpr float   kMaxSeeing      = 250.f; // implausible above this
 // Weather factors by weather-type hash (joaat of the weather id, the way see-base computes them: util::joaat in
 // see-base weather.cpp, and GET_PREV/NEXT_WEATHER_TYPE_HASH_NAME return those hashes). Unknown weather = 1.0.
@@ -83,6 +77,8 @@ bool off(uint64_t id) {
     for (int i = 0; i < g_offN; ++i) if (g_off[i] == id) return true;
     return false;
 }
+}  // namespace
+namespace sight::nat {
 bool usable(uint64_t id) { return !off(id) && nativeExists(id) != FALSE; }
 void markOff(uint64_t id, const char* name) {
     if (off(id)) return;
@@ -91,33 +87,15 @@ void markOff(uint64_t id, const char* name) {
     else sight::logf("stealthsight: native %016llX faulted; off for the session", (unsigned long long)id);
 }
 
-template <class R, class... A>
-bool call(uint64_t id, const char* name, R* out, A... a) {
-    if (!usable(id)) return false;
-    __try {
-        *out = vh::invoke<R>(id, a...);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        markOff(id, name);
-        return false;
-    }
-}
-template <class... A>
-bool callVoid(uint64_t id, const char* name, A... a) {
-    if (!usable(id)) return false;
-    __try {
-        vh::invoke<void>(id, a...);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        markOff(id, name);
-        return false;
-    }
-}
-
+}  // namespace sight::nat
+namespace {
+using sight::nat::usable;
+using sight::nat::call;
+using sight::nat::callVoid;
+using sight::nat::toHandle;
+using sight::nat::toEntity;
 using H = KeroHandle;  // KeroHandle is a global type (not in sight::)
 
-H toHandle(const Entity& e) { return H{e.a, e.b}; }
-Entity toEntity(H h) { return Entity{h.a, h.b}; }
 
 bool existsNative(H h) {
     if (!sight::valid(h)) return false;
@@ -172,10 +150,15 @@ int    g_pairLeft = 0;     // fighting() calls pairs may still make this frame (
 int    g_frameLos = 0;     // game LOS calls made this frame
 int    g_statRays = 0;     // rays cast this frame (for the summary in main)
 int    g_statQueries = 0;  // queue entries answered this frame
+float  g_statLit = 0.f;    // sum of Look.lit over the looks scored this frame (debug average only)
+int    g_statLooks = 0;    // looks scored this frame (debug average only)
 uint32_t g_wxPrev = 0, g_wxNext = 0;  // current weather hashes (0 = unknown: factor 1)
 int    g_hour = -1;
 bool   g_night = false;
 H      g_playerCache = KEROSENE_HANDLE_NONE;  // this frame's player ped; fighting() against it is free (P4)
+bool   g_nearUsed = false;                    // this tick's peds_near slot is taken (core::takeNearSlot)
+KeroPedInfoV1 g_pinfo{};                      // this frame's player ped_info (core::playerInfo)
+bool   g_pinfoDone = false, g_pinfoOk = false;
 
 struct WxHash { uint32_t h; float factor; };
 std::vector<WxHash> g_wxHashes;  // precomputed once (C8), never per look
@@ -292,7 +275,7 @@ sight::core::Look measure(H observer, H target) {
     }
     float cover;
     if (answered == 0) cover = 1.f;            // no ray answered: fall back to the game's clear
-    else if (sees == 0) cover = kCoverFloor;   // all rays blocked while the game says clear: small floor, never 0
+    else if (sees == 0) cover = 0.f;           // all rays blocked while the game says clear: full penalty, but not 'blocked' (hidden)
     else cover = float(sees) / float(answered);
     // Distance falloff from the ped's seeing range. The raw read varies with state (14.4 m seen on an ordinary
     // ped), so the used range is floored at kMinSeeing; the read itself is only implausible past kMaxSeeing (C9).
@@ -302,12 +285,21 @@ sight::core::Look measure(H observer, H target) {
         seeing = std::max(sr, kMinSeeing);
     const float frac = seeing > 0.f ? lk.distance / seeing : 1.f;
     const float t = clampf((frac - kDistNear) / (kDistFar - kDistNear), 0.f, 1.f);
-    const float distF = 1.f - smooth01(t) * (1.f - kDistFloor);
-    float score = cover * distF * weatherFactor() * nightFactor();
-    if (score < kScoreFloor) score = kScoreFloor;
+    const float distF = 1.f - smooth01(t);
+    // Lights at night: light only eases the night part of the score toward 1. Weather stays in full, and no
+    // penalty has a floor. By day, with Weather and night off, or with Lights at night off, lit stays 0 and the
+    // score is exactly the same as without this option.
+    float nightF = nightFactor();
+    if (sight::g_set.lights && sight::g_set.weather && g_night) {
+        lk.lit = clampf(sight::lights::lit(target, tp), 0.f, 1.f);
+        nightF = kNightFactor + (1.f - kNightFactor) * lk.lit;  // lit 0: kNightFactor, lit 1: 1
+    }
+    float score = cover * distF * weatherFactor() * nightF;
     if (score > 1.f) score = 1.f;
     lk.score = score;
     lk.blocked = false;
+    g_statLit += lk.lit;
+    ++g_statLooks;
     return lk;
 }
 
@@ -370,12 +362,12 @@ bool writeAcc(H ped, int v) { return callVoid(kSetAcc, "SET_PED_ACCURACY", toEnt
 bool writeRate(H ped, int v) { return callVoid(kSetRate, "SET_PED_SHOOT_RATE", toEntity(ped), v); }
 
 // Restore one ped: put back the original accuracy only if the current value is still what we wrote (someone else
-// owns it now otherwise: leave it alone), and put the fire rate back to the assumed default only if we changed it.
+// owns it now otherwise: leave it alone) or can not be read (then it is most likely still ours), and put the fire rate back to the assumed default only if we changed it.
 void restoreDim(DimEntry& d) {
     if (!sight::valid(d.ped) || !existsNative(d.ped)) return;  // never write to a gone ped
     if (d.original >= 0 && d.written >= 0) {
         int cur = -1;
-        if (readAcc(d.ped, cur) && cur == d.written) writeAcc(d.ped, d.original);
+        if (!readAcc(d.ped, cur) || cur == d.written) writeAcc(d.ped, d.original);
     }
     if (d.rateOn) writeRate(d.ped, kRateDefault);
 }
@@ -408,6 +400,7 @@ int raysThisFrame() { return g_statRays; }
 int dimsActive() { return int(g_dims.size()); }
 
 double now() { return g_now; }
+bool night() { return g_night; }
 
 void begin() {
     g_now = perfNow();  // sub-millisecond clock (C1)
@@ -416,8 +409,13 @@ void begin() {
     g_rayBudget = kFrameRays;
     g_statRays = 0;
     g_statQueries = 0;
+    g_statLit = 0.f;
+    g_statLooks = 0;
     // Cached once a frame so fighting() against the player is free (P4); refreshed here, the first thing each frame.
     g_playerCache = playerPed();
+    g_pinfoDone = false;
+    g_pinfoOk = false;
+    g_nearUsed = false;
     refreshWx();
 }
 
@@ -517,15 +515,21 @@ void end() {
     }
     // Debug: one line every 5 s with running totals, never one per frame (C7).
     static double dbgAt = -1e9;
-    static long long dbgRays = 0, dbgQueries = 0;
+    static long long dbgRays = 0, dbgQueries = 0, dbgLooks = 0;
+    static double dbgLit = 0.0;
     dbgRays += g_statRays;
     dbgQueries += g_statQueries;
+    dbgLit += double(g_statLit);
+    dbgLooks += g_statLooks;
     if (sight::g_set.debug && (g_now - dbgAt) >= 5.0) {
         dbgAt = g_now;
-        sight::logf("stealthsight: core end: queue %d, queries %lld, rays %lld, cache %d, dims %d, weather %08X/%08X x%.2f, hour %d",
-                    int(g_queue.size()), dbgQueries, dbgRays, int(g_cache.size()), int(g_dims.size()), g_wxPrev, g_wxNext, double(weatherFactor()), g_hour);
+        const double litAvg = dbgLooks ? dbgLit / double(dbgLooks) : 0.0;  // cheap running mean over scored looks
+        sight::logf("stealthsight: core end: queue %d, queries %lld, rays %lld, cache %d, dims %d, weather %08X/%08X x%.2f, hour %d, lit avg %.2f",
+                    int(g_queue.size()), dbgQueries, dbgRays, int(g_cache.size()), int(g_dims.size()), g_wxPrev, g_wxNext, double(weatherFactor()), g_hour, litAvg);
         dbgQueries = 0;
         dbgRays = 0;
+        dbgLit = 0.0;
+        dbgLooks = 0;
     }
 }
 
@@ -569,6 +573,24 @@ Look look(KeroHandle observer, KeroHandle target) {
 }
 
 bool exists(KeroHandle ped) { return existsNative(ped); }
+
+bool playerInfo(KeroPedInfoV1& out) {
+    if (!g_pinfoDone) {
+        g_pinfoDone = true;
+        g_pinfo = KeroPedInfoV1{};
+        g_pinfo.size = uint32_t(sizeof g_pinfo);
+        g_pinfoOk = sight::g_api && KEROSENE_API_HAS(sight::g_api, ped_info) && sight::valid(g_playerCache) &&
+                    sight::g_api->ped_info(sight::g_api->context, g_playerCache, &g_pinfo) == KEROSENE_OK;
+    }
+    if (g_pinfoOk) out = g_pinfo;
+    return g_pinfoOk;
+}
+
+bool takeNearSlot() {
+    if (g_nearUsed) return false;
+    g_nearUsed = true;
+    return true;
+}
 
 KeroHandle playerPed() {
     Entity e;

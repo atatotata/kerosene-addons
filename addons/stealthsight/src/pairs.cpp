@@ -11,7 +11,12 @@ namespace sight::pairs {
 namespace {
 
 constexpr double kScanInterval = 0.5;      // seconds between snapshots around the player
-constexpr int    kScanPerFrame = 4;        // ped_info calls per frame while a snapshot is spread out
+constexpr double kScanPhase = 0.17;        // 0.2.0 scanfix: pairs' scan grid sits this far behind player's so the
+                                           // host's multi-ms peds_near walks of the three parts never share a tick
+constexpr int    kScanPerFrame = 2;        // ped_info calls per frame while a snapshot is spread out (was 4; a full
+                                           // 128-ped snapshot now takes ~64 frames, about 2.1 s at 30 Hz, before the
+                                           // new observer list swaps in: new in-combat peds are adopted that much later;
+                                           // peds already tracked as observers keep their state meanwhile)
 constexpr int    kSnapCap = 128;           // handles kept from one peds_near call (nearest first)
 constexpr int    kCandCap = 64;            // living humans kept as possible opponents
 constexpr int    kObsCap = 32;             // observer slots (pairsMax is clamped to this)
@@ -42,6 +47,7 @@ KeroHandle snap_[kSnapCap];
 int snapN_ = 0, snapIdx_ = 0;
 bool scanning_ = false;
 double nextScanAt_ = 0.0, scanStartAt_ = 0.0;
+bool phaseSet_ = false;
 Cand buildCands_[kCandCap]; int buildN_ = 0;
 Cand liveCands_[kCandCap]; int liveN_ = 0;
 Cand buildObs_[kObsCap]; int buildObsN_ = 0;
@@ -59,6 +65,7 @@ void clearState() {
     snapN_ = snapIdx_ = buildN_ = liveN_ = buildObsN_ = 0;
     scanning_ = false;
     nextScanAt_ = 0.0;
+    phaseSet_ = false;
     rrSlot_ = 0;
     checksWin_ = lookedWin_ = blockedWin_ = 0;
     windowInit_ = false;
@@ -241,16 +248,19 @@ void finishScan(double t) {
     }
     scanning_ = false;
     nextScanAt_ = scanStartAt_ + kScanInterval;
-    if (nextScanAt_ < t) nextScanAt_ = t;   // spreading overran the interval: rescan right away
+    while (nextScanAt_ < t) nextScanAt_ += kScanInterval;  // spreading overran the interval: next grid slot, phase kept
 }
 
 void scanStep(double t, KeroHandle player) {
+    if (!phaseSet_) { phaseSet_ = true; nextScanAt_ = t + kScanPhase; }
     if (!scanning_ && t >= nextScanAt_) {
+        if (!core::takeNearSlot()) return;  // another part ran peds_near this tick: try the next frame
         KeroVec3 zero{};   // an all-zero pos means the player (kerosene_addon.h)
         uint32_t n = g_api->peds_near(g_api->context, zero, clampRadius(), snap_, (uint32_t)kSnapCap);
         snapN_ = n > (uint32_t)kSnapCap ? kSnapCap : (int)n;
         snapIdx_ = 0; buildN_ = 0; buildObsN_ = 0;
         scanning_ = true; scanStartAt_ = t;
+        return;  // 0.2.0 scanfix: the ped_info reads start next frame, not on the peds_near frame itself
     }
     if (!scanning_) return;
     int maxObs = clampMax();
