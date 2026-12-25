@@ -934,18 +934,24 @@ and rappelled passengers (`a.type`), transport/boat crews and landed or dropped 
 crews and converted crew (`carCrewType`), and ambient gang recruits (`g_plans[faction].type`). Police, wanted
 cops, truce police, locals, animals and the player's ally-assist spawns are never boosted (ally spawns pass no
 faction type). Living gang fighters already alive when the tier reaches 4 mid-war are raised by a UI-fiber sweep
-(`gangAccuracyBoostPass`, right after `updateEscalation`; `ped_accuracy` is a UI-fiber call): at most 4 fighters
-per tick, each fighter once, skipping dead, gone and released peds, independent of **Upgrade existing fighters**
-(that setting is about guns). Seated crews are not in the fighter list; when a crew member later leaves the seat
-and becomes a fighter, the conversion rolls at the tier current at that moment, so at tier 4 he gets the boosted
-range then. If the tier falls below 4 during a war (Escalation switched off or Start tier lowered) the sweep
-pauses and new spawns roll base again: fighters already raised keep the boosted value for the rest of the war,
-the rest keep their base roll and are picked up if the tier returns to 4. The sweep state resets at war start and
-war stop, so nothing carries over into the next war. A war that starts at tier 4 (only reachable if a saved
-config allows Start tier 4; the menu clamps Start tier to 0-2) needs no sweep: its spawns roll the boosted
-ranges directly. When the sweep finishes it logs one line, `accuracy boost: tier 4 raised N living gang
-fighter(s) to 75-88 (Assault/Cover) / 60-70 (Stand)`, with N being the fighters it raised this war; its
-`ped_accuracy` results count in the existing `ped_accuracy ok/failed` summary counters.
+(`gangAccuracyBoostPass`, right after `updateEscalation`; `ped_accuracy` is a UI-fiber call, runs only while a
+war is active): at most 4 eligible fighters examined per tick, where a `ped_info` check and a `ped_accuracy` call
+each use one slot of that budget, so dead, gone or released peds cannot cause a long run of calls in one tick.
+A fighter is raised on a successful `ped_accuracy` (`Fighter::accuracyBoosted`); a failed call counts in
+`ped_accuracy failed`, leaves his accuracy at the value that was really applied, and is retried at most once
+(2 attempts per fighter per war). Independent of **Upgrade existing fighters** (that setting is about guns).
+Seated crews are not in the fighter list; when a crew member later leaves the seat and becomes a fighter, the
+conversion rolls at the tier current at that moment, so at tier 4 he gets the boosted range then. If the tier
+falls below 4 during a war (Escalation switched off or Start tier lowered) the sweep pauses and new spawns roll
+base again: fighters already raised keep the boosted value for the rest of the war, the rest keep their base roll
+and are picked up if the tier returns to 4. The sweep state resets at war start and war stop, so nothing carries
+over into the next war (the escalation tier itself is not touched at war stop). A war that starts at tier 4 (only
+reachable if a saved config allows Start tier 4; the menu clamps Start tier to 0-2) needs no sweep: its spawns
+roll the boosted ranges directly. When the sweep first runs out of work it logs one line, `accuracy boost: tier 4
+raised N living gang fighter(s) to 75-88 (Assault/Cover) / 60-70 (Stand); F call(s) failed`, where N and F are
+that first completed sweep's successes and failures; fighters raised by a later returning tier in the same war
+are not added to that line and no second line is written. The sweep's `ped_accuracy` results count in the
+existing `ped_accuracy ok/failed` summary counters.
 
 Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
 
@@ -1586,7 +1592,9 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   `pedwar: escalation upgrade: queued N fighters for tier T (re-arming N at a time, 0.5 s apart; new spawns,
   resupply and no-weapon repairs go first)` when existing fighters are upgraded (0.5.13-dev: paced, coalesced).
   Tier-4 gang accuracy (0.5.13-dev): one `accuracy boost: tier 4 raised N living gang fighter(s) to 75-88
-  (Assault/Cover) / 60-70 (Stand)` line when the mid-war sweep finishes (not one line per ped).
+  (Assault/Cover) / 60-70 (Stand); F call(s) failed` line when the mid-war sweep first runs out of work (not one
+  line per ped); N and F are that first completed sweep's successes and failures (later returning-tier raises are
+  not added; `ped_accuracy ok/failed` in the summary counts every call).
   The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun; unconfirmed
   tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it (confirmed in hand; the give hands
   back one round outside the tracker)` (rate limited) or `tracked gun H could not be re-equipped; repairing to
