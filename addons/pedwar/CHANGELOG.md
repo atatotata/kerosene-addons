@@ -101,27 +101,14 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
-- **Manhunt peds idle in combat (0.5.13-dev, build-validated only, not verified in game)**: a hunting fighter or
-  ally in Manhunt could hold the game's `IN_COMBAT` flag (`IS_PED_IN_COMBAT(ped, 0)`) while standing still and not
-  fighting - reported as allies and war fighters standing idle after an ally call at the crash spot, suspected to
-  be a target on another floor. `huntBestAt` was reset on every `IN_COMBAT` tick, so the close-in/re-task logic
-  (which also only ran below 8 or 15 s and, for the standing test, beyond 18 m) never fired. Now a mode 1 hunter
-  who moves no more than 3 m over a 6 s window while `IN_COMBAT` is set and shows no fighting evidence is flagged
-  idle-in-combat: he first closes in once on his target (existing 12 m point, existing 10 s close-in cap), then,
-  if still idle on that target, drops it (16 s avoid, next order paced 8 s) and takes another reachable target,
-  preferring a similar height. Fighting evidence from the addon API: tracked rounds falling via `ped_ammo_get`
-  (only readably while the ped is tracked with `ped_ammo_set`, i.e. Finite Ammo tracking) is strong and resets the
-  window, so a ped who is really shooting is never re-tasked; target health falling (`ped_info` health for ambient
-  law / ally targets, polled hp for a war enemy Fighter) and the target moving more than 5 m are weak evidence,
-  at most twice per window (either can happen without this ped fighting). No shooting flag and no ped-to-ped line
-  of sight exist in the bundled header (`ARMED` only means a weapon is carried), so when no tracked round count can
-  be read the window is 12 s and only the weak signals apply. Bounded: samples at most every 2 s per suspect and
-  one extra `ped_info` per sample only for ambient law / ally targets, running only inside the existing round-robin
-  hunter slice (at most 2 war + 1 ally hunters per tick); caps 1 close-in per target, 4 idle actions per ped per
-  hunt, 12 s between actions. Animals, launcher roles, unarmed/melee/When Empty states, seated crew, truce rules
-  and order pacing are respected by the existing exclusions. State resets at war start/stop, truce hunt clear,
-  toggle off, ally call end and on target change. The 10 s manhunt log line adds `idle-in-combat N, close-ins N,
-  target switches N`. The reported symptom itself is not proven in game; no host, ABI or header changes.
+- **Manhunt peds idle in combat (0.5.13-dev, build-validated only, not verified in game)**: fighters and allies could
+  hold `IN_COMBAT` while standing idle under Manhunt (`huntBestAt` was reset on every `IN_COMBAT` tick). A mode 1
+  hunter who moves <= 3 m over a window with no fighting evidence is now flagged idle: close-in once per target
+  (other floor: the target's real position via stairs, 20 s cap; same floor: never farther than now, 10 s cap), then
+  another reachable target preferring a similar height. Tracked rounds falling while the tracked gun is in hand
+  (`ped_ammo_get`) reset the 8 s window; other guns or no tracking give 12 s and weak health/movement evidence only.
+  Limits: 4 actions per ped per hunt 12 s apart then a 50 s retry. The 10 s log line adds idle-in-combat flagged /
+  detected / other-floor, close-ins, switches. Not verified in game; build-validated only. No host, ABI or header changes.
 - **Police helicopter waves that never arrived (0.5.13-dev, build-validated only, not verified in game)**: after
   the first police helicopter the next model was `policebuzzard`, which is not a model in this game, so the host
   refused it (rc 2). The model rotation only advances when an aircraft spawns, so every later police aircraft wave
