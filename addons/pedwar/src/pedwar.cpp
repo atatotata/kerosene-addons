@@ -1476,8 +1476,15 @@ struct ArmItem {
     // 0.5.13 review B3: queue sequence number (stamped when the item enters the arm queue). A result whose seq is
     // older than the fighter's launcher-role seq was queued before that role started: provably stale.
     unsigned seq = 0;
-    // 0.5.13 seat guns: the one allowed repeated in-hand read after a "no held value" answer (ARM_SEAT_CHECK).
-    bool seatGunRetry = false;
+    // 0.5.13 seat guns: trial bookkeeping for the seat items (ARM_SEAT_TRY / ARM_SEAT_CHECK / ARM_SEAT_ABANDON).
+    // seatTrial = the seat trial token at queueing (the UI drops a result with another token); seatStage 0 = first
+    // in-hand read after the settle, 1 = the one read after the ammo-0 re-equip; seatFirstRc = the first read's rc
+    // carried into stage 1; expiresAt = steady-clock deadline of the seat's whole candidate walk (TRY only: a TRY
+    // that cannot finish before it is dropped, so a late TRY never lands over the fallback).
+    unsigned seatTrial = 0;
+    int seatStage = 0;
+    int32_t seatFirstRc = -1;
+    double expiresAt = 0.0;
 };
 // 0.5.13 launcher roles: ARM_LAUNCHER_EQUIP = put the already tracked launcher back in hand (worker:
 // ped_give_weapon(hash, ammo 0, equip) only, never a ped_ammo_set, so no round is refilled);
@@ -1492,7 +1499,7 @@ enum {
     ARM_LAUNCHER_EQUIP = 5,
     ARM_LAUNCHER_ARM = 6,
     ARM_RESTORE = 7,
-    // 0.5.13 seat guns: trial items for seated aircraft passengers (see ArmItem::seatGunRetry).
+    // 0.5.13 seat guns: trial items for seated aircraft passengers (see ArmItem::seatStage).
     ARM_SEAT_TRY = 8,
     ARM_SEAT_CHECK = 9,
     ARM_SEAT_ABANDON = 10,
@@ -1548,10 +1555,10 @@ enum AirState { AIR_FLY = 0, AIR_LAND, AIR_RAPPEL, AIR_CIRCLE };
 
 // ---- 0.5.13 seat guns (better guns tried in the passenger seats) ------------------------------------------------
 // A seated passenger (never the pilot) first tries a stronger gun than the seat's usual weapon: at war tier 2 the
-// T2 rifles, at tier 3-4 the M350 LMG first and then the rifles. All three are catalogue guns already handed out
-// by Ped War (kT4Guns). Order = priority; minTier = lowest escalation tier at which a passenger tries it.
-// Whether rifles or MGs work in a seat (the game puts them in hand and fires them) is unverified in game; a
-// candidate the seat clearly refuses is remembered for the session (air seats only) and skipped for later gunners.
+// two rifles, at tier 3-4 the M350 LMG first and then the two rifles. All three are catalogue guns already handed
+// out by Ped War (kT4Guns). Order = priority; minTier = lowest escalation tier at which a passenger tries it.
+// Whether rifles or MGs work in a seat (the game puts them in hand and fires them) is unverified in game; a gun
+// refused by two different gunners this session is skipped for later gunners (air seats only).
 struct SeatGunCandidate {
     uint32_t hash;
     const char* name;
@@ -1563,12 +1570,15 @@ constexpr SeatGunCandidate kSeatGunCandidates[] = {
     {0x298D4E30u, "Duke 556", 2},
 };
 constexpr int kSeatGunCandidateCount = int(sizeof(kSeatGunCandidates) / sizeof(kSeatGunCandidates[0]));
-// Trial timing: the in-hand read happens this long after the candidate give (the game needs time to put a gun in
-// a seated passenger's hand; a read in the first seconds after spawn proves nothing), at most one repeated read is
-// taken this long after a "no held value" answer, and a trial that never answers falls back to the normal seat gun.
+// Trial timing (steady clock): the first in-hand read happens kSeatGunSettleS after the candidate give (the game
+// needs time to put a gun in a seated passenger's hand; a read in the first seconds after spawn proves nothing).
+// If that read is not "held" the candidate is re-equipped once (ammo-0 give) and read again kSeatGunReequipReadS
+// later; only that second read can be "refused". kSeatGunTimeoutS is the deadline for the WHOLE candidate walk of
+// one gunner, counted from the first candidate queued at drain: it covers worker queueing, the settle and the one
+// re-equip read; at the deadline the seat falls back to the normal seat gun and late TRY items are dropped.
 constexpr double kSeatGunSettleS = 3.0;
-constexpr double kSeatGunRetryS = 1.0;
-constexpr double kSeatGunTimeoutS = 10.0;
+constexpr double kSeatGunReequipReadS = 1.0;
+constexpr double kSeatGunTimeoutS = 25.0;
 // Temporary tracking of a trial candidate (FINITE only, never STRIP_WHEN_EMPTY): far above any ammo budget, so the
 // estimate can never reach 0 and the gunner can never lose the gun to the When Empty strip. It is untracked again
 // after the read (restoreGameAmmo: ped_ammo_set without FINITE only drops the tracker entry, no inventory or game
@@ -1603,11 +1613,14 @@ struct AircraftRun {
     double airLogAt = -1e9;
     int attackOrders = 0, attackFailed = 0;
     // 0.5.13 seat guns: per-seat trial state (passenger seats 1..). SEAT_GUN_NONE = not started, SEAT_GUN_TRIAL =
-    // a candidate trial is in flight (waiting for the worker verdict or the timeout), SEAT_GUN_DONE = the seat
-    // gun is settled (candidate checked, or the normal seat gun queued). Hash/At belong to the trial in flight.
+    // a candidate trial is in flight (waiting for the worker verdict or the walk deadline), SEAT_GUN_DONE = the
+    // seat gun is settled (candidate checked, or the normal seat gun queued). Hash/Deadline/Trial belong to the
+    // trial in flight; gunner identifies this seat's passenger for the session refusal memory.
     int seatGunPhase[kAirCrewCap] = {};
     uint32_t seatGunHash[kAirCrewCap] = {};
-    double seatGunAt[kAirCrewCap] = {};
+    double seatGunDeadline[kAirCrewCap] = {};
+    unsigned seatGunTrial[kAirCrewCap] = {};
+    unsigned seatGunGunner[kAirCrewCap] = {};
 };
 enum { SEAT_GUN_NONE = 0, SEAT_GUN_TRIAL = 1, SEAT_GUN_DONE = 2 };
 
@@ -1651,14 +1664,18 @@ int g_airSeatCombatEnabled = 0, g_airSeatCombatFailed = 0;  // 0.5.13 ABI 1.17: 
 bool g_airSeatCombatMissingLogged = false, g_airSeatCombatFailLogged = false;  // once per war each
 // 0.5.13 seat guns (UI fiber only, per war unless noted): guns held in the seat / refused by the seat per candidate
 // index (swept into the war summary), unknown verdicts, gunners that ended on the normal seat gun, and session
-// refusal skips. g_seatGunRefusedHashes is the SESSION memory of guns the seat clearly refused (never the ground
-// weapon blacklist: ground fighters still draw these guns).
+// refusal skips. g_seatGunRefusals records (hash, gunner) refusals for the session; a gun needs refusals from two
+// DIFFERENT gunners before it enters g_seatGunRefusedHashes and later gunners skip it. That memory is air seats
+// only (never the ground weapon blacklist: ground fighters still draw these guns).
 int g_seatGunHeld[kSeatGunCandidateCount] = {};
 int g_seatGunRefused[kSeatGunCandidateCount] = {};
 int g_seatGunUnknown = 0;
 int g_seatGunFallback = 0;
 int g_seatGunSkipped = 0;
 std::vector<uint32_t> g_seatGunRefusedHashes;
+std::vector<std::pair<uint32_t, unsigned>> g_seatGunRefusals;
+unsigned g_seatGunTrialSerial = 0;   // trial token handed to each ARM_SEAT_TRY, copied into its check and result
+unsigned g_seatGunGunnerSerial = 0;  // gunner id handed to each passenger at drain (session refusal memory)
 double g_truceLastDeathAt = 0.0, g_truceNoDeathWarnAt = -1e9;  // 0.5.13 C: 60 s no-death diagnostic during a truce
 int g_airWavesSent = 0;
 
@@ -2091,17 +2108,23 @@ struct SeatGunResult {
     KeroHandle h{};
     uint32_t hash = 0;
     int verdict = SEAT_VERDICT_UNKNOWN;
-    int32_t readRc = -1;            // ped_ammo_get(ped, 0) rc (-1 = no read was made: give/track failed or dead)
+    int32_t readRc = -1;        // deciding ped_ammo_get(ped, 0) rc (second read if one was taken); -1 = no read
+    int32_t read1Rc = -1;       // first held read rc after the settle; -1 = not taken
+    int32_t read2Rc = -1;       // held read rc after the one re-equip; -1 = no re-equip / not taken
+    int32_t reequipRc = -1;     // ammo-0 re-equip give rc; -1 = not attempted
     int32_t giveRc = KEROSENE_OK;   // ped_give_weapon rc of the candidate
     int32_t trackRc = KEROSENE_OK;  // ped_ammo_set (temporary FINITE-only tracking) rc
-    unsigned epoch = 0;             // war the verdict belongs to (stale ones are dropped)
+    unsigned trial = 0;         // the seat's trial token this result belongs to
+    unsigned epoch = 0;         // war the verdict belongs to (stale ones are dropped)
 };
 std::vector<SeatGunResult> g_seatGunResults;
 std::mutex g_seatGunResultMutex;
-void postSeatGunResult(const KeroHandle& h, uint32_t hash, int verdict, int32_t readRc, int32_t giveRc, int32_t trackRc,
+void postSeatGunResult(const KeroHandle& h, uint32_t hash, int verdict, int32_t readRc, int32_t read1Rc,
+                       int32_t read2Rc, int32_t reequipRc, int32_t giveRc, int32_t trackRc, unsigned trial,
                        unsigned epoch) {
     std::lock_guard<std::mutex> lock(g_seatGunResultMutex);
-    g_seatGunResults.push_back(SeatGunResult{h, hash, verdict, readRc, giveRc, trackRc, epoch ? epoch : g_warEpoch.load()});
+    g_seatGunResults.push_back(SeatGunResult{h, hash, verdict, readRc, read1Rc, read2Rc, reequipRc, giveRc, trackRc,
+                                             trial, epoch ? epoch : g_warEpoch.load()});
 }
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
                     int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
@@ -3649,6 +3672,13 @@ void armJob(void* user) {
                     // never reach 0, so nothing can strip the gun even if the gunner fires during the settle
                     // time. The check (or the abandon item) removes it again with restoreGameAmmo.
                     if (!isAircrewPed(it.h)) continue;  // left the seat before the give ran: nothing to try
+                    // Late TRY: the seat's walk deadline is past or too close to finish the settle and the one
+                    // re-equip read. The seat has already fallen back (or falls back at the deadline) to the
+                    // normal seat gun; a give here would put the candidate over the fallback and leave
+                    // tracking behind. Dropped in queue order, no give, no tracking, no result.
+                    if (it.expiresAt > 0.0 &&
+                        steadyNowSeconds() + kSeatGunSettleS + kSeatGunReequipReadS > it.expiresAt)
+                        continue;
                     KeroPedInfoV1 pi{};
                     pi.size = sizeof pi;
                     const bool alive = g_api->ped_info(g_api->context, it.h, &pi) == KEROSENE_OK && pi.alive != 0;
@@ -3665,7 +3695,8 @@ void armJob(void* user) {
                     }
                     if (trackRc != KEROSENE_OK) {
                         // not given, dead/gone, or no temporary tracking: cannot judge, never condemn the gun
-                        postSeatGunResult(it.h, it.gunHash, SEAT_VERDICT_UNKNOWN, -1, giveRc, trackRc, itemEpoch);
+                        postSeatGunResult(it.h, it.gunHash, SEAT_VERDICT_UNKNOWN, -1, -1, -1, -1, giveRc, trackRc,
+                                          it.seatTrial, itemEpoch);
                         continue;
                     }
                     ArmItem chk;
@@ -3675,17 +3706,29 @@ void armJob(void* user) {
                     chk.gunHash = it.gunHash;
                     chk.notBefore = steadyNowSeconds() + kSeatGunSettleS;
                     chk.epoch = itemEpoch;
-                    if (!pushArmItem(chk))
-                        postSeatGunResult(it.h, it.gunHash, SEAT_VERDICT_UNKNOWN, -1, giveRc, trackRc, itemEpoch);
+                    chk.seatTrial = it.seatTrial;
+                    chk.expiresAt = it.expiresAt;
+                    if (!pushArmItem(chk)) {
+                        restoreGameAmmo(it.h);  // no check can clean up: drop the trial tracking right here
+                        postSeatGunResult(it.h, it.gunHash, SEAT_VERDICT_UNKNOWN, -1, -1, -1, -1, giveRc, trackRc,
+                                          it.seatTrial, itemEpoch);
+                    }
                 } else if (it.kind == ARM_SEAT_CHECK) {
-                    // 0.5.13 seat guns: the delayed in-hand check for one candidate. Only while the ped is still a
-                    // seated aircrew handle: after a rappel conversion (or a despawn) the seat state is gone and
-                    // the abandon item has removed the trial tracking, so a check that arrives late does nothing
+                    // 0.5.13 seat guns: the delayed in-hand check for one candidate. Stage 0 is the first read
+                    // after the settle. If it is not rc 0 the equip may simply have been ignored by the game (a
+                    // gun given right after spawn can be ignored even when it works later), so the candidate is
+                    // re-equipped ONCE with the existing ammo-0 re-equip give (tracker untouched) and stage 1
+                    // reads again kSeatGunReequipReadS later. Only a stage-1 read rc 11 after a successful
+                    // re-equip is a refusal; a failed re-equip or anything else is unknown. Only while the ped
+                    // is still a seated aircrew handle: after a rappel conversion (or a despawn) the seat state
+                    // is gone and the abandon item has removed the trial tracking, so a late check does nothing
                     // and can never untrack the ped's new ground loadout.
                     if (!isAircrewPed(it.h)) continue;
-                    int32_t readRc = -1;  // no read made
+                    int32_t read1Rc = it.seatFirstRc;
+                    int32_t read2Rc = -1;
+                    int32_t reequipRc = -1;
+                    int32_t readRc = -1;  // deciding read (second read when one was taken)
                     int verdict = SEAT_VERDICT_UNKNOWN;
-                    bool retry = false;
                     if (hasAmmoGet() && hasAmmoSet()) {
                         KeroPedInfoV1 pi{};
                         pi.size = sizeof pi;
@@ -3694,25 +3737,38 @@ void armJob(void* user) {
                             // the read only means something while the tracker still holds this candidate hash
                             if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked) == KEROSENE_OK) {
                                 int32_t total = 0;
-                                readRc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
-                                if (readRc == KEROSENE_OK) verdict = SEAT_VERDICT_HELD;
-                                else if (readRc == KEROSENE_UNSUPPORTED)
-                                    verdict = SEAT_VERDICT_REFUSED;  // tracked, but another / no weapon is in hand
-                                else if (readRc == KEROSENE_BAD_ARG && !it.seatGunRetry)
-                                    retry = true;  // the game reports no held value yet: not evidence, read once more
+                                const int32_t rc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
+                                if (it.seatStage == 0) {
+                                    read1Rc = rc;
+                                    if (rc == KEROSENE_OK) {
+                                        readRc = rc;
+                                        verdict = SEAT_VERDICT_HELD;
+                                    } else {
+                                        reequipRc = reequipTrackedGun(it.h, it.gunHash);
+                                        if (reequipRc == KEROSENE_OK) {
+                                            ArmItem again = it;
+                                            again.seatStage = 1;
+                                            again.seatFirstRc = read1Rc;
+                                            again.notBefore = steadyNowSeconds() + kSeatGunReequipReadS;
+                                            if (pushArmItem(again)) continue;  // tracking stays for the stage-1 read
+                                        }
+                                        readRc = rc;  // no second read: inconclusive, never a refusal
+                                    }
+                                } else {
+                                    read2Rc = rc;
+                                    readRc = rc;
+                                    if (rc == KEROSENE_OK) verdict = SEAT_VERDICT_HELD;
+                                    else if (rc == KEROSENE_UNSUPPORTED)
+                                        verdict = SEAT_VERDICT_REFUSED;  // tracked, another / no weapon still in hand
+                                }
                             }
                         }
                     }
-                    if (retry) {
-                        ArmItem again = it;
-                        again.seatGunRetry = true;
-                        again.notBefore = steadyNowSeconds() + kSeatGunRetryS;
-                        if (pushArmItem(again)) continue;
-                    }
                     // untrack the trial tracking before the verdict goes out (no inventory or game ammo change:
-                    // the gun keeps the rounds it was given and the passenger stays on normal game ammo)
+                    // the gun keeps its rounds and the passenger stays on normal game ammo)
                     restoreGameAmmo(it.h);
-                    postSeatGunResult(it.h, it.gunHash, verdict, readRc, KEROSENE_OK, KEROSENE_OK, itemEpoch);
+                    postSeatGunResult(it.h, it.gunHash, verdict, readRc, read1Rc, read2Rc, reequipRc, KEROSENE_OK,
+                                      KEROSENE_OK, it.seatTrial, itemEpoch);
                 } else if (it.kind == ARM_SEAT_ABANDON) {
                     // 0.5.13 seat guns: the passenger left the seat mid-trial (rappel conversion): drop the trial
                     // tracking now, in queue order before his ground loadout item runs, and only while the
@@ -4104,6 +4160,14 @@ void pumpArmQueue() {
         // Pass 1: everything that is not a tier-rise upgrade item.
         for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < kArmBatchMax;) {
             const ArmItem& it = g_armPending[i];
+            // 0.5.13 seat guns: a late ARM_SEAT_TRY (the seat's walk deadline is past or too close to finish
+            // the settle and the one re-equip read) is dropped here, before it takes a batch slot: the seat
+            // has fallen back (or falls back at the deadline) to the normal seat gun.
+            if (it.kind == ARM_SEAT_TRY && it.expiresAt > 0.0 &&
+                now + kSeatGunSettleS + kSeatGunReequipReadS > it.expiresAt) {
+                g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
             if (it.notBefore > now || (it.keepRounds && it.kind == ARM_ARM) || it.kind == ARM_RESTORE) {
                 ++i;
                 continue;
@@ -7053,17 +7117,20 @@ bool airSetSeatCombat(KeroHandle ped, int on, int airIndex) {
 }
 // ---- 0.5.13 seat guns (UI side) ----------------------------------------------------------------
 // A seated aircraft passenger (never the pilot) first tries a stronger gun than the seat's normal weapon:
-// kSeatGunCandidates at the current tier (T2: the two rifles; T3/T4: the M350 LMG first, then the rifles), each
-// tried at most once per gunner, then the normal seat gun (today's T2-capped aircrew arm item) as the fallback.
-// Each candidate is given and temporarily tracked by the worker (ARM_SEAT_TRY), read after kSeatGunSettleS
-// (ARM_SEAT_CHECK) and untracked again; the verdict comes back as a SeatGunResult. A gun the seat clearly
-// refuses is remembered for the session in g_seatGunRefusedHashes (air seats only: the shared ground weapon
-// blacklist and give-failure counters are never touched). State lives on the AircraftRun seat (seatGun*).
+// kSeatGunCandidates at the current tier (T2: the two rifles, KZ-59 then Duke 556; T3/T4: the M350 LMG first,
+// then the two rifles), each tried at most once per gunner, then the normal seat gun (today's T2-capped aircrew
+// arm item) as the fallback. One deadline per gunner (kSeatGunTimeoutS from drain) covers the whole walk.
+// Each candidate is given and temporarily tracked by the worker (ARM_SEAT_TRY), read after kSeatGunSettleS and,
+// if that read is not "held", re-equipped once and read again kSeatGunReequipReadS later (ARM_SEAT_CHECK), then
+// untracked again; the verdict comes back as a SeatGunResult tagged with the seat's trial token. A gun refused
+// by two different gunners is remembered for the session in g_seatGunRefusedHashes (air seats only: the shared
+// ground weapon blacklist and give-failure counters are never touched). State lives on the AircraftRun seat.
 void resetSeatGun(AircraftRun& a, int c) {
     if (c < 0 || c >= kAirCrewCap) return;
     a.seatGunPhase[c] = SEAT_GUN_NONE;
     a.seatGunHash[c] = 0;
-    a.seatGunAt[c] = 0.0;
+    a.seatGunDeadline[c] = 0.0;
+    a.seatGunTrial[c] = 0;
 }
 // A passenger is leaving the seat (rappel conversion) while a candidate trial is in flight: queue the abandon
 // item and clear the seat state (the caller clears it). The abandon item runs ahead of the ground loadout item
@@ -7134,22 +7201,28 @@ void seatGunNextCandidate(AircraftRun& a, int c, int fromIdx, const char* why) {
         it.type = a.type;
         it.kind = ARM_SEAT_TRY;
         it.gunHash = cand.hash;
+        unsigned trial = ++g_seatGunTrialSerial;
+        if (!trial) trial = ++g_seatGunTrialSerial;  // 0 is the "no trial" token
+        it.seatTrial = trial;
+        it.expiresAt = a.seatGunDeadline[c];
         if (!pushArmItem(it)) break;
         a.seatGunPhase[c] = SEAT_GUN_TRIAL;
         a.seatGunHash[c] = cand.hash;
-        a.seatGunAt[c] = g_elapsed;
+        a.seatGunTrial[c] = trial;
         return;
     }
     seatGunQueueFallback(a, c, why);
 }
 // Start a passenger's seat gun at drain: the candidate walk when a trial can be verified, else the normal seat
-// gun directly (old host lacking the calls).
+// gun directly (old host lacking the calls). One deadline covers the whole walk of this gunner.
 void startSeatGun(AircraftRun& a, int c) {
+    a.seatGunGunner[c] = ++g_seatGunGunnerSerial;
     if (!seatGunTrialAvailable()) {
         a.seatGunPhase[c] = SEAT_GUN_DONE;
         armOrQueue(a.crew[c], a.type, true);
         return;
     }
+    a.seatGunDeadline[c] = steadyNowSeconds() + kSeatGunTimeoutS;
     seatGunNextCandidate(a, c, 0, "no seat gun candidate at this tier");
 }
 // Apply the worker's in-hand verdicts for the seat gun trials. A verdict for a seat whose trial is no longer in
@@ -7168,15 +7241,18 @@ void applySeatGunResults() {
             bool found = false;
             for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
                 if (a.seatGunPhase[c] != SEAT_GUN_TRIAL || !sameHandle(a.crew[c], r.h)) continue;
-                if (a.seatGunHash[c] != r.hash) continue;
+                if (a.seatGunHash[c] != r.hash || a.seatGunTrial[c] != r.trial) continue;
                 found = true;
                 const int cand = seatGunCandidateIndex(r.hash);
                 const char* name = cand >= 0 ? kSeatGunCandidates[cand].name : "?";
                 const char* heldText =
                     r.verdict == SEAT_VERDICT_HELD ? "yes" : r.verdict == SEAT_VERDICT_REFUSED ? "no" : "unknown";
+                // read rc A then B = first held read after the settle, then the read after the one re-equip
+                // (-1 = not taken); re-equip rc -1 = not attempted.
                 logf(KEROSENE_LOG_INFO,
-                     "air %d: seat %d seat gun %s (%08X): held %s (read rc %d, give rc %d, track rc %d)", a.index, c,
-                     name, unsigned(r.hash), heldText, int(r.readRc), int(r.giveRc), int(r.trackRc));
+                     "air %d: seat %d seat gun %s (%08X): held %s (read rc %d then %d, re-equip rc %d, give rc %d, track rc %d)",
+                     a.index, c, name, unsigned(r.hash), heldText, int(r.read1Rc), int(r.read2Rc), int(r.reequipRc),
+                     int(r.giveRc), int(r.trackRc));
                 if (r.verdict == SEAT_VERDICT_HELD) {
                     if (cand >= 0) ++g_seatGunHeld[cand];
                     a.seatGunPhase[c] = SEAT_GUN_DONE;  // keep this gun; the worker already untracked it
@@ -7188,7 +7264,24 @@ void applySeatGunResults() {
                 } else if (r.verdict == SEAT_VERDICT_REFUSED) {
                     if (cand >= 0) {
                         ++g_seatGunRefused[cand];
-                        if (!seatGunRefusedHash(r.hash)) g_seatGunRefusedHashes.push_back(r.hash);
+                        // Session memory needs refusals from two DIFFERENT gunners: one gunner's read can be
+                        // unlucky. The first refusal only moves this gunner on to the next candidate.
+                        const unsigned gunner = a.seatGunGunner[c];
+                        bool known = false;
+                        for (const auto& x : g_seatGunRefusals)
+                            if (x.first == r.hash && x.second == gunner) known = true;
+                        if (!known && !seatGunRefusedHash(r.hash)) {
+                            g_seatGunRefusals.emplace_back(r.hash, gunner);
+                            int gunners = 0;
+                            for (const auto& x : g_seatGunRefusals)
+                                if (x.first == r.hash) ++gunners;
+                            if (gunners >= 2) {
+                                g_seatGunRefusedHashes.push_back(r.hash);
+                                logf(KEROSENE_LOG_INFO,
+                                     "air %d: seat %d seat gun %s (%08X) refused by %d different gunners this session; later gunners will skip it",
+                                     a.index, c, name, unsigned(r.hash), gunners);
+                            }
+                        }
                     }
                     seatGunNextCandidate(a, c, cand + 1, "every candidate refused or unknown");
                 } else {
@@ -7370,13 +7463,14 @@ void updateAircraft(double dt) {
                 KeroPedInfoV1 cpi{};
                 cpi.size = sizeof cpi;
                 if (g_api->ped_info(g_api->context, a.crew[c], &cpi) != KEROSENE_OK || !cpi.alive) continue;
-                // 0.5.13 seat guns: bounded fallback if a candidate trial never answers (its queue item was
-                // dropped for a stale epoch, or no check could be queued): after kSeatGunTimeoutS the passenger
-                // gets the normal seat gun once and any late verdict is dropped. No per-tick retry.
-                if (a.seatGunPhase[c] == SEAT_GUN_TRIAL && g_elapsed - a.seatGunAt[c] >= kSeatGunTimeoutS) {
-                    logf(KEROSENE_LOG_INFO, "air %d: seat %d seat gun trial %08X got no verdict in %.1f s", a.index, c,
-                         unsigned(a.seatGunHash[c]), kSeatGunTimeoutS);
-                    seatGunQueueFallback(a, c, "trial timed out");
+                // 0.5.13 seat guns: one deadline per gunner covers the whole candidate walk (worker queueing,
+                // the settle and the one re-equip read). At the deadline the passenger gets the normal seat gun
+                // once; late TRY items are dropped by the worker and any late verdict fails the trial token.
+                // No per-tick retry.
+                if (a.seatGunPhase[c] == SEAT_GUN_TRIAL && steadyNowSeconds() >= a.seatGunDeadline[c]) {
+                    logf(KEROSENE_LOG_INFO, "air %d: seat %d seat gun trial %08X got no verdict within %.0f s",
+                         a.index, c, unsigned(a.seatGunHash[c]), kSeatGunTimeoutS);
+                    seatGunQueueFallback(a, c, "trial deadline passed");
                 }
                 const bool inCombat = (cpi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
                 float nearDist = 1e9f;
@@ -17122,6 +17216,9 @@ void addonShutdown() {
         g_seatGunResults.clear();  // 0.5.13 seat guns: drop in-flight trial verdicts on addon reset
     }
     g_seatGunRefusedHashes.clear();  // 0.5.13 seat guns: the session refusal memory ends with the addon session
+    g_seatGunRefusals.clear();
+    g_seatGunTrialSerial = 0;
+    g_seatGunGunnerSerial = 0;
     g_warActive = false;
     g_warWantedBackup = false;
     g_backupNoPartnerLogged = false;
