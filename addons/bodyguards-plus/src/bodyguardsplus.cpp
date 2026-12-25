@@ -2901,12 +2901,10 @@ void giveUpDirect(Guard& g, const Entity& t, double now, const char* why) {
 }
 
 // 0.1.21 diagnostics: GET_SCRIPT_TASK_STATUS(ped, taskHash, p2) -> int, id 0x79CD772A880E4147
-// (third_party\vicehook\inc\natives.h, "corroborated"). The task hash is taken to be the TASK_COMBAT_PED
-// native id and p2 = 1; both are unverified. Diagnostics only: ncall fault-guards it (-1 = off-list).
+// (third_party\vicehook\inc\natives.h, "corroborated"). The task hash is joaat("SCRIPT_TASK_COMBAT"),
+// the name GTA V uses, and p2 = 1; both are unverified here. Diagnostics only: ncall fault-guards it (-1 = off-list).
 int taskStatus(const Entity& p) {
-    if (gd::off(N_TASK_COMBAT)) return -1;
-    uint64_t raw = N_TASK_COMBAT;  // runtime copy: no constant-truncation warning
-    const Hash th = static_cast<Hash>(raw);
+    const Hash th = 0x2E85A751u;
     return ncall<int>(N_SCRIPT_TASK_STATUS, "GET_SCRIPT_TASK_STATUS", p, th, 1);
 }
 
@@ -3656,18 +3654,18 @@ void think(double now) {
             // guard already in a fight keeps its target so that fight finishes naturally.
             const bool keepFight = g_playerStealth && g.target.valid() && isFoe(g.target);
             if (!keepFight) {
+                // 0.1.21: the nearest direct foe, not the first one listed (it would run past a close attacker);
+                // its current target counts as 8 m nearer, so it doesn't swap between two at a similar distance.
                 Entity best{};
                 float bestD = 1e9f;
+                bool bestDirect = false;
                 for (const Foe& f : g_foes) {
                     if (!alive(f.ped) || isDown(f.ped)) continue;
                     if (g_playerStealth && !(inCombatWith(f.ped, me) || inCombatWithSquad(f.ped))) continue;
                     if (directDropped(g, f.ped, now)) continue;  // 0.1.21: dropped for this guard only
-                    const float d = dist(coords(f.ped), at);
-                    if (f.direct) {
-                        best = f.ped;
-                        break;
-                    }
-                    if (d < bestD) {
+                    const float d = dist(coords(f.ped), at) - (same(g.target, f.ped) ? 8.f : 0.f);
+                    if ((f.direct && !bestDirect) || (f.direct == bestDirect && d < bestD)) {
+                        bestDirect = f.direct;
                         bestD = d;
                         best = f.ped;
                     }
