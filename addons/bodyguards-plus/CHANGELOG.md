@@ -3,6 +3,115 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.21] - 2026-12-25
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Guards stood still 57 m away and "fought" a far foe without ever fighting (12/25 log).** An auto-detected
+  hostile was attacked at once from any distance with the stand-and-fight style and re-tasked every 6 s, so the
+  0.1.20 chase changes never ran on it. A guard now runs to a foe that is out of close range (chase style while
+  closing), fights at once inside 20 m (or when the foe is shooting at you or the squad within 30 m), keeps
+  fighting out to 30 m, and gives up a foe it cannot reach in 30 s or cannot get closer to for 6 s.
+- **A fight task that never became a fight was repeated forever.** If a guard given the attack task in close
+  range is still not in combat with the foe after 3 s, it escalates: registers the target again, clears its
+  tasks once, re-equips a gun it really carries and re-tasks; then provokes the foe once and re-tasks. If that
+  still does not fight, it drops that foe for itself (30 s, then 90 s, 300 s) with one log line and takes
+  another foe or goes back to following. No loops.
+- **One guard's automatic repair re-armed every guard**, so the per-guard backoff did nothing. Automatic jobs
+  now serve only the guards whose own backoff is due; Arm Now, Rearm, a loadout change, recruit and reclaim
+  still serve all guards.
+- **A set gun lost twice within 60 s is no longer given to that guard.** It fights with the set guns it keeps
+  (a kept one is equipped and the set counts as complete for repairs); if it keeps none the fallback pair
+  applies. One log line; Rearm or a loadout change resets it.
+
+### Changed
+
+- New `engage: ...` log line per engaged guard, at most every 3 s: guard and target position, distance, in
+  combat, held weapon and script task status. `gun lost: ...` adds ms since the last give and the last action
+  this addon applied to that guard, and set guns are sampled every tick for 5 s after a give, so a disappearance
+  is timed within about 0.25 s. Why guards lose the long gun is still unknown.
+
+## [0.1.20] - 2026-12-24
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Guards ran up to a target and walked away without fighting (likely cause, from the 12/24 log and the source).**
+  - The 2 s regroup pass put the stand-and-fight combat style back on a guard in the middle of a chase. It now leaves
+    chasing guards alone, as Kerosene's own bodyguards do.
+  - Guards with guns get the chase combat style in the close phase too, instead of standing still.
+  - A chasing guard that is exchanging blows with its target is no longer given a new combat task every 6 s, and the
+    direct-fight path no longer wipes the guard's tasks when it renews the order on the same target.
+  - The stall and time-out clocks restart in the close phase, and a close fight holds out to 30 m (it starts at 20 m),
+    so a target stepping back no longer ends the chase at once.
+
+### Changed
+
+- A chase with no shot and no damage seen for 15 s at close range ends as `stops pursuing (no combat)` and that target cools
+  down like any other failed chase.
+- New log lines: `chase: ...` every 3 s per chasing guard (distance, combat state, held weapon) and
+  `gun lost: ...` when a set gun leaves a guard. Why guards lose their long gun is still unknown; these are to find out.
+
+## [0.1.19] - 2026-12-23
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Automatic re-arm loop stuttered the game.** In the 12/22 22:29 session a Stealth set guard lost its long gun
+  (Vom Feuer VF5C) about 2 s after every give; the 5 s watchdog saw the set incomplete and queued the re-arm
+  job again and again: 90 jobs in 90 s for 7 guards, 250 item-give frames at 45-60 ms each, fps down from ~47
+  to 19-22. Automatic repairs are now paced per guard: first try at once, then after 10, 30 and 90 s, then
+  stopped for that guard with one log line (`auto re-arm stopped for ...: use Rearm in the menu`). The count
+  resets only after 30 s complete and clean, on a new loadout pick, or on Arm Now / Rearm. The pursuit
+  no-weapon trigger uses the same pacing.
+- **A default gun that cannot be stripped was stripped for on every job.** A non-set gun that survives the
+  firearm strip is now remembered per guard (`still carries ... after removing its firearms; leaving that gun
+  alone`) and ignored by the completeness check; a new loadout pick or Rearm forgets it.
+
+### Changed
+
+- Re-arm logs name the job trigger and how long the last clean loadout lasted
+  (`re-armed ... (1 given, 0 removed, watchdog)`, `set ... still incomplete ... (given 1, watchdog, auto try 2,
+  last clean 1.9 s ago)`), so a gun that is lost in use is visible in one line.
+
+## [0.1.18] - 2026-12-23
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Gun loadouts used weapon IDs that match no weapon.** Nine hashes in the old tables (`0xF802B279`,
+  `0x58A6DAA2`, `0x98FD64C0`, `0x5C8D3FBB`, `0xE1697765`, `0xF83634D3`, `0xBD56DB74`, `0xB6617F6E`,
+  `0x88996B66`) are not weapons in Kerosene's catalog. The 0.1.17 log shows every give of one failing
+  (`items: give ... rc=1`), so Heavy and Stealth landed nothing and Basic/Gunslinger were short a gun, yet
+  the spawn line still said `armed (collection)`. The four sets are now Kerosene's own bodyguard guns:
+  Basic Moreland 850 + Klose K17; Gunslinger Duke Mustang .357 + Hawk & Little .38; Heavy Kozlov KZ-59 +
+  Goodwin Comshot 12 + Fairview Kalinga .50; Stealth Vom Feuer VF5C + Scorpio Nipper .38. If none of a set
+  lands, a fallback pair (Klose K17, Schlamm DW-9) is given instead.
+- **A loadout was added to the model's own guns instead of replacing them.** Gun sets now take the guard's
+  existing firearms off before giving the set (the same `_REMOVE_PED_WEAPONS_OF_TYPE` remove Melee used).
+  A gun that has no body object yet right after spawn cannot be removed then; the 5 s watchdog sees the
+  non-set gun, and the re-arm job strips it and gives the set again in play.
+- **The watchdog only re-armed a guard with nothing at all.** It now queues the re-arm job when a set gun
+  is missing or a non-set gun is still carried; the job gives only what is missing and confirms each give
+  with `HAS_PED_GOT_WEAPON` (up to 45 frames, as Melee already did). The `GIVE_WEAPON_COLLECTION` give is
+  gone: it gives an NPC nothing.
+
+### Changed
+
+- The spawn and re-arm logs say what the guard really carries: `armed Heavy: Kozlov KZ-59, Goodwin Comshot
+  12, Fairview Kalinga .50`, `partly armed: carries ...; missing ...`, `no set gun landed`, `own weapons:
+  carries ...`, and `re-armed <name> <set>: ... (N given, M removed)`. Default guns still on a guard are
+  named in the spawn line.
+- On stock Kerosene without `ped_give_weapon` (no item gives), gun-set guards keep the guns they spawned
+  with and the log says so. Gun loadouts need the World-API fork.
+- Melee gives equip the first confirmed melee item the same way; the log reads `armed melee (N items via
+  kerosene)`.
+
 ## [0.1.17] - 2026-12-22
 
 ### Fixed

@@ -193,6 +193,7 @@ enum : uint64_t {
     N_TASK_GO = 0x8705C177A43BB734ull,
     N_TASK_FACE = 0xF53C7A8EE2256CF5ull,
     N_TASK_CLIMB = 0xBCAEED0E7626033Dull,
+    N_SCRIPT_TASK_STATUS = 0x79CD772A880E4147ull,  // GET_SCRIPT_TASK_STATUS(ped, taskHash, p2) int (0.1.21 diagnostics)
     N_BLOCK_EVENTS = 0x9268240B607556B2ull,
     N_KEEP_TASK = 0xF043FD1068E2C789ull,
     N_ACCURACY = 0xE2B62149851047A3ull,
@@ -512,7 +513,21 @@ constexpr int kTurnsToBanish = 3;
 constexpr int kGangCombatRange = 20;
 constexpr float kPursueTimeout = 30.f, kPursueStall = 6.f, kPursueLogGap = 5.f;
 constexpr float kPursueRetryAfter = 2.f, kPursueNoCombatAfter = 6.f;
+// 0.1.20: a chase that reached its target stays a close fight out to kGangLeaveRange (no flip back to following at
+// 20 m), and one in which nobody fights for kPursueIdleEnd s is given up. Both untested guesses.
+constexpr float kGangLeaveRange = 30.f, kPursueIdleEnd = 15.f, kChaseLogGap = 3.f;
 constexpr float kPursueCooldown = 30.f, kPursueCooldown2 = 90.f, kPursueCooldown3 = 300.f;
+// 0.1.21: direct-foe engagement (think()'s foe path). Close range to enter a fight, kGangLeaveRange to stay
+// in it; a guard not in combat with the target kDirectCombatWait s after its attack task escalates once per
+// step and then drops that foe for itself. Untested guesses.
+constexpr float kDirectCombatWait = 3.0f;
+constexpr double kDirectLogGap = 3.0;      // engagement diagnostics: at most one line per guard per this many s
+// 0.1.21: gun-loss sampling and refusal. Set guns are sampled every tick (0.25 s) for kGunDenseWindow s
+// after a confirmed give to that guard (so a disappearance is timed within ~0.25 s), every kGunLazyEvery s
+// otherwise. A set gun lost twice within kGunRefuseWindow is refused for that guard.
+constexpr double kGunDenseWindow = 5.0;
+constexpr double kGunLazyEvery = 2.0;
+constexpr double kGunRefuseWindow = 60.0;
 constexpr int kDefaultWeaponSet = 1;
 constexpr int kWeaponNone = -1;
 constexpr int kWeaponMelee = 100;
@@ -693,14 +708,21 @@ void applyStyle(const Entity& e, const Style& st) {
 // ---------------------------------------------------------------------------------------------------------------
 const int kSetCount = 4;
 const char* const kSetLabels[] = {"Basic", "Gunslinger", "Heavy", "Stealth"};
-const char* const kSetCollections[] = {"LOADOUT_CHEAT_BASIC_WEAPONS", "LOADOUT_CHEAT_GUNSLINGER_WEAPONS",
-                                       "LOADOUT_CHEAT_HEAVY_WEAPONS", "LOADOUT_CHEAT_STEALTH_WEAPONS"};
+// 0.1.18: every hash below is a real weapon in Kerosene's 0.14.5-alpha weapon catalog (data weapons.txt).
+// The old tables had nine hashes (0xF802B279, 0x58A6DAA2, 0x98FD64C0, 0x5C8D3FBB, 0xE1697765, 0xF83634D3,
+// 0xBD56DB74, 0xB6617F6E, 0x88996B66) that match no weapon in it: the 0.1.17 logs show every give of one
+// ending rc=1 (KEROSENE_ERROR), so Heavy and Stealth landed nothing and Basic/Gunslinger came up short. The
+// sets are Kerosene's own bodyguard guns (fork src/bodyguards.cpp kLoadouts): first is the gun put in hand
+// when it lands, at most two long guns and one handgun (a body carries 2 long guns, 2 handguns, 1 melee).
 const uint32_t kSetWeapons[4][3] = {
-    {0x5875B5DCu, 0xF802B279u, 0},                          // Klose K17, Pump Action Shotgun
-    {0x58A6DAA2u, 0x98FD64C0u, 0x5C8D3FBBu},                // Klose K17 MCD, Duke Mustang .357, Combat SMG
-    {0xE1697765u, 0xF83634D3u, 0xBD56DB74u},                // KZ-59, Combat Shotgun, Heavy Sniper
-    {0xB6617F6Eu, 0x5C8D3FBBu, 0x88996B66u},                // Automatic Pistol, Combat SMG, Compact Assault Rifle
+    {0xF238661Cu, 0x5875B5DCu, 0},              // Basic: Moreland 850 (pump shotgun), Klose K17
+    {0x63900E61u, 0xB0942FB7u, 0},              // Gunslinger: Duke Mustang .357, Hawk & Little .38
+    {0x5DD5E66Du, 0x8A47693Cu, 0x29EB8AE0u},    // Heavy: Kozlov KZ-59, Goodwin Comshot 12, Fairview Kalinga .50
+    {0xEDDA1BF8u, 0xA0F6D6A7u, 0},              // Stealth: Vom Feuer VF5C, Scorpio Nipper .38
 };
+// Given (in this order) when none of a gun set's guns lands at all, so the guard is not left without a gun.
+const uint32_t kFallbackGuns[] = {0x5875B5DCu, 0x42A2194Au};  // Klose K17, Schlamm DW-9
+const int kFallbackGunCount = int(sizeof kFallbackGuns / sizeof kFallbackGuns[0]);
 struct Melee {
     const char* name;
     uint32_t hash;
@@ -709,12 +731,19 @@ const Melee kMelee[] = {{"Machete", 0xED6E6008u},  {"Baseball Bat", 0x29E48687u}
                         {"Crowbar", 0xD39BACD9u},  {"Brass Knuckles", 0xE9578D10u}};
 const int kMeleeCount = int(sizeof kMelee / sizeof kMelee[0]);
 
+// 0.1.21: defined after guardOf.
+void noteAction(const Entity& p, const char* what);
+void noteGiveLanded(const Entity& p);
+bool gunRefused(const Entity& p, uint32_t h);
+bool reequipCarried(const Entity& p);
+
 bool hasWeapon(const Entity& p, uint32_t hash) {
     return hash && ncall<bool>(N_HAS_WEAPON, "HAS_PED_GOT_WEAPON", p, hash, 0, 0);
 }
 uint32_t heldWeapon(const Entity& p) { return ncall<uint32_t>(N_HELD_WEAPON, "_GET_PED_CURRENT_HELD_WEAPON", p); }
 void setCurrentWeapon(const Entity& p, uint32_t hash) {
     ncallv(N_SET_WEAPON, "SET_CURRENT_PED_WEAPON", p, hash, 1, 0, 0, 0, 0);
+    noteAction(p, "equip");
 }
 bool isMeleeHash(uint32_t h) {
     for (int i = 0; i < kMeleeCount; ++i)
@@ -722,6 +751,7 @@ bool isMeleeHash(uint32_t h) {
     return false;
 }
 int gunsHeld(const Entity& p, int set) {
+    if (set < 0 || set >= kSetCount) return 0;
     int n = 0;
     for (int i = 0; i < 3; ++i)
         if (kSetWeapons[set][i] && hasWeapon(p, kSetWeapons[set][i])) ++n;
@@ -739,41 +769,46 @@ bool meleeFighter(const Entity& p) {
 }
 // 0.1.16: hasWeaponForFight moved below kKnownGuns (it needs the known default guns too).
 
-// Melee only: get a firearm out of the guard's hands, so the game's combat weapon pick has nothing to
-// fall back to but the melee. A fresh guard of the security presets carries a firearm in its default
-// inventory, and SET_CURRENT_PED_WEAPON to a melee weapon does not stick against it (0.1.3/0.1.4 field
-// reports: melee guards kept switching back to firearms every few seconds). Worker fiber only (spawnJob
-// and the strip job below), like the item gives: removals may wait while the game takes a weapon away.
+// Take firearms off a guard so a loadout is what it carries, not an addition to the model's default gun.
+// Melee: so the game's combat weapon pick has nothing to fall back to but the melee; a fresh guard of the
+// security presets carries a firearm in its default inventory, and SET_CURRENT_PED_WEAPON to a melee
+// weapon does not stick against it (0.1.3/0.1.4 field reports: melee guards kept switching back to
+// firearms every few seconds). Gun sets (0.1.18): the combat AI picks the best weapon a guard holds, and
+// the model's default guns would otherwise stay alongside the set's (Heavy plus a default Moreland 850 is
+// not Heavy). Worker fiber only (spawnJob and the re-arm job below), like the item gives: removals may
+// wait while the game takes a weapon away.
 //
 // _REMOVE_PED_WEAPONS_OF_TYPE(ped, carry class) takes one carry class off the body per call (3 = long
 // gun, 2 = handgun) - the same native Kerosene's own loadout apply uses to clear a kind (weapons.cpp:241,
 // 387). It removes, it neither drops nor stores, and it skips weapons that have no object on the body
 // (weapons.cpp:241-245), so a just-created guard's default guns may not be removable yet at spawn time:
-// whatever is still held then is taken here in play instead, when it has a body object. Kerosene's
+// whatever is still held then is cleaned up in play instead, when it has a body object. Kerosene's
 // clearKind (:373-405) is the pattern: remove by class, wait for the weapon to leave, give back anything
 // not of the kind being cleared. This addon does not carry Kerosene's full weapon catalog, so "carried"
-// is probed with HAS_PED_GOT_WEAPON over the set tables, the known default guns below, the melee items,
-// and any hash seen held before; the class of a hash comes from the small table below (a hash not in it
-// is tried as class 3, then class 2, as Kerosene's loader does for unclassified weapons).
+// is probed with HAS_PED_GOT_WEAPON over the known guns table below (every loadout gun, the fallback guns
+// and the default guns seen on fresh guards), the melee items, and the set tables; the class of a hash
+// comes from the same table (a hash not in it is tried as class 3, then class 2, as Kerosene's loader does
+// for unclassified weapons).
 struct KnownGun {
     uint32_t hash;
     int cls;  // 3 long gun, 2 handgun
+    const char* name;
 };
 const KnownGun kKnownGuns[] = {
-    {0x5875B5DCu, 2},  // Klose K17 (Basic / Gunslinger collection)
-    {0xF802B279u, 3},  // Pump Action Shotgun (Basic)
-    {0x58A6DAA2u, 2},  // Klose K17 MCD (Gunslinger)
-    {0x98FD64C0u, 2},  // Duke Mustang .357 (Gunslinger)
-    {0x5C8D3FBBu, 3},  // Combat SMG (Gunslinger / Stealth)
-    {0xE1697765u, 3},  // KZ-59 (Heavy)
-    {0xF83634D3u, 3},  // Combat Shotgun (Heavy)
-    {0xBD56DB74u, 3},  // Heavy Sniper (Heavy)
-    {0xB6617F6Eu, 2},  // Automatic Pistol (Stealth)
-    {0x88996B66u, 3},  // Compact Assault Rifle (Stealth)
+    // Loadout guns (kSetWeapons) and fallback guns:
+    {0x5875B5DCu, 2, "Klose K17"},
+    {0xF238661Cu, 3, "Moreland 850"},
+    {0x63900E61u, 2, "Duke Mustang .357"},
+    {0xB0942FB7u, 2, "Hawk & Little .38"},
+    {0x5DD5E66Du, 3, "Kozlov KZ-59"},
+    {0x8A47693Cu, 3, "Goodwin Comshot 12"},
+    {0x29EB8AE0u, 2, "Fairview Kalinga .50"},
+    {0xEDDA1BF8u, 3, "Vom Feuer VF5C"},
+    {0xA0F6D6A7u, 2, "Scorpio Nipper .38"},
+    {0x42A2194Au, 3, "Schlamm DW-9"},
     // Default-inventory guns seen on fresh security guards in 0.1.4 field tests (class by weapon kind):
-    {0xF238661Cu, 3},  // Moreland 850 (shotgun)
-    {0x298D4E30u, 3},  // Duke 556 (rifle)
-    {0x7F0243FEu, 2},  // Pistol (Story Version)
+    {0x298D4E30u, 3, "Duke 556"},
+    {0x7F0243FEu, 2, "Pistol (Story Version)"},
 };
 const int kKnownGunCount = int(sizeof kKnownGuns / sizeof kKnownGuns[0]);
 
@@ -782,10 +817,12 @@ bool isRagdoll(const Entity& p);  // defined below; guardDownNow (below, near st
 int knownGunClass(uint32_t h) {
     for (int i = 0; i < kKnownGunCount; ++i)
         if (kKnownGuns[i].hash == h) return kKnownGuns[i].cls;
-    for (int s = 0; s < kSetCount; ++s)
-        for (int i = 0; i < 3; ++i)
-            if (kSetWeapons[s][i] == h) return 0;  // a collection gun: class unknown to us, probe below
-    return 0;
+    return 0;  // not in the table: the stripper tries class 3, then class 2
+}
+const char* weaponLabel(uint32_t h) {
+    for (int i = 0; i < kKnownGunCount; ++i)
+        if (kKnownGuns[i].hash == h) return kKnownGuns[i].name;
+    return "";
 }
 
 int weaponSet();  // defined just below the helpers; the strip runs only for the Melee setting
@@ -841,12 +878,13 @@ CarriedProbe probeCarried(const Entity& p) {
     return c;
 }
 
-// Spawn-time strip (worker fiber, inside spawnJob): remove each probed gun by its class, repeat while a
-// class still holds one, and give back any melee the remove also took (via ped_give_weapon, never a raw
-// give). Logs how many went and what stayed; a gun that never leaves usually has no body object yet, the
-// log says so and the on-demand strip takes it in play. Returns the number of guns removed.
+// Strip firearms off a guard (worker fiber: spawnJob and armJob): remove each probed gun by its class,
+// repeat while a class still holds one, and give back any melee the remove also took (via ped_give_weapon,
+// never a raw give). Returns the number of guns removed. Callers only call it when item gives work
+// (canGiveItems): the set's guns are given back right after. A gun that never leaves usually has no body
+// object yet; the spawn log says so and armJob strips it in play.
 int removeFirearmsViaKerosene(const Entity& p) {
-    if (weaponSet() != kWeaponMelee || !alive(p) || gd::off(N_REMOVE_WEAPONS_OF_TYPE)) return 0;
+    if (!alive(p) || gd::off(N_REMOVE_WEAPONS_OF_TYPE)) return 0;
     const CarriedProbe baseline = probeCarried(p);  // melee held before the strip, for the give-back below
     int removed = 0;
     for (int cls = 3; cls >= 2; --cls) {
@@ -894,11 +932,11 @@ bool g_itemsRefused = false;  // a BAD_HANDLE told us this Kerosene will not giv
 
 // Give one weapon through Kerosene's ped_give_weapon. Worker fiber only; the caller re-checks g_api after
 // any WAIT before calling this. Returns true when the give landed (KEROSENE_OK, so HAS_PED_GOT_WEAPON holds).
-// On KEROSENE_BAD_HANDLE it latches g_itemsRefused and logs once, so every later guard takes the collection
-// path without a call; on stock Kerosene (no ped_give_weapon field) it returns false without trying.
+// On KEROSENE_BAD_HANDLE it latches g_itemsRefused and logs once, so every later give is skipped without a
+// call; on stock Kerosene (no ped_give_weapon field) it returns false without trying.
 bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equip) {
     // KEROSENE_HANDLE_NONE marks the fork World-API header; stock Kerosene 0.14.5-alpha's header has no
-    // ped_give_weapon or KeroHandle, so a build against the stock header compiles this to the collection-only path.
+    // ped_give_weapon or KeroHandle, so a build against the stock header compiles this to a no-give path.
 #ifdef KEROSENE_HANDLE_NONE
     if (g_itemsRefused || !g_api || !KEROSENE_API_HAS(g_api, ped_give_weapon) || !hash || !p.valid()) return false;
     const KeroHandle h{p.a, p.b};
@@ -906,9 +944,9 @@ bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equi
     if (rc == KEROSENE_OK) return true;
     if (rc == KEROSENE_BAD_HANDLE) {
         g_itemsRefused = true;
-        klog(1, "items: this Kerosene refuses item gives for spawned guards; collection only");
+        klog(1, "items: this Kerosene refuses item gives for spawned guards; loadouts cannot be given");
     } else if (rc != KEROSENE_NOT_ACTIVE && rc != KEROSENE_WRONG_FIBER) {
-        klog(1, "items: give %08X rc=%d", unsigned(hash), int(rc));
+        klog(1, "items: give %s %08X rc=%d", weaponLabel(hash), unsigned(hash), int(rc));
     }
     return false;
 #else
@@ -916,7 +954,7 @@ bool giveItemViaKerosene(const Entity& p, uint32_t hash, int32_t ammo, bool equi
     static bool logged = false;  // once: say the build's header has no ped_give_weapon, so "no items" is visible
     if (!logged) {
         logged = true;
-        klog(1, "items: this Kerosene header has no ped_give_weapon (World API); item gives are collection-only");
+        klog(1, "items: this Kerosene header has no ped_give_weapon (World API); loadout items cannot be given");
     }
     return false;
 #endif
@@ -928,18 +966,78 @@ int weaponSet() {
     return g_weapon;
 }
 
-// Collection gives only (see the note above). Never waits.
+// Whether item gives can work on this host: the fork World API's ped_give_weapon (KEROSENE_HANDLE_NONE marks
+// that header), not refused for good (g_itemsRefused) and a live API. On stock Kerosene without it, gun
+// loadouts cannot be applied and the addon leaves each guard the guns it spawned with.
+bool canGiveItems() {
+#ifdef KEROSENE_HANDLE_NONE
+    return !g_itemsRefused && g_api && KEROSENE_API_HAS(g_api, ped_give_weapon);
+#else
+    return false;
+#endif
+}
+
+bool inSetGuns(int set, uint32_t h) {
+    if (h && set >= 0 && set < kSetCount)
+        for (int i = 0; i < 3; ++i)
+            if (kSetWeapons[set][i] == h) return true;
+    return false;
+}
+bool inFallbackGuns(uint32_t h) {
+    for (int i = 0; i < kFallbackGunCount; ++i)
+        if (kFallbackGuns[i] == h) return true;
+    return false;
+}
+// Every gun of the set is carried. 0.1.21: a gun refused for this guard (lost twice within kGunRefuseWindow)
+// does not count, so a guard keeping the rest of its set counts as complete for repair purposes (and one
+// whose every set gun is refused has nothing left to wait for; the fallback pair covers it when it keeps none).
+bool setComplete(const Entity& p, int set) {
+    if (set < 0 || set >= kSetCount) return false;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t h = kSetWeapons[set][i];
+        if (!h || gunRefused(p, h)) continue;
+        if (!hasWeapon(p, h)) return false;
+    }
+    return true;
+}
+// A gun that belongs neither to the guard's set nor to the fallback pair: the model's own default guns.
+bool isForeignGun(int set, uint32_t h) { return !inSetGuns(set, h) && !inFallbackGuns(h); }
+bool foreignIsStuck(const Entity& p, uint32_t h);  // 0.1.19: defined after guardOf (uses Guard)
+bool hasForeignGun(const Entity& p, int set) {
+    const CarriedProbe c = probeCarried(p);
+    for (uint32_t h : c.guns)
+        if (isForeignGun(set, h) && !foreignIsStuck(p, h)) return true;
+    return false;
+}
+uint32_t firstCarriedSetGun(const Entity& p, int set) {
+    if (set < 0 || set >= kSetCount) return 0;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t h = kSetWeapons[set][i];
+        if (h && !gunRefused(p, h) && hasWeapon(p, h)) return h;  // 0.1.21: a refused gun is not equipped
+    }
+    return 0;
+}
+// "Moreland 850, Klose K17"; "none" when empty. Names come from the known guns table.
+string gunNames(const vector<uint32_t>& guns) {
+    string s;
+    for (uint32_t h : guns) {
+        const char* nm = weaponLabel(h);
+        s += fmt("%s%s", s.empty() ? "" : ", ", nm[0] ? nm : "unknown gun");
+    }
+    return s.empty() ? "none" : s;
+}
+
+// Tick-safe arming pass. Never waits and never gives items (item gives are worker-fiber only: see
+// giveItemViaKerosene). A gun set puts the first set gun the guard carries in hand; while the re-arm job is
+// still giving them, or the model's own default gun is all it has, that gun is equipped so it can fight.
+// 0.1.18: the GIVE_WEAPON_COLLECTION give is gone - it gives an NPC nothing (Kerosene's own loadout code and
+// the 0.1.17 logs: "armed (collection)" guards holding no set gun).
 void armNow(Entity p) {
     if (!alive(p)) return;
     const int set = weaponSet();
     if (set == kWeaponNone) {
-        if (!hasWeaponForFight(p)) {
-            // Own Weapons with nothing held: fall back to the default set so a fresh guard is not unarmed.
-            ncallv(N_GIVE_COLLECTION, "GIVE_WEAPON_COLLECTION", p, joaat(kSetCollections[kDefaultWeaponSet]),
-                   joaat("loadout"));
-            const uint32_t pick = kSetWeapons[kDefaultWeaponSet][0];
-            if (pick) setCurrentWeapon(p, pick);
-        } else if (heldWeapon(p) == 0) {
+        if (!hasWeaponForFight(p)) return;  // nothing held: armJob gives the default set
+        if (heldWeapon(p) == 0) {
             // 0.1.16: armed on paper (a carried firearm) but nothing in hand: equip what it carries.
             const uint32_t pick = carriedFirearmHash(p);
             if (pick) setCurrentWeapon(p, pick);
@@ -947,8 +1045,8 @@ void armNow(Entity p) {
         return;
     }
     if (set == kWeaponMelee) {
-        // Item gives happen in spawnJob (worker fiber); here, on whichever fiber: a guard that already
-        // holds a melee weapon keeps it. Otherwise the melee combat style below is all it gets (fists).
+        // Item gives happen in spawnJob/armJob (worker fiber); here, on whichever fiber: a guard that
+        // already holds a melee weapon keeps it. Otherwise the melee combat style below is all it gets.
         uint32_t pick = 0;
         if (hasWeapon(p, kMelee[0].hash)) pick = kMelee[0].hash;
         else if (hasWeapon(p, kMelee[1].hash)) pick = kMelee[1].hash;
@@ -960,59 +1058,55 @@ void armNow(Entity p) {
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 0);
         return;
     }
-    ncallv(N_GIVE_COLLECTION, "GIVE_WEAPON_COLLECTION", p, joaat(kSetCollections[set]), joaat("loadout"));
-    if (gunsHeld(p, set) > 0) {
-        setCurrentWeapon(p, kSetWeapons[set][0]);
+    uint32_t pick = firstCarriedSetGun(p, set);
+    if (!pick) pick = carriedFirearmHash(p);
+    if (pick) {
+        setCurrentWeapon(p, pick);
         ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
         ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
-    } else if (heldWeapon(p) == 0) {
-        // 0.1.16: the collection gave nothing this guard can use, but it may carry a default-inventory
-        // firearm from spawn (kKnownGuns, e.g. Pistol Story Version). Equip that so it can fight.
-        const uint32_t pick = carriedFirearmHash(p);
-        if (pick) {
-            setCurrentWeapon(p, pick);
-            ncallv(N_COMBAT_ABILITY, "SET_PED_COMBAT_ABILITY", p, 2);
-            ncallv(N_COMBAT_RANGE, "SET_PED_COMBAT_RANGE", p, 2);
-        }
     }
 }
 
-// The item half of arming, worker fiber only (spawnJob, and the re-arm job in armJob): the melee items for
-// the Melee setting (all missing ones, the first equipped), or the kSetWeapons a collection give left missing
-// for a gun set, through Kerosene's ped_give_weapon. setOverride >= 0 forces the set (the re-arm job uses
-// kDefaultWeaponSet for Own Weapons when the default collection gave nothing); -1 = weaponSet(). Returns how
-// many gives landed. Each give waits, so this runs inside a worker job; g_api is re-checked before every call
-// (a WAIT inside a give can land after shutdown cleared it).
+// Worker fiber only: give one weapon and wait (up to 45 frames) for HAS_PED_GOT_WEAPON to confirm it. The
+// give is async (Kerosene waits on the game's task, the item still has to land in the inventory): the 0.1.15
+// Melee lesson, applied to every loadout gun in 0.1.18. Re-checks g_api/alive/standDown after every WAIT.
+bool giveLand(const Entity& p, uint32_t hash, int32_t ammo) {
+    if (!giveItemViaKerosene(p, hash, ammo, false)) return false;
+    if (hasWeapon(p, hash)) {
+        noteGiveLanded(p);
+        return true;
+    }
+    for (int f = 0; f < 45; ++f) {
+        WAIT(0);
+        if (!g_api || !alive(p) || guardStandDown(p)) return false;
+        if (hasWeapon(p, hash)) {
+            noteGiveLanded(p);
+            return true;
+        }
+    }
+    return false;
+}
+
+// The item half of arming, worker fiber only (spawnJob, and the re-arm job in armJob): every missing item
+// of the chosen loadout through Kerosene's ped_give_weapon, then the first carried one is equipped. Melee:
+// the kMelee items. Gun set: each missing gun of kSetWeapons[set]; if none of the set ended up held, the
+// fallback guns kFallbackGuns. setOverride >= 0 forces the set (armJob uses kDefaultWeaponSet for Own
+// Weapons when the guard has no gun at all); -1 = weaponSet(). Returns how many gives landed. g_api is
+// re-checked before every call (a WAIT inside a give can land after shutdown cleared it).
 int armItemsViaKerosene(const Entity& p, int setOverride = -1) {
 #ifdef KEROSENE_HANDLE_NONE
     if (g_itemsRefused || !g_api || !KEROSENE_API_HAS(g_api, ped_give_weapon) || !alive(p)) return 0;
     const int set = setOverride >= 0 ? setOverride : weaponSet();
     int given = 0;
     if (set == kWeaponMelee) {
-        bool equipped = false;
         for (int i = 0; i < kMeleeCount; ++i) {
-            if (!g_api) break;
+            if (!g_api || g_itemsRefused) break;
             const uint32_t hash = kMelee[i].hash;
             if (!hash || hasWeapon(p, hash)) continue;
-            if (giveItemViaKerosene(p, hash, 1, i == 0)) {
-                // 0.1.15: the give is async (Kerosene waits on the game's task, the item still needs to land in
-                // the inventory). Do not count it until HAS_PED_GOT_WEAPON confirms it; poll during the same
-                // 45-frame window the gun-strip wait uses, re-checking g_api/alive/standDown every frame.
-                bool landed = false;
-                for (int f = 0; f < 45 && !landed; ++f) {
-                    WAIT(0);
-                    if (!g_api || !alive(p) || guardStandDown(p)) break;
-                    if (hasWeapon(p, hash)) landed = true;
-                }
-                if (landed) {
-                    ++given;
-                    if (i == 0) equipped = true;
-                }
-                if (!g_api || !alive(p) || guardStandDown(p)) break;
-            }
-            if (g_itemsRefused) break;
+            if (giveLand(p, hash, 1)) ++given;
+            if (!g_api || !alive(p) || guardStandDown(p)) break;
         }
-        if (!equipped && g_api && alive(p)) {  // first item was held or its give failed: equip the first confirmed held one
+        if (g_api && alive(p) && !guardStandDown(p)) {
             for (int i = 0; i < kMeleeCount; ++i)
                 if (hasWeapon(p, kMelee[i].hash)) {
                     setCurrentWeapon(p, kMelee[i].hash);
@@ -1023,11 +1117,28 @@ int armItemsViaKerosene(const Entity& p, int setOverride = -1) {
     }
     if (set == kWeaponNone || set < 0 || set >= kSetCount) return 0;
     for (int i = 0; i < 3; ++i) {
-        if (!g_api) break;
+        if (!g_api || g_itemsRefused) break;
         const uint32_t hash = kSetWeapons[set][i];
-        if (!hash || hasWeapon(p, hash)) continue;
-        if (giveItemViaKerosene(p, hash, 250, i == 0)) ++given;
-        if (g_itemsRefused) break;
+        // 0.1.21: a set gun refused for this guard (lost twice within kGunRefuseWindow) is not given again;
+        // it fights with the set guns it keeps (setComplete ignores the refused ones).
+        if (!hash || hasWeapon(p, hash) || gunRefused(p, hash)) continue;
+        if (giveLand(p, hash, 250)) ++given;
+        if (!g_api || !alive(p) || guardStandDown(p)) break;
+    }
+    if (g_api && alive(p) && !guardStandDown(p) && !g_itemsRefused && gunsHeld(p, set) == 0) {
+        // Keeps none of the set (all refused, or none landed): the existing fallback pair, minus any refused.
+        for (int i = 0; i < kFallbackGunCount; ++i) {
+            const uint32_t hash = kFallbackGuns[i];
+            if (!hash || hasWeapon(p, hash) || gunRefused(p, hash)) continue;
+            if (giveLand(p, hash, 250)) ++given;
+            if (!g_api || !alive(p) || guardStandDown(p)) break;
+        }
+    }
+    if (g_api && alive(p) && !guardStandDown(p)) {
+        uint32_t pick = firstCarriedSetGun(p, set);
+        for (int i = 0; i < kFallbackGunCount && !pick; ++i)
+            if (hasWeapon(p, kFallbackGuns[i])) pick = kFallbackGuns[i];
+        if (pick) setCurrentWeapon(p, pick);
     }
     return given;
 #else
@@ -1072,7 +1183,39 @@ struct Guard {
     double wpAt = 0, stationAt = 0, stationLogAt = 0;
     double climbAt = 0, climbEpisodeAt = 0, climbLogAt = 0, climbApplyAt = 0;
     double armAt = 0, unarmedLogAt = 0;
+    double pursueFoughtAt = 0;     // 0.1.20: last time a shot or damage was seen (or the close phase began)
+    double chaseLogAt = 0;         // 0.1.20: chase diagnostics, one line per kChaseLogGap
+    int gunMask = 0, gunMaskSet = -1;  // 0.1.20: set guns seen on this guard at the last look, and for which set
+    double gunProbeAt = 0;         // 0.1.21: last set-gun sample (dense for kGunDenseWindow s after a give)
+    double gunLostAt[3] = {-1e9, -1e9, -1e9};  // 0.1.21: last time set gun i (of the current set) left this guard
+    uint32_t gunLostHash[3] = {};
+    uint32_t refusedGun[3] = {};   // 0.1.21: set guns lost twice within kGunRefuseWindow: not given to this guard
+    int refusedGunN = 0;           // (setComplete ignores them, a carried gun is equipped; Rearm resets)
+    double lastGiveAt = -1e9;      // 0.1.21: last confirmed item give to this guard (worker fiber, giveLand)
+    char lastAction[32] = {};      // 0.1.21: last action this addon applied to this guard (noteAction)
+    double lastActionAt = -1e9;
+    // 0.1.21: direct-foe engagement (updateDirect): closing on g.target, or fighting it close.
+    bool directActive = false, directChase = false;
+    double directAt = 0, directProgressAt = 0, directTaskAt = 0, directLogAt = -1e9;
+    float directLastDist = 0;
+    int directStage = 0;           // 0 attack task given, 1 re-register/clear/equip/re-task, 2 provoke/re-task
+    struct DroppedFoe {
+        Entity ped;
+        double until = 0;
+        int drops = 0;
+    };
+    DroppedFoe dropped[4] = {};    // foes dropped for this guard only, with a cooldown (30/90/300 s)
+    int droppedN = 0;
     double rearmFailLogAt = -1e9;  // 0.1.13: last "still unarmed after re-arm" log for this guard (10 s throttle, worker job)
+    // 0.1.19: automatic re-arm pacing. repairTries counts the automatic repair jobs queued for this guard
+    // since it was last stable; a gun lost again right after a give would otherwise make the watchdog
+    // re-give it every few seconds and stutter the game (12/22 22:29 session: 90 jobs in 90 s).
+    int repairTries = 0;
+    double lastRepairAt = -1e9, firstRepairAt = -1e9, completeSince = -1e9;
+    bool repairStopped = false;     // after kRepairWaitCount automatic tries: manual Rearm only
+    uint32_t stuckForeign[4] = {};
+    int stuckForeignN = 0;          // model guns that survived a strip: never stripped for again
+    double goodAt = -1e9;           // last job that left the set complete and clean
     bool meleeLogged = false;
     double meleeHoldAt = 0;
     uint32_t meleeHoldLoggedFor = 0;
@@ -1126,6 +1269,7 @@ double g_nextThink = 0, g_nextRegroup = 0, g_nextRegister = 0;
 bool g_armInFlight = false;
 double g_armNextAt = 0;
 double g_armFailLogAt = -1e9;
+char g_armWhy[16] = {};  // 0.1.19: trigger of the queued arm job ("watchdog", "pursuit", ...) for its logs
 Entity g_player{};
 Entity g_aimed{};
 double g_aimedAt = 0;
@@ -1154,6 +1298,94 @@ Guard* guardOf(const Entity& e) {
     return nullptr;
 }
 bool isGuard(const Entity& e) { return e.valid() && guardOf(e) != nullptr; }
+
+// 0.1.21: a set gun refused for this guard (lost twice within kGunRefuseWindow): not given to it again and
+// ignored by setComplete; reset by menu Rearm or a loadout change (resetAutoRepair(g, true)).
+bool gunRefused(const Entity& p, uint32_t h) {
+    const Guard* g = guardOf(p);
+    if (!g || !h) return false;
+    for (int i = 0; i < g->refusedGunN; ++i)
+        if (g->refusedGun[i] == h) return true;
+    return false;
+}
+
+// 0.1.21 diagnostics: remember the last action this addon applied to a guard (equip, clear tasks, harden,
+// task fight, ...) and when, so a "gun lost" line can say what the guard was doing right before. Only a
+// handle and a string literal; finds the guard by handle (guardOf), so it is safe on either fiber.
+void noteAction(const Entity& p, const char* what) {
+    Guard* g = guardOf(p);
+    if (!g) return;
+    snprintf(g->lastAction, sizeof g->lastAction, "%s", what ? what : "?");
+    g->lastActionAt = g_now;
+}
+// 0.1.21: a confirmed item give to a guard (worker fiber, giveLand): the dense set-gun sampling window and
+// the "ms after last give" part of a "gun lost" line run from here.
+void noteGiveLanded(const Entity& p) {
+    Guard* g = guardOf(p);
+    if (g) g->lastGiveAt = g_now;
+}
+
+// 0.1.19: a gun that survived a strip (the game re-adds the model's default gun, or it cannot be removed
+// mid-task). Remembered per guard so the watchdog stops stripping for it after one real attempt.
+bool foreignIsStuck(const Entity& p, uint32_t h) {
+    const Guard* g = guardOf(p);
+    if (!g) return false;
+    for (int i = 0; i < g->stuckForeignN; ++i)
+        if (g->stuckForeign[i] == h) return true;
+    return false;
+}
+void noteStuckForeign(const Entity& p, uint32_t h, const char* name) {
+    Guard* g = guardOf(p);
+    if (!g || !h) return;
+    for (int i = 0; i < g->stuckForeignN; ++i)
+        if (g->stuckForeign[i] == h) return;
+    if (g->stuckForeignN >= 4) return;
+    g->stuckForeign[g->stuckForeignN++] = h;
+    klog(1, "set: %s still carries %08X (%s) after removing its firearms; leaving that gun alone from now on",
+         g->name.c_str(), unsigned(h), name && name[0] ? name : "unknown gun");
+}
+
+// 0.1.19: automatic repair pacing (watchdog and the pursuit no-weapon trigger). Waits before automatic
+// try 2, 3 and 4; after the 4th try the guard is left to the manual re-arm actions. The count resets only
+// after the guard has been complete and clean for kStableComplete, on a new loadout pick, or on a manual
+// Arm Now / Rearm. A single give that holds is therefore repaired once, while a gun lost right after every
+// give backs off (0 s, 10 s, 30 s, 90 s) and then stops instead of looping.
+const double kRepairWait[] = {0.0, 10.0, 30.0, 90.0};
+const int kRepairWaitCount = 4;
+const double kStableComplete = 30.0;
+bool repairDue(const Guard& g, double now) {
+    if (g.repairStopped) return false;
+    if (g.repairTries <= 0) return true;
+    if (g.repairTries >= kRepairWaitCount) return false;
+    return now - g.lastRepairAt >= kRepairWait[g.repairTries];
+}
+void noteRepairQueued(Guard& g, double now) {
+    if (g.repairTries <= 0) g.firstRepairAt = now;
+    g.lastRepairAt = now;
+    ++g.repairTries;
+    if (g.repairTries >= kRepairWaitCount) {
+        g.repairStopped = true;
+        klog(1, "auto re-arm stopped for %s: loadout still broken after %d tries in %.0f s (a gun is lost again after each give); use Rearm in the menu",
+             g.name.c_str(), g.repairTries, now - g.firstRepairAt);
+    }
+}
+void resetAutoRepair(Guard& g, bool forgetStuck) {
+    g.repairTries = 0;
+    g.lastRepairAt = g.firstRepairAt = g.completeSince = -1e9;
+    g.repairStopped = false;
+    if (forgetStuck) {
+        g.stuckForeignN = 0;
+        // 0.1.21: menu Rearm / loadout change also lets a refused set gun be given to this guard again.
+        g.refusedGunN = 0;
+        for (int i = 0; i < 3; ++i) {
+            g.gunLostAt[i] = -1e9;
+            g.gunLostHash[i] = 0;
+        }
+    }
+}
+void resetAutoRepairAll(bool forgetStuck) {
+    for (Guard& g : g_guards) resetAutoRepair(g, forgetStuck);
+}
 
 // -----------------------------------------------------------------------------------------------------------
 // down state (proven-safe signals only)
@@ -1311,8 +1543,9 @@ int aliveCount() {
 
 void saveSettings();
 void saveState();
-void armAllAsync(const char* why);
+bool armAllAsync(const char* why, bool allGuards = true, const vector<Entity>* only = nullptr);
 bool deleteGuardPed(const Entity& ped);
+void endDirect(Guard& g);  // 0.1.21: defined with the direct-foe engagement; used by enterStation/exitStation
 
 // ---------------------------------------------------------------------------------------------------------------
 // basic ped control
@@ -1327,19 +1560,32 @@ void clearTasks(const Entity& p, bool immediate) {
         ncallv(N_CLEAR_TASKS_IMM, "CLEAR_PED_TASKS_IMMEDIATELY", p, 0, 0);
     else
         ncallv(N_CLEAR_TASKS, "CLEAR_PED_TASKS", p, 0, 0);
+    noteAction(p, immediate ? "clear tasks (immediate)" : "clear tasks");
 }
 void taskFight(const Entity& p, const Entity& t) {
     ncallv(N_TASK_COMBAT, "TASK_COMBAT_PED", p, t, 0, 0, 0, 0);
+    noteAction(p, "task fight");
 }
 void taskFollow(const Entity& p, const Entity& leader, const Vector3& off, float pace) {
     ncallv(N_TASK_FOLLOW, "TASK_FOLLOW_TO_OFFSET_OF_ENTITY", p, leader, off, pace, -1, 0.75f, 1, 0, 0, 0, 0);
+    noteAction(p, "task follow");
 }
-void taskStand(const Entity& p) { ncallv(N_TASK_STAND, "TASK_STAND_STILL", p, -1); }
+void taskStand(const Entity& p) {
+    ncallv(N_TASK_STAND, "TASK_STAND_STILL", p, -1);
+    noteAction(p, "task stand");
+}
 void taskGo(const Entity& p, const Vector3& to, float pace) {
     ncallv(N_TASK_GO, "TASK_GO_TO_COORD_ANY_MEANS", p, to, pace, Entity{}, 0, 0, 0.f);
+    noteAction(p, "task go");
 }
-void taskFace(const Entity& p, const Vector3& at) { ncallv(N_TASK_FACE, "TASK_TURN_PED_TO_FACE_COORD", p, at, 0); }
-void taskClimb(const Entity& p) { ncallv(N_TASK_CLIMB, "TASK_CLIMB", p, 0); }
+void taskFace(const Entity& p, const Vector3& at) {
+    ncallv(N_TASK_FACE, "TASK_TURN_PED_TO_FACE_COORD", p, at, 0);
+    noteAction(p, "task face");
+}
+void taskClimb(const Entity& p) {
+    ncallv(N_TASK_CLIMB, "TASK_CLIMB", p, 0);
+    noteAction(p, "task climb");
+}
 void registerTarget(const Entity& p, const Entity& t) { ncallv(N_REGISTER_TARGET, "REGISTER_TARGET", p, t, 1); }
 void forgetTarget(const Entity& p, const Entity& t) { ncallv(N_REMOVE_TARGET, "_REMOVE_TARGET", p, t); }
 Entity currentTarget(const Entity& p) { return ncall<Entity>(N_CUR_TARGET, "GET_CURRENT_TARGET_FOR_PED", p); }
@@ -1397,6 +1643,7 @@ void harden(const Entity& p) {
     applyStyle(p, kStandStyle);
     ncallv(N_CLEAR_DEFAREA, "REMOVE_PED_DEFENSIVE_AREA", p, 0);
     resistKnockdown(p);
+    noteAction(p, "harden");
 }
 
 void brace(const Entity& p) {
@@ -1954,7 +2201,7 @@ void endPursuit(Guard& g, const char* reason, double now, bool keepTarget = fals
     // old always-remember rule put every target on a squad 30-90 s cooldown the moment it fired a shot
     // (0.1.6 field log: 51 "(ended)" stops, 6 "cooling down (89 s left)" lines).
     const bool chaseFailure = reason && (!strcmp(reason, "stalled") || !strcmp(reason, "timed out") ||
-                                        !strcmp(reason, "out of range"));
+                                        !strcmp(reason, "out of range") || !strcmp(reason, "no combat"));
     if (chaseFailure) {
         const bool noCombat = strstr(reason, "combat") != nullptr;
         rememberPursuit(g.pursue, g.ped, now, !noCombat, g.pursueKind);
@@ -1965,6 +2212,7 @@ void endPursuit(Guard& g, const char* reason, double now, bool keepTarget = fals
     g.taskedAt = 0;
     g.pursueRetried = g.pursueProvoked = false;
     g.pursueFightAt = 0;
+    g.pursueFoughtAt = 0;
     g.pursueLastDist = 0;
     g.pursueHp = 0;
     g.pursueHurtAt = 0;
@@ -2072,6 +2320,8 @@ bool beginPursuit(Guard& g, const Cand& c, double now) {
     g.pursueAt = g.pursueProgressAt = now;
     g.pursueLogAt = 0;
     g.pursueFightAt = 0;
+    g.pursueFoughtAt = 0;
+    g.chaseLogAt = now;
     g.pursueRetried = g.pursueProvoked = false;
     g.pursueLastDist = c.d;
     g.pursueHp = health(c.ped);
@@ -2090,6 +2340,55 @@ void provokeTarget(const Entity& p, const Entity& guard, double) {
 }
 
 void timelineFollow(Guard& g, const Entity& target, float behind, double now);
+
+// 0.1.20 diagnostics: say when a set gun leaves a guard's body and what it was doing (12/24 log: the long gun was gone
+// ~10 s after a confirmed give, cause unknown). 0.1.21: sampled every tick for kGunDenseWindow s after a give
+// (within ~0.25 s) and every kGunLazyEvery s otherwise; the line adds ms since the last give and the last
+// action this addon applied to the guard (noteAction), the 12/25 log had Moreland 850 gone from guards 1-3
+// about every 6 s while Klose K17 stayed. A set gun lost twice within kGunRefuseWindow is refused for this
+// guard: one log line, not given again, not counted by setComplete, a kept set gun equipped (armNow).
+void watchGuns(Guard& g) {
+    const int set = weaponSet();
+    if (set < 0 || set >= kSetCount) {
+        g.gunMaskSet = -1;
+        return;
+    }
+    const bool dense = g_now - g.lastGiveAt <= kGunDenseWindow;
+    if (!dense && g.gunMaskSet == set && g_now - g.gunProbeAt < kGunLazyEvery) return;
+    g.gunProbeAt = g_now;
+    int mask = 0;
+    for (int i = 0; i < 3; ++i)
+        if (kSetWeapons[set][i] && hasWeapon(g.ped, kSetWeapons[set][i])) mask |= 1 << i;
+    bool refusedNow = false;
+    if (g.gunMaskSet == set) {
+        for (int i = 0; i < 3; ++i) {
+            if (!(g.gunMask & (1 << i)) || (mask & (1 << i))) continue;
+            const uint32_t h = kSetWeapons[set][i];
+            const Entity t = g.pursueActive ? g.pursue : g.target;
+            const float d = t.valid() ? dist(coords(g.ped), coords(t)) : -1.f;
+            const long sinceGive = g.lastGiveAt > -1e8 ? long((g_now - g.lastGiveAt) * 1000.0) : -1L;
+            const bool hadAction = g.lastAction[0] != 0;
+            const long sinceAct = hadAction ? long((g_now - g.lastActionAt) * 1000.0) : -1L;
+            klog(1, "gun lost: %s no longer has %08X; now holding %08X, %s phase %d, target %.0f m, in combat %d, ragdoll %d, hp %d, arm job %s, %ld ms after last give, last action %s %ld ms ago",
+                 g.name.c_str(), unsigned(h), unsigned(heldWeapon(g.ped)),
+                 g.pursueActive ? "chasing" : g.target.valid() ? "fighting" : "following", g.pursuePhase, d,
+                 t.valid() && inCombatWith(g.ped, t) ? 1 : 0, isRagdoll(g.ped) ? 1 : 0, health(g.ped),
+                 g_armInFlight ? "running" : "idle", sinceGive, hadAction ? g.lastAction : "-", sinceAct);
+            const bool repeat = g.gunLostHash[i] == h && g_now - g.gunLostAt[i] <= kGunRefuseWindow;
+            g.gunLostHash[i] = h;
+            g.gunLostAt[i] = g_now;
+            if (repeat && !gunRefused(g.ped, h)) {
+                if (g.refusedGunN < 3) g.refusedGun[g.refusedGunN++] = h;
+                refusedNow = true;
+                klog(1, "set: %s loses %08X twice within %.0f s; no longer giving it to this guard (it keeps its other set guns; Rearm or a loadout change resets)",
+                     g.name.c_str(), unsigned(h), kGunRefuseWindow);
+            }
+        }
+    }
+    g.gunMask = mask;
+    g.gunMaskSet = set;
+    if (refusedNow && alive(g.ped)) armNow(g.ped);  // equip a gun it still carries (skips refused guns)
+}
 
 void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, Entity gv) {
     if (!g.pursueActive) return;
@@ -2126,17 +2425,40 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
     // Every fighter engages inside kGangCombatRange: melee guards included. The phase-1 follow had to
     // close to 2.5 m within kPursueStall, and a moving war fighter never let it - "stalled" at 6-11 m,
     // every time (0.1.6 field log). Inside 20 m the game's combat AI closes the last metres itself.
-    const float engageRange = float(kGangCombatRange);
+    const float engageRange = g.pursuePhase == 2 ? kGangLeaveRange : float(kGangCombatRange);
+    const bool fighting = inCombatWith(g.ped, p);
+    const bool guardShooting = isShooting(g.ped);
+    if (now - g.chaseLogAt >= kChaseLogGap) {
+        g.chaseLogAt = now;
+        const uint32_t held = heldWeapon(g.ped);
+        klog(0, "chase: %s phase %d, %.0f m, guard in combat %d shooting %d, target in combat %d shooting %d hp %d, holding %08X, set %s",
+             g.name.c_str(), g.pursuePhase, gd, fighting ? 1 : 0, guardShooting ? 1 : 0, inCombatWith(p, g.ped) ? 1 : 0,
+             isShooting(p) ? 1 : 0, hp, unsigned(held),
+             weaponSet() >= 0 && weaponSet() < kSetCount ? (setComplete(g.ped, weaponSet()) ? "complete" : "incomplete") : "-");
+    }
     if (gd <= engageRange || engaged) {
+        // Only shots and damage count as fighting: the in-combat flags can stay on while both just stand there.
+        const bool blows = guardShooting || isShooting(p) || now - g.pursueHurtAt < 2.0;
+        if (g.pursuePhase != 2 || g.pursueFoughtAt == 0 || blows) g.pursueFoughtAt = now;
         g.pursuePhase = 2;
-        if (!same(g.target, p) || now - g.pursueFightAt > kPursueNoCombatAfter ||
-            (now - g.pursueFightAt > kPursueRetryAfter && !g.pursueRetried)) {
-            if (!inCombatWith(p, g.ped) && now - g.pursueFightAt > kPursueRetryAfter) g.pursueRetried = true;
+        // 0.1.20: the chase clocks restart from here. They used to keep running through the close phase, so a target
+        // stepping back out of range ended the chase ("stalled" / "timed out") on that very tick.
+        g.pursueAt = g.pursueProgressAt = now;
+        g.pursueLastDist = gd;
+        if (now - g.pursueFoughtAt > kPursueIdleEnd) {
+            endPursuit(g, "no combat", now);
+            return;
+        }
+        // 0.1.20: a guard that is fighting is left alone; it used to get a new combat task every 6 s mid-fight.
+        const bool retask = !fighting || now - g.pursueFoughtAt > kPursueNoCombatAfter;
+        if (!same(g.target, p) || g.pursueFightAt == 0 || (retask && now - g.pursueFightAt > kPursueNoCombatAfter) ||
+            (retask && now - g.pursueFightAt > kPursueRetryAfter && !g.pursueRetried)) {
+            if (g.pursueFightAt != 0 && now - g.pursueFightAt > kPursueRetryAfter) g.pursueRetried = true;
             g.target = p;
             g.taskedAt = now;
             g.pursueFightAt = now;
             taskFight(g.ped, p);
-            applyStyle(g.ped, meleeFighter(g.ped) ? kChaseStyle : kStandStyle);
+            applyStyle(g.ped, kChaseStyle);  // 0.1.20: guns too; stand-and-fight kept them from closing in
         }
         if (!engaged && !g.pursueProvoked) {
             provokeTarget(p, g.ped, now);
@@ -2145,6 +2467,7 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
         return;
     }
     // phase 1: chase
+    g.pursuePhase = 1;
     if (gd < g.pursueLastDist - 0.5f) g.pursueProgressAt = now;
     g.pursueLastDist = gd;
     if (now - g.pursueAt > kPursueTimeout) {
@@ -2322,6 +2645,7 @@ void enterStation(double now) {
         if (g.deadAt != 0 || !alive(g.ped)) continue;
         if (g.standDown) continue;  // standing down: leave it to bleed out or recover (latch is cleared in think)
         endPursuit(g, "station", now);
+        endDirect(g);  // 0.1.21
         ncallv(N_LEAVE_GROUP, "REMOVE_PED_FROM_GROUP", g.ped);
         clearTasks(g.ped, true);
         g.target = Entity{};
@@ -2353,6 +2677,7 @@ void exitStation(const char* why, double now) {
         g.wpSlot = -1;
         if (g.deadAt == 0 && alive(g.ped) && !g.standDown) {
             endPursuit(g, "station ended", now);
+            endDirect(g);  // 0.1.21
             g.target = Entity{};
             g.regrouping = g.stepping = false;
             clearTasks(g.ped, false);
@@ -2493,6 +2818,203 @@ void fight(Guard& g, const Entity& t, double now, bool clear, bool pursuing) {
     applyStyle(g.ped, (pursuing || meleeFighter(g.ped)) ? kChaseStyle : kStandStyle);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 0.1.21: direct-foe engagement (think()'s foe path)
+// A guard ordered onto a foe (ordered Attack from the menu, an auto-marked hostile, an aimed-at direct foe)
+// farther than close range runs to it first (the pursuit's approach phase: timelineFollow behind the target,
+// with kChaseStyle), then fights when close. Close range: kGangCombatRange to enter the fight, kGangLeaveRange
+// to stay in it (hysteresis like updatePursuit); a foe already attacking the player/squad inside
+// kGangLeaveRange is fought at once. Hold Position: fights from where it stands (the old stand-and-fight
+// task), never runs off. The foe stays in g_foes (squad-wide); when it leaves g_foes (down, too far, ordered
+// time-out) think() clears the target and the guard takes another foe or goes back to following.
+// A close fight where the guard is not in combat with the target kDirectCombatWait s after the attack task
+// escalates instead of repeating the task: re-register target, clear tasks once, re-equip a carried gun,
+// re-task (stage 1); provoke the target once, re-task (stage 2); then drop the foe for THIS guard with a
+// cooldown (30/90/300 s on repeated drops), one log line, tasks cleared. An approach that stalls
+// (kPursueStall) or times out (kPursueTimeout) drops it the same way. Never GET_CURRENT_TARGET_FOR_PED.
+// ---------------------------------------------------------------------------------------------------------------
+// Put a gun the guard really carries back in its hand (escalation step 1, and after a set-gun refusal).
+bool reequipCarried(const Entity& p) {
+    uint32_t pick = 0;
+    const int set = weaponSet();
+    if (set >= 0 && set < kSetCount) pick = firstCarriedSetGun(p, set);
+    if (!pick) pick = carriedFirearmHash(p);
+    if (!pick || heldWeapon(p) == pick) return false;
+    setCurrentWeapon(p, pick);
+    return true;
+}
+
+bool directDropped(const Guard& g, const Entity& e, double now) {
+    for (int i = 0; i < g.droppedN; ++i)
+        if (same(g.dropped[i].ped, e) && now < g.dropped[i].until) return true;
+    return false;
+}
+
+// Drop a foe for this guard only (the squad keeps it in g_foes and other guards keep fighting it): not
+// picked again by this guard until the cooldown runs out; dropped again by this guard it cools down longer
+// (kPursueCooldown, kPursueCooldown2, kPursueCooldown3; a drop over 60 s after the last cooldown ran out
+// starts over). One log line.
+void dropDirectFoe(Guard& g, const Entity& t, double now, const char* why) {
+    int slot = -1;
+    for (int i = 0; i < g.droppedN; ++i)
+        if (same(g.dropped[i].ped, t)) {
+            slot = i;
+            break;
+        }
+    int prior = 0;
+    if (slot >= 0) {
+        if (now <= g.dropped[slot].until + 60.0) prior = g.dropped[slot].drops;
+    } else if (g.droppedN < 4) {
+        slot = g.droppedN++;
+    } else {
+        slot = 0;  // full: replace the entry that expires first
+        for (int i = 1; i < g.droppedN; ++i)
+            if (g.dropped[i].until < g.dropped[slot].until) slot = i;
+    }
+    const int drops = prior + 1;
+    const double cool = drops <= 1 ? kPursueCooldown : drops == 2 ? kPursueCooldown2 : kPursueCooldown3;
+    g.dropped[slot].ped = t;
+    g.dropped[slot].until = now + cool;
+    g.dropped[slot].drops = drops;
+    klog(0, "%s stops fighting foe %016llX:%016llX for %.0f s (%s; drop %d for this guard)", g.name.c_str(),
+         (unsigned long long)t.a, (unsigned long long)t.b, cool, why, drops);
+}
+
+void endDirect(Guard& g) {
+    g.directActive = false;
+    g.directChase = false;
+    g.directStage = 0;
+    g.directTaskAt = 0;
+}
+
+// 0.1.21: this guard gives up fighting foe t (bounded failures: could not reach it, or no combat after
+// the fight task and the escalation). The foe stays in g_foes for the rest of the squad; this guard
+// ignores it until the cooldown runs out, drops its own target and stops attacking, so the next tick it
+// takes another foe or goes back to following. Hold Position: back to standing where it is.
+void giveUpDirect(Guard& g, const Entity& t, double now, const char* why) {
+    dropDirectFoe(g, t, now, why);
+    endDirect(g);
+    g.target = Entity{};
+    g.taskedAt = 0;
+    clearTasks(g.ped, false);
+    if (g_hold) taskStand(g.ped);
+}
+
+// 0.1.21 diagnostics: GET_SCRIPT_TASK_STATUS(ped, taskHash, p2) -> int, id 0x79CD772A880E4147
+// (third_party\vicehook\inc\natives.h, "corroborated"). The task hash is joaat("SCRIPT_TASK_COMBAT"),
+// the name GTA V uses, and p2 = 1; both are unverified here. Diagnostics only: ncall fault-guards it (-1 = off-list).
+int taskStatus(const Entity& p) {
+    const Hash th = 0x2E85A751u;
+    return ncall<int>(N_SCRIPT_TASK_STATUS, "GET_SCRIPT_TASK_STATUS", p, th, 1);
+}
+
+// Engagement diagnostics: guard and target position, distance, in combat, held weapon and the script task
+// status, at most one line per guard per kDirectLogGap s.
+void logDirect(Guard& g, const Entity& t, double now, const char* mode) {
+    if (now - g.directLogAt < kDirectLogGap) return;
+    g.directLogAt = now;
+    const Vector3 gp = coords(g.ped), tp = coords(t);
+    klog(0, "engage: %s %s foe %016llX:%016llX at %.0f m, guard %.1f,%.1f,%.1f target %.1f,%.1f,%.1f, in combat %d, held %08X, task status %d",
+         g.name.c_str(), mode, (unsigned long long)t.a, (unsigned long long)t.b, dist(gp, tp), gp.x, gp.y, gp.z,
+         tp.x, tp.y, tp.z, inCombatWith(g.ped, t) ? 1 : 0, unsigned(heldWeapon(g.ped)), taskStatus(g.ped));
+}
+
+// One tick of the direct-foe engagement on `best` (a live, not-dropped foe picked from g_foes for this guard).
+void updateDirect(Guard& g, const Entity& best, const Entity& me, double now, const Vector3& at) {
+    if (!g.directActive || !same(g.target, best)) {
+        // new engagement: approach clocks from here; the fight task or the approach is issued below
+        g.directActive = true;
+        g.directChase = true;
+        g.directAt = g.directProgressAt = now;
+        g.directLastDist = dist(at, coords(best));
+        g.directLogAt = -1e9;
+        g.directStage = 0;
+        g.directTaskAt = 0;
+        g.taskedAt = 0;
+        applyStyle(g.ped, kChaseStyle);  // 0.1.21: chase style while closing on a foe it must reach
+    }
+    const Vector3 tp = coords(best);
+    const float d = dist(at, tp);
+    const bool foeAttacking = isShooting(best) || inCombatWith(best, me) || inCombatWithSquad(best);
+    const float closeRange = g.directChase ? float(kGangCombatRange) : kGangLeaveRange;
+    const bool hold = g_hold;  // Hold Position: fight from where it stands, never run off to a foe
+    const bool close = hold || d <= closeRange || (foeAttacking && d <= kGangLeaveRange);
+    if (!close) {
+        // Approach: run to the foe (the pursuit's phase 1: follow behind it at pace 3; timelineFollow has
+        // its own 1 s throttle, so the movement task is not re-issued every tick). Bounds: kPursueTimeout
+        // to arrive, kPursueStall without getting 0.5 m closer; a foe that leaves g_foes ends it sooner.
+        if (!g.directChase) {
+            g.directChase = true;
+            g.directAt = g.directProgressAt = now;
+            g.directLastDist = d;
+            g.directStage = 0;
+            g.taskedAt = 0;
+            applyStyle(g.ped, kChaseStyle);
+        }
+        g.target = best;
+        if (d < g.directLastDist - 0.5f) g.directProgressAt = now;
+        g.directLastDist = d;
+        if (now - g.directAt > kPursueTimeout || now - g.directProgressAt > kPursueStall) {
+            const bool timedOut = now - g.directAt > kPursueTimeout;
+            giveUpDirect(g, best, now, timedOut ? "could not reach it in time" : "could not reach it (stalled)");
+            return;
+        }
+        timelineFollow(g, best, meleeFighter(g.ped) ? 0.5f : 1.5f, now);
+        logDirect(g, best, now, "closing on foe");
+        return;
+    }
+    const bool fightingNow = inCombatWith(g.ped, best) || isShooting(g.ped);
+    if (g.directChase || g.directTaskAt == 0) {
+        // close fight begins: attack task with the chase style (melee too); Hold keeps the stand-and-fight style
+        g.directChase = false;
+        g.directAt = now;
+        g.directStage = 0;
+        g.target = best;
+        g.taskedAt = now;
+        taskFight(g.ped, best);
+        applyStyle(g.ped, hold ? kStandStyle : kChaseStyle);
+        g.directTaskAt = now;
+        logDirect(g, best, now, hold ? "fights foe (holding position)" : "closes in and fights foe");
+        return;
+    }
+    if (fightingNow) {
+        // the fight runs: no escalation while combat is seen, and the wait clock restarts from here
+        g.directStage = 0;
+        g.directTaskAt = now;
+        logDirect(g, best, now, "fights foe");
+        return;
+    }
+    if (now - g.directTaskAt < kDirectCombatWait) return;  // wait before escalating: never repeat the task
+    if (g.directStage == 0) {
+        // stage 1: re-register the target, clear its tasks once, re-equip a gun it really carries, re-task
+        registerTarget(g.ped, best);
+        clearTasks(g.ped, true);
+        reequipCarried(g.ped);
+        g.target = best;
+        g.taskedAt = now;
+        taskFight(g.ped, best);
+        applyStyle(g.ped, hold ? kStandStyle : kChaseStyle);
+        g.directTaskAt = now;
+        g.directStage = 1;
+        logDirect(g, best, now, "fights foe (escalated: target registered, tasks cleared once, carried gun equipped, task fight)");
+        return;
+    }
+    if (g.directStage == 1) {
+        // stage 2: provoke the target once (it is told to fight the guard; not added to g_foes), re-task
+        provokeTarget(best, g.ped, now);
+        g.target = best;
+        g.taskedAt = now;
+        taskFight(g.ped, best);
+        applyStyle(g.ped, hold ? kStandStyle : kChaseStyle);
+        g.directTaskAt = now;
+        g.directStage = 2;
+        logDirect(g, best, now, "fights foe (escalated: target provoked, task fight again)");
+        return;
+    }
+    // bounded failures: drop the foe for this guard, one log line, stop fighting it (follow/next foe)
+    giveUpDirect(g, best, now, "not in combat with it after the fight task and escalation");
+}
+
 void reclaim(Guard& g, const Entity& me, double now, const char* why) {
     if (g.station != 0) exitStation(why, now);
     g.turns.push_back(now);
@@ -2512,6 +3034,7 @@ void reclaim(Guard& g, const Entity& me, double now, const char* why) {
     g.target = Entity{};
     g.pursueActive = false;
     g.pursue = Entity{};
+    endDirect(g);  // 0.1.21: no direct-foe engagement survives the guard turning on you
     g.taskedAt = 0;
     g.regrouping = g.stepping = false;
     armNow(g.ped);
@@ -2524,29 +3047,44 @@ void reclaim(Guard& g, const Entity& me, double now, const char* why) {
 Entity g_playerRef{};
 void regroup() {
     const Entity me = playerPed();
+    vector<Entity> repairDueNow;  // 0.1.21: guards whose own automatic-repair backoff is due this pass
     for (Guard& g : g_guards) {
         if (g.deadAt != 0 || !alive(g.ped)) continue;
         // Standing down: nothing at all this pass (harden/makeOurs/member/brace/arm/melee/strip would all
         // cancel the bleed-out and stand it up). think() sets and logs the latch once per wound.
         if (g.standDown) continue;
-        if (g_foes.empty()) harden(g.ped);
+        // 0.1.20: not while it chases (same rule as Kerosene's own bodyguards): this put stand-and-fight back on a
+        // pursuing guard every 2 s.
+        if (g_foes.empty() && !g.pursueActive) harden(g.ped);
         makeOurs(g.ped);
         if (g_now - g.climbApplyAt > 0.5) {
             applyClimb(g.ped);
             g.climbApplyAt = g_now;
         }
         if (g_now - g.armAt > 5.0) {
+            // 0.1.18: the watchdog checks the chosen loadout and queues the worker re-arm job (armJob), which
+            // repairs it through Kerosene's item give; the tick side gives and strips nothing. Melee: no melee
+            // item held. Gun set: a set gun missing, or a gun that is not part of the set still carried (the
+            // model's default gun that could not be taken off at spawn). No item gives on this host: only a
+            // guard with nothing to fight with. Own Weapons is left to the pursuit-time re-arm.
+            // 0.1.19: paced by repairDue/noteRepairQueued (a gun lost right after each give backs off and
+            // stops); the try count resets only after kStableComplete s complete and clean.
             const int set = weaponSet();
-            if (set != kWeaponNone) {
-                const int held = meleeFighter(g.ped) ? meleeHeld(g.ped) : gunsHeld(g.ped, set);
-                if (held == 0) {
-                    // 0.1.15: Melee with nothing held: the tick-side armNow can only re-equip an item that is
-                    // already there, so it can never repair missing items. Queue the worker re-arm job (which
-                    // re-gives through Kerosene) instead. Gun sets keep the collection give on the tick.
-                    if (set == kWeaponMelee) armAllAsync("watchdog");
-                    else armNow(g.ped);
-                    g.armAt = g_now;
-                }
+            bool missing = false;
+            if (set == kWeaponMelee) missing = meleeHeld(g.ped) == 0;
+            else if (set >= 0 && set < kSetCount)
+                missing = canGiveItems() ? (!setComplete(g.ped, set) || hasForeignGun(g.ped, set))
+                                         : !hasWeaponForFight(g.ped);
+            if (!missing) {
+                if (g.completeSince < -1e8) g.completeSince = g_now;
+                if ((g.repairTries != 0 || g.repairStopped) && g_now - g.completeSince >= kStableComplete)
+                    resetAutoRepair(g, false);
+            } else {
+                g.completeSince = -1e9;
+                // 0.1.21: one automatic job serves only the guards whose own backoff is due, not every guard
+                // (one guard's loss used to re-arm the whole squad every 6 s and defeat the per-guard pacing).
+                if (repairDue(g, g_now)) repairDueNow.push_back(g.ped);
+                g.armAt = g_now;
             }
         }
         // Melee hold (tick): the combat AI re-decides the held weapon every regroup, and a firearm it still
@@ -2597,6 +3135,10 @@ void regroup() {
             ncallv(N_GROUP_TELEPORT, "SET_PED_CAN_TELEPORT_TO_GROUP_LEADER", g.ped, me, 0);
         }
     }
+    // 0.1.21: one automatic job for the guards whose own backoff is due; only they are counted as repaired.
+    if (!repairDueNow.empty() && armAllAsync("watchdog", false, &repairDueNow))
+        for (const Entity& e : repairDueNow)
+            if (Guard* dg = guardOf(e)) noteRepairQueued(*dg, g_now);
 }
 
 void trackAim(double now) {
@@ -2900,6 +3442,7 @@ void think(double now) {
                     // Drop whatever the guard was doing: no stale target, regroup, step-aside or station
                     // assignment survives the latch (think() and regroup() skip the guard from here on).
                     if (g.pursueActive) endPursuit(g, "guard down", now);
+                    endDirect(g);
                     g.target = Entity{};
                     g.regrouping = g.stepping = false;
                     g.lastDist = 0;
@@ -2974,6 +3517,7 @@ void think(double now) {
         // so skip the guard entirely; regroup() skips it too.
         if (g.standDown) continue;
         guardTimer.go = true;  // past the skips above: this guard's time counts as slowest candidate
+        watchGuns(g);
         const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
         const Vector3 at = coords(g.ped);
 
@@ -3110,33 +3654,28 @@ void think(double now) {
             // guard already in a fight keeps its target so that fight finishes naturally.
             const bool keepFight = g_playerStealth && g.target.valid() && isFoe(g.target);
             if (!keepFight) {
+                // 0.1.21: the nearest direct foe, not the first one listed (it would run past a close attacker);
+                // its current target counts as 8 m nearer, so it doesn't swap between two at a similar distance.
                 Entity best{};
                 float bestD = 1e9f;
+                bool bestDirect = false;
                 for (const Foe& f : g_foes) {
                     if (!alive(f.ped) || isDown(f.ped)) continue;
                     if (g_playerStealth && !(inCombatWith(f.ped, me) || inCombatWithSquad(f.ped))) continue;
-                    const float d = dist(coords(f.ped), at);
-                    if (f.direct) {
-                        best = f.ped;
-                        break;
-                    }
-                    if (d < bestD) {
+                    if (directDropped(g, f.ped, now)) continue;  // 0.1.21: dropped for this guard only
+                    const float d = dist(coords(f.ped), at) - (same(g.target, f.ped) ? 8.f : 0.f);
+                    if ((f.direct && !bestDirect) || (f.direct == bestDirect && d < bestD)) {
+                        bestDirect = f.direct;
                         bestD = d;
                         best = f.ped;
                     }
                 }
-                if (best.valid() && (!same(g.target, best) || now - g.taskedAt > kPursueNoCombatAfter)) {
-                    const bool pursuing = g.pursueActive && same(g.pursue, best);
-                    fight(g, best, now, true, pursuing);
-                    // 0.1.17: direct-fight logging (the foe path used to be silent). Same cadence as the
-                    // retask above, so at most one line per guard change / re-task gap.
-                    {
-                        const Foe* bf = nullptr;
-                        for (const Foe& f : g_foes)
-                            if (same(f.ped, best)) { bf = &f; break; }
-                        const char* kind = bf && bf->ordered ? "ordered" : bf && bf->direct ? "direct" : "other";
-                        klog(0, "%s fights foe (%s, %.0f m)", g.name.c_str(), kind, dist(coords(best), at));
-                    }
+                if (best.valid()) {
+                    // 0.1.21: from afar it runs to the foe first and fights when close; close it fights at
+                    // once; no combat after the attack task escalates and then drops the foe for this guard.
+                    updateDirect(g, best, me, now, at);
+                } else if (g.directActive) {
+                    endDirect(g);  // no eligible foe this tick (down, or its foe left g_foes)
                 }
             }
         }
@@ -3160,7 +3699,12 @@ void think(double now) {
                     klog(1, "%s has no weapon for pursuit: arming", g.name.c_str());
                     g.unarmedLogAt = now;
                 }
-                armAllAsync("pursuit");
+                // 0.1.19: same pacing as the watchdog: an empty-handed guard is not re-armed on every job.
+                // 0.1.21: the automatic job serves only this guard (its own backoff is due), not every guard.
+                if (repairDue(g, now)) {
+                    const vector<Entity> one(1, g.ped);
+                    if (armAllAsync("pursuit", false, &one)) noteRepairQueued(g, now);
+                }
             } else {
                 // One guard per target when targets are available: the candidate list is kind-then-
                 // distance sorted, so every guard in the same tick would otherwise mob the nearest one.
@@ -3549,22 +4093,25 @@ void spawnJob(void* user) {
         g.ped = ped;
         g.name = fmt("%s %d", pr.label, int(g_guards.size()) + 1);
         enlist(ped, true);
-        // Items through Kerosene's ped_give_weapon (worker fiber here, inside this post_job): melee items
-        // for the Melee setting (first equipped), or the collection's missing guns. With the Melee setting,
-        // take every firearm off the guard first, while it is still in this job and before the tick can give
-        // it anything: the combat AI picks the best weapon it holds, so a melee it merely carries loses to a
-        // gun it also carries (0.1.3). None of this may run on the tick; arming elsewhere stays off. The gives
-        // and the removes wait, so re-check g_api after each of them.
+        // Items through Kerosene's ped_give_weapon (worker fiber here, inside this post_job): the chosen
+        // loadout's missing items. For Melee and for a gun set the guard's own firearms are taken off first
+        // (0.1.18: gun sets too, so the loadout is what it carries, not an addition to the model's default
+        // guns): the combat AI picks the best weapon it holds, so a melee loses to a gun it also carries
+        // (0.1.3), and Heavy plus a default Moreland 850 is not Heavy. A gun that cannot be removed yet at spawn
+        // (no body object yet, weapons.cpp:241-245) is cleaned up in play by the re-arm job (armJob). None of
+        // this may run on the tick. The gives and the removes wait, so re-check g_api after each of them.
+        const int set = weaponSet();
+        const bool gunSet = set >= 0 && set < kSetCount;
         int stripped = 0;
-        if (weaponSet() == kWeaponMelee) stripped = removeFirearmsViaKerosene(ped);
+        if (canGiveItems() && (set == kWeaponMelee || gunSet)) stripped = removeFirearmsViaKerosene(ped);
         if (!g_api) break;  // shut down during the remove: stop without touching g_api again
         const int given = armItemsViaKerosene(ped);
         if (!g_api) break;  // shut down during the give: stop without touching g_api again
-        if (weaponSet() == kWeaponMelee) {
+        const CarriedProbe left = probeCarried(ped);
+        if (set == kWeaponMelee) {
             // What is still carried decides the log line: a gun that survived the spawn-time strip usually
             // has no body object yet, so the remove skipped it (weapons.cpp:241-245). Say so rather than
-            // loop; the on-demand strip takes it in play once it is held.
-            const CarriedProbe left = probeCarried(ped);
+            // loop; the re-arm job takes it in play once it is held.
             if (stripped > 0 && left.guns.empty())
                 klog(0, "spawn %d/%d: firearms removed %d (kept: %zu melee)", i + 1, n, stripped, left.melee.size());
             else if (stripped > 0)
@@ -3574,10 +4121,33 @@ void spawnJob(void* user) {
                 klog(0, "spawn %d/%d: firearms none removed, %zu still carried (no body object yet?)",
                      i + 1, n, left.guns.size());
             else klog(0, "spawn %d/%d: firearms none found", i + 1, n);
+            if (given > 0) klog(0, "spawn %d/%d: armed melee (%d items via kerosene)", i + 1, n, given);
+            else if (left.melee.empty()) klog(1, "spawn %d/%d: NO WEAPON after item gives (set melee)", i + 1, n);
+        } else if (gunSet) {
+            // 0.1.18: say what the guard really carries now (0.1.17 logged "armed (collection)" even when no
+            // set gun had landed); default guns still on it are named and left to armJob to clean up.
+            vector<uint32_t> have, missing, extras;
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t h = kSetWeapons[set][k];
+                if (!h) continue;
+                if (hasWeapon(ped, h)) have.push_back(h);
+                else missing.push_back(h);
+            }
+            for (uint32_t h : left.guns)
+                if (isForeignGun(set, h)) extras.push_back(h);
+            const string extraTxt =
+                extras.empty() ? string() : fmt("; still carries %s (cleaned up in play)", gunNames(extras).c_str());
+            if (missing.empty())
+                klog(0, "spawn %d/%d: armed %s: %s%s", i + 1, n, kSetLabels[set], gunNames(have).c_str(), extraTxt.c_str());
+            else if (!have.empty())
+                klog(1, "spawn %d/%d: %s partly armed: carries %s; missing %s%s", i + 1, n, kSetLabels[set],
+                     gunNames(have).c_str(), gunNames(missing).c_str(), extraTxt.c_str());
+            else
+                klog(1, "spawn %d/%d: %s: no set gun landed (given %d); carries %s%s", i + 1, n, kSetLabels[set], given,
+                     gunNames(left.guns).c_str(), extraTxt.c_str());
+        } else {
+            klog(0, "spawn %d/%d: own weapons: carries %s", i + 1, n, gunNames(left.guns).c_str());
         }
-        if (given > 0) klog(0, "spawn %d/%d: armed (collection, %d items via kerosene)", i + 1, n, given);
-        else if (weaponSet() == kWeaponMelee) klog(1, "spawn %d/%d: NO WEAPON after item gives (set melee)", i + 1, n);
-        else klog(0, "spawn %d/%d: armed (collection)", i + 1, n);
         if (veh.valid() && g_ride) seat(g, veh);
         g_guards.push_back(g);
         ++made;
@@ -3617,81 +4187,151 @@ void dismissAll() {
     knote("Bodyguards dismissed");
 }
 
-void armJob(void*) {
+// 0.1.21: what one arm job serves. allGuards (manual: Arm Now, Rearm, loadout change, recruit, reclaim) =
+// every live guard. Automatic (watchdog, pursuit) = only the guard handles the tick listed when it queued
+// the job because their own repair backoff was due (repairDue). The handles are copies; the job looks each
+// guard up again (guardOf) before touching it, so no Guard* lives across a WAIT. Owned by the job once
+// queued (freed by ArmDone); armAllAsync frees it if the job cannot be queued.
+struct ArmJobParam {
+    bool allGuards = true;
+    vector<Entity> peds;
+    const char* why = "arm";
+};
+
+void armJob(void* user) {
+    ArmJobParam* ap = static_cast<ArmJobParam*>(user);
     // Single-flight owner: armAllAsync set g_armInFlight before queueing this job; every exit clears it
-    // here (RAII), mirroring stripJob's in-flight clear. Only one arm job runs at a time, so a plain flag
-    // is enough (there is no per-job param that a stale job could race with).
+    // here (RAII) and frees the job param, mirroring stripJob's in-flight clear. Only one arm job runs at
+    // a time (single-flight via g_armInFlight).
     struct ArmDone {
-        ~ArmDone() { g_armInFlight = false; }
+        ArmJobParam* ap;
+        ~ArmDone() {
+            g_armInFlight = false;
+            delete ap;
+        }
     };
-    ArmDone done{};
+    ArmDone done{ap};
+    const char* const why = ap && ap->why ? ap->why : "arm";  // 0.1.19: trigger of this job, for the logs
     vector<Entity> handles;
-    for (const Guard& g : g_guards)
-        if (alive(g.ped) && !g.standDown) handles.push_back(g.ped);
+    if (!ap || ap->allGuards) {
+        for (const Guard& g : g_guards)
+            if (alive(g.ped) && !g.standDown) handles.push_back(g.ped);
+    } else {
+        handles = ap->peds;  // 0.1.21: copies taken when the automatic job was queued (only guards due)
+    }
     for (const Entity& e : handles) {
         if (!g_api) break;
         if (!isPed(e) || !alive(e) || guardStandDown(e)) continue;
         const int set = weaponSet();
-        if (hasWeaponForFight(e)) {
-            // Armed: only the collection give / equip / style pass, as before.
-            armNow(e);
-            continue;
-        }
-        // Unarmed: repair it. Item gives wait, so this is the worker fiber. Melee re-gives every missing
-        // melee item (armItemsViaKerosene equips the first/Machete); gun sets give the collection via
-        // armNow first, then the missing guns via the item fallback; Own Weapons uses armNow's default-set
-        // collection fallback and, if that gave nothing, the item fallback for the default set.
-        int given = 0;
+        int given = 0, stripped = 0;
         if (set == kWeaponMelee) {
+            // Melee: re-give every missing item (armItemsViaKerosene equips the first held one), then re-equip.
             given = armItemsViaKerosene(e);
             if (!g_api || !alive(e) || guardStandDown(e)) continue;
             armNow(e);
         } else if (set == kWeaponNone) {
-            armNow(e);
-            if (!g_api || !alive(e) || guardStandDown(e)) continue;
-            if (gunsHeld(e, kDefaultWeaponSet) == 0) {
+            // Own Weapons: keep what it carries; only when it has nothing to fight with, give the default
+            // set's items so it is not left empty-handed.
+            if (!hasWeaponForFight(e)) {
                 given = armItemsViaKerosene(e, kDefaultWeaponSet);
                 if (!g_api || !alive(e) || guardStandDown(e)) continue;
-                armNow(e);
             }
-        } else {
             armNow(e);
-            if (!g_api || !alive(e) || guardStandDown(e)) continue;
-            given = armItemsViaKerosene(e);
-            if (!g_api || !alive(e) || guardStandDown(e)) continue;
+        } else if (set >= 0 && set < kSetCount) {
+            // Gun set (0.1.18): top up the missing guns of the set through the item give; if the guard still
+            // carries a gun that is not its set's (a default gun the spawn-time strip could not take off),
+            // take the firearms off and give the set again. A loadout is what it carries, not an addition.
+            // 0.1.19: a gun that survives the strip is remembered as stuck (never stripped for again), and
+            // the strip only runs while an unknown foreign gun is still there.
+            if (canGiveItems()) {
+                if (hasForeignGun(e, set)) {
+                    const CarriedProbe before = probeCarried(e);
+                    vector<uint32_t> foreignBefore;
+                    for (uint32_t h : before.guns)
+                        if (isForeignGun(set, h) && !foreignIsStuck(e, h)) foreignBefore.push_back(h);
+                    stripped = removeFirearmsViaKerosene(e);
+                    noteAction(e, "remove firearms");
+                    if (!g_api || !alive(e) || guardStandDown(e)) continue;
+                    for (uint32_t h : foreignBefore)
+                        if (hasWeapon(e, h)) noteStuckForeign(e, h, weaponLabel(h));
+                }
+                given = armItemsViaKerosene(e);
+                if (!g_api || !alive(e) || guardStandDown(e)) continue;
+            }
             armNow(e);
         }
         if (!g_api || !alive(e) || guardStandDown(e)) continue;  // dead/down mid-job: no log
         Guard* g = guardOf(e);
         if (!g) continue;
-        // 0.1.15: re-read what is actually in hand / carried before declaring anything. The worker job has
-        // already settled the gives (armItemsViaKerosene waits for HAS_PED_GOT_WEAPON on Melee); these direct
-        // reads tell "items absent" apart from "items present but heldWeapon == 0".
+        // 0.1.18: report what it carries now from the tables; repair lines only when something changed or the
+        // set is still not right (the "still ..." lines at most once per 10 s per guard).
         const uint32_t heldNow = heldWeapon(e);
-        const int meleeNow = meleeHeld(e);
-        const int gunsNow = (set == kWeaponMelee || set == kWeaponNone) ? 0 : gunsHeld(e, set);
-        if (hasWeaponForFight(e) || heldNow != 0 || meleeNow > 0 || gunsNow > 0) {
-            klog(0, "re-armed %s (%d items given, now holding %08X)", g->name.c_str(), given, unsigned(heldNow));
-        } else if (g_now - g->rearmFailLogAt >= 10.0) {
-            g->rearmFailLogAt = g_now;
-            klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow),
-                 meleeNow);
+        if (set == kWeaponMelee) {
+            const int meleeNow = meleeHeld(e);
+            if (meleeNow > 0 || given > 0)
+                klog(0, "re-armed %s: melee, %d item(s) given, now holding %08X", g->name.c_str(), given, unsigned(heldNow));
+            else if (g_now - g->rearmFailLogAt >= 10.0) {
+                g->rearmFailLogAt = g_now;
+                klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow), meleeNow);
+            }
+        } else if (set == kWeaponNone) {
+            if (hasWeaponForFight(e) || given > 0)
+                klog(0, "re-armed %s (own weapons, %d item(s) given, now holding %08X)", g->name.c_str(), given, unsigned(heldNow));
+            else if (g_now - g->rearmFailLogAt >= 10.0) {
+                g->rearmFailLogAt = g_now;
+                klog(1, "still unarmed after re-arm: %s (held %08X, meleeHeld %d)", g->name.c_str(), unsigned(heldNow), meleeHeld(e));
+            }
+        } else if (set >= 0 && set < kSetCount) {
+            const CarriedProbe now = probeCarried(e);
+            const bool complete = setComplete(e, set);
+            const bool foreign = hasForeignGun(e, set);
+            // 0.1.19: logs name the trigger (why) and, when a guard is repaired again, how long its last
+            // clean loadout lasted: a short time means the gun is lost in use.
+            if (complete && !foreign) g->goodAt = g_now;
+            if ((given > 0 || stripped > 0) && complete && !foreign)
+                klog(0, "re-armed %s %s: %s (%d given, %d removed, %s)", g->name.c_str(), kSetLabels[set],
+                     gunNames(now.guns).c_str(), given, stripped, why);
+            else if (g_now - g->rearmFailLogAt >= 10.0 && (!complete || foreign)) {
+                g->rearmFailLogAt = g_now;
+                if (!complete)
+                    klog(1, "set %s still incomplete for %s after re-arm: carries %s (given %d, %s, auto try %d, last clean %s)",
+                         kSetLabels[set], g->name.c_str(), gunNames(now.guns).c_str(), given, why, g->repairTries,
+                         g->goodAt > -1e8 ? fmt("%.1f s ago", g_now - g->goodAt).c_str() : "never");
+                else
+                    klog(1, "set %s: %s still carries %s (not removed, %s)", kSetLabels[set], g->name.c_str(),
+                         gunNames(now.guns).c_str(), why);
+            }
         }
     }
 }
 
-void armAllAsync(const char* why) {
-    if (!g_api) return;
-    if (g_armInFlight || g_now < g_armNextAt) return;  // one job at a time; quiet while backing off
+// 0.1.21: allGuards (default) serves every live guard: manual actions (Arm Now, Rearm), a loadout change,
+// recruit and reclaim. allGuards = false with `only` is an automatic repair (watchdog, pursuit): it serves
+// only the guard handles listed, the ones whose own backoff was due when it was queued. Handles are
+// copied into the job param here, on the tick fiber; the param itself is handed to armJob (or freed here
+// when the job cannot be queued). Returns true when the job was queued.
+bool armAllAsync(const char* why, bool allGuards, const vector<Entity>* only) {
+    if (!g_api) return false;
+    if (g_armInFlight || g_now < g_armNextAt) return false;  // one job at a time; quiet while backing off
+    if (!allGuards && (!only || only->empty())) return false;
+    const char* const w = why ? why : "arm";  // string literal: stays valid for the job's lifetime
+    ArmJobParam* ap = new ArmJobParam();
+    ap->allGuards = allGuards || !only;
+    ap->why = w;
+    if (!ap->allGuards) ap->peds = *only;
     g_armInFlight = true;
-    if (g_api->post_job(g_ctx, why ? why : "arm", armJob, nullptr) != KEROSENE_OK) {
+    snprintf(g_armWhy, sizeof g_armWhy, "%s", w);
+    if (g_api->post_job(g_ctx, g_armWhy, armJob, ap) != KEROSENE_OK) {
+        delete ap;
         g_armInFlight = false;
         g_armNextAt = g_now + 2.0;
         if (g_now - g_armFailLogAt >= 10.0) {
             g_armFailLogAt = g_now;
             klog(1, "arm job could not be queued");
         }
+        return false;
     }
+    return true;
 }
 
 void dumpState() {
@@ -3787,6 +4427,7 @@ int weaponListIndex() {
 void onWeaponList(void*, int32_t v) {
     if (v < 0 || v > 5) return;
     g_weapon = v < 4 ? v : v == 4 ? kWeaponMelee : kWeaponNone;
+    resetAutoRepairAll(true);  // 0.1.19: new loadout gets fresh automatic tries and strip attempts
     armAllAsync("weapons");
     saveSettings();
 }
@@ -3836,6 +4477,7 @@ void buildMenus() {
             if (!alive(g.ped) || g.standDown) continue;  // standing down: no tasking (menu orders too)
             g.target = Entity{};
             g.pursueActive = false;
+            endDirect(g);  // 0.1.21
             clearTasks(g.ped, false);
             taskFollow(g.ped, playerPed(), slotOffset(int(i)), 2.f);
             g.taskedAt = g_now;
@@ -3936,6 +4578,7 @@ void buildMenus() {
             Guard& g = g_guards[i];
             if (!alive(g.ped) || g.standDown) continue;  // standing down: no tasking (menu orders too)
             g.target = Entity{};
+            endDirect(g);  // 0.1.21
             clearTasks(g.ped, false);
             taskFollow(g.ped, playerPed(), slotOffset(int(i)), 2.f);
             g.taskedAt = g_now;
@@ -4023,8 +4666,8 @@ void buildMenus() {
 
     g_api->add_info(g_ctx, g_diag, "Status", "Native faults and the kill switch.", diagInfo, nullptr);
     g_api->add_action(g_ctx, g_diag, "Dump State", "Log the squad, foes and settings.", [](void*) { dumpState(); }, nullptr);
-    g_api->add_action(g_ctx, g_diag, "Arm Now", "Give every guard the selected weapons.", [](void*) { armAllAsync("arm"); }, nullptr);
-    g_api->add_action(g_ctx, g_diag, "Rearm", "Re-give every guard the selected weapons, including missing items.", [](void*) { armAllAsync("rearm"); }, nullptr);
+    g_api->add_action(g_ctx, g_diag, "Arm Now", "Give every guard the selected weapons.", [](void*) { resetAutoRepairAll(false); armAllAsync("arm"); }, nullptr);
+    g_api->add_action(g_ctx, g_diag, "Rearm", "Re-give every guard the selected weapons, including missing items (also restarts automatic repairs).", [](void*) { resetAutoRepairAll(true); armAllAsync("rearm"); }, nullptr);
     g_api->add_toggle(g_ctx, g_diag, "Native Kill Switch", "Stop every native call from this addon.", gd::g_kill ? 1 : 0,
                       [](void*, int32_t v) { killSwitch(v != 0); }, nullptr);
     g_api->add_action(g_ctx, g_diag, "Clear Native Faults", "Forget natives marked off and try them again.", [](void*) { resetFaults(); }, nullptr);
@@ -4059,7 +4702,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.17");
+    snprintf(out->version, sizeof out->version, "0.1.21");
     return KEROSENE_OK;
 }
 
@@ -4087,7 +4730,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.17",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.21",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

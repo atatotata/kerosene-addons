@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.17 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.21 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.14.5-alpha (addon ABI 1.2
@@ -41,8 +41,22 @@ reset settings and the saved squad.
 
 Notes
 -----
+- 0.1.19: automatic loadout repairs are paced - first try at once, then after 10,
+  30 and 90 s, then stopped with one log line (the guard keeps fighting with what
+  it has). A gun lost right after every give (12/22: 90 re-arms in 90 s, fps cut
+  in half) therefore cannot loop. Arm Now / Rearm, a new loadout pick, or 30 s
+  complete and clean restart the count. A default gun that survives a strip is
+  remembered and not stripped for again. Re-arm logs name the trigger and how
+  long the last clean loadout lasted.
 - "When You Go Inside" (station) and "Climb & Vault" are experimental and
   default OFF.
+- 0.1.18: real weapon IDs for all four gun loadouts (Basic, Gunslinger, Heavy, Stealth; the old tables held nine
+  hashes that match no weapon, so Heavy and Stealth landed nothing). A gun loadout now replaces the model's own
+  guns instead of adding to them (stripped in the spawn job, and in play when a gun cannot be removed yet); each
+  give is confirmed with HAS_PED_GOT_WEAPON, a fallback pair is given if no set gun lands, and the spawn/re-arm
+  logs say what the guard really carries. The weapon-collection give is no longer used (it gives an NPC
+  nothing). Gun loadouts need a Kerosene whose ped_give_weapon accepts spawned guards (the World-API fork); on
+  stock Kerosene a guard keeps the guns it spawned with.
 - 0.1.17: a chased ped is no longer a squad-wide foe (one guard's pursuit blocked the other six); step-aside
   no longer cancels a guard's fight; direct fights, idle-no-pursuit reasons and slow ticks are logged.
 - 0.1.16: auto-pursuit fixed - the nearby snapshot is sorted by distance before it is truncated to 64 (was capped
@@ -72,6 +86,6 @@ Notes
   The addon does not heal it, and a reclaim from state.ini adopts a down guard without healing it. 0.1.8 removed
   the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.17 ready (...)".
+  "Bodyguards+ 0.1.21 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.
