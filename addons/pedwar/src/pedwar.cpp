@@ -5279,6 +5279,25 @@ const char* pickCarWaveModel(int type, int tier, int side, const char** fallback
     return (table && count > 0) ? table[g_carStyle[side % kSideCount]++ % count] : "lowline";
 }
 
+// 0.5.13-dev repair: conservative per-model crew cap for the tier 4 gang armoured cars. ASSUMPTION, not data: the
+// game data has no seat counts; the Stockade is assumed 2 seats while apc/brigade are left at kCarCrewCap (4).
+// Applied at reserve time in updateCarWaves and postTransportFallback, before g_carReserve is taken, so reserve and
+// release still match; a T2 fallback car keeps the same (smaller) crew number.
+int gangArmouredCarCrewCap(const char* name) {
+    if (name && !std::strcmp(name, "stockade")) return 2;
+    return kCarCrewCap;
+}
+int carWaveCrew(int type, int tier, const char* name) {
+    int crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
+    if (type == FT_GANG && tier >= 4 && name)
+        for (const char* m : kGangArmouredCarsT4)
+            if (!std::strcmp(m, name)) {
+                crew = std::min(crew, gangArmouredCarCrewCap(name));
+                break;
+            }
+    return crew;
+}
+
 int factionTier() { return std::max(0, g_escTier.load()); }
 // Police cars reinforce the law faction when the war has one; otherwise they get their own hostile side.
 int policeFaction() {
@@ -5614,6 +5633,15 @@ void carSpawnJob(void* user) {
     // result releases them exactly once on whichever path ends the job.
     if ((made < 0 || !handleValid(veh)) && ctx->fallbackModel != 0 && ctx->fallbackModel != ctx->model &&
         crewModelFailureRetryable(made, &veh)) {
+        if (stale()) {
+            // 0.5.13-dev repair: the model call can take up to 5 s and the war may have stopped meanwhile; a stale
+            // job must not spawn a second vehicle. Release exactly once through abandon().
+            for (int i = 0; i < kCarCrewCap; ++i)
+                if (handleValid(peds[i])) g_api->despawn(g_api->context, peds[i]);
+            if (handleValid(veh)) g_api->despawn(g_api->context, veh);
+            abandon();
+            return;
+        }
         noteModelBlacklisted(ctx->modelName);
         logf(KEROSENE_LOG_WARNING, "car: %s could not be spawned (%d); falling back to %s", ctx->modelName, int(made),
              ctx->fallbackName);
@@ -5867,6 +5895,20 @@ void drainCars() {
         attachCarBlip(c);
         logf(KEROSENE_LOG_INFO, "car %d (%s, faction %d, crew %d) spawned on road node %.0f m from zone",
              c.index, c.model, c.faction, c.crewCount, double(c.spawnDist));
+        {
+            // 0.5.13-dev repair: evidence of how many spawned crew are really in the vehicle (one ped_info per crew
+            // member, once per drained car; the host does not check the seat result, so "crew N" only means created).
+            int seated = 0;
+            for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i) {
+                if (!handleValid(c.crew[i])) continue;
+                KeroPedInfoV1 pi{};
+                pi.size = sizeof pi;
+                if (g_api->ped_info(g_api->context, c.crew[i], &pi) == KEROSENE_OK && pi.in_vehicle &&
+                    sameHandle(pi.vehicle, c.veh))
+                    ++seated;
+            }
+            logf(KEROSENE_LOG_INFO, "car %d (%s): %d of %d crew seated", c.index, c.model, seated, c.crewCount);
+        }
         g_cars.push_back(c);
     }
     for (CarStageResult& s : stages) {
@@ -6259,7 +6301,8 @@ void airSpawnJob(void* user) {
         g_airReserve.fetch_sub(kAirCrewWanted);
         delete ctx;
     };
-    if (g_cancelSpawn || epoch != g_warEpoch.load()) {
+    const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
+    if (stale()) {
         finish();
         return;
     }
@@ -6272,6 +6315,15 @@ void airSpawnJob(void* user) {
     // job and kAirCrewWanted reserve exactly once on whichever path ends the job.
     if ((made < 0 || !handleValid(veh)) && ctx->fallbackModel != 0 && ctx->fallbackModel != ctx->model &&
         crewModelFailureRetryable(made, &veh)) {
+        if (stale()) {
+            // 0.5.13-dev repair: the model call can take up to 5 s and the war may have stopped meanwhile; a stale
+            // job must not spawn a second aircraft. Release exactly once through finish().
+            for (int i = 0; i < kAirCrewCap; ++i)
+                if (handleValid(peds[i])) g_api->despawn(g_api->context, peds[i]);
+            if (handleValid(veh)) g_api->despawn(g_api->context, veh);
+            finish();
+            return;
+        }
         noteModelBlacklisted(ctx->modelName);
         logf(KEROSENE_LOG_WARNING, "air: %s could not be spawned (%d); falling back to %s", ctx->modelName, int(made),
              ctx->fallbackName);
@@ -6757,6 +6809,20 @@ void drainAircraft() {
         ++g_airSent;
         logf(KEROSENE_LOG_INFO, "air %d (%s, faction %d) spawned at %.0f m, alt %.0f m", a.index, a.model,
              a.faction, double(a.spawnDist), double(a.altitude));
+        {
+            // 0.5.13-dev repair: evidence of how many spawned crew are really in the aircraft (one ped_info per
+            // crew member, once per drained aircraft; an unseated passenger starts at the spawn altitude).
+            int seated = 0;
+            for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
+                if (!handleValid(a.crew[i])) continue;
+                KeroPedInfoV1 pi{};
+                pi.size = sizeof pi;
+                if (g_api->ped_info(g_api->context, a.crew[i], &pi) == KEROSENE_OK && pi.in_vehicle &&
+                    sameHandle(pi.vehicle, a.veh))
+                    ++seated;
+            }
+            logf(KEROSENE_LOG_INFO, "air %d (%s): %d of %d crew seated", a.index, a.model, seated, a.crewCount);
+        }
         g_aircraft.push_back(a);
     }
 }
@@ -7641,7 +7707,7 @@ void postTransportFallback(int faction) {
             ctx->epoch = g_warEpoch.load();
             ctx->faction = faction;
             ctx->type = type;
-            ctx->crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
+            ctx->crew = carWaveCrew(type, tier, name);
             ctx->model = carModelKey(type, name);
             std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
             if (fallback && std::strcmp(fallback, name) != 0) {
@@ -9068,7 +9134,7 @@ void updateCarWaves(double dt) {
         ctx->epoch = g_warEpoch.load();
         ctx->faction = side;
         ctx->type = type;
-        ctx->crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
+        ctx->crew = carWaveCrew(type, tier, name);
         ctx->model = carModelKey(type, name);
         std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
         if (fallback && std::strcmp(fallback, name) != 0) {
