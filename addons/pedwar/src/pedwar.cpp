@@ -6947,6 +6947,16 @@ void resetAirLauncherSeat(AircraftRun& a, int c) {
     a.seatLauncherLostLogged[c] = false;
     a.seatLauncherInHandAt[c] = 0.0;
 }
+// 0.5.13 air-launcher ordering: a launcher gunner gets vehicle combat (ped_vehicle_combat) only once the tracked
+// launcher is confirmed in hand, or when the launcher role ends and he gets the T2 seat gun, so the game's
+// drive-by/vehicle combat cannot take the launcher out of hand before it is even there. Logs once when enabled.
+// Firing from the seat stays unverified in game; a failure is logged once by airSetSeatCombat (ped_fight stays).
+void airLauncherEnableSeatCombat(AircraftRun& a, int c, const char* why) {
+    if (c <= 0 || c >= a.crewCount || c >= kAirCrewCap) return;
+    if (a.crewSeatCombat[c] || !handleValid(a.crew[c])) return;
+    a.crewSeatCombat[c] = airSetSeatCombat(a.crew[c], 1, a.index);
+    if (a.crewSeatCombat[c]) logf(KEROSENE_LOG_INFO, "air %d: seat %d vehicle combat on (%s)", a.index, c, why);
+}
 // 0.5.13 launcher-hold diagnostic: the tracked launcher was confirmed as the weapon in hand for this seat. The first
 // confirmation is what the war summary's "armed" counts (a landed give alone no longer counts); every confirmation
 // stamps the time so a later loss can log how long ago it was last in hand.
@@ -6956,6 +6966,7 @@ void launcherConfirmedInHand(AircraftRun& a, int c) {
         ++g_airLArmed;
     }
     a.seatLauncherInHandAt[c] = g_elapsed;
+    airLauncherEnableSeatCombat(a, c, "launcher confirmed in hand");
 }
 // Queue the worker arm item (ARM_AIR_LAUNCHER) for a designated seat; counts the attempt. Returns the item seq
 // (0 = not queued).
@@ -7015,6 +7026,9 @@ void endAirLauncher(AircraftRun& a, int c, const char* why) {
     airLauncherMark(a.crew[c], false);
     ++g_airLFellBack;
     logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher ended (%s); giving the T2 seat gun once", a.index, c, why);
+    // Fallback keeps the gunner fighting: if vehicle combat was held back while the launcher was not confirmed, it
+    // is turned on here for the normal seat gun (no-op when it was already on).
+    airLauncherEnableSeatCombat(a, c, "launcher role ended, T2 seat gun");
     if (!a.crewConverted) queueArm(a.crew[c], a.type, false, 0, true);
 }
 // Apply worker verdicts (arm / re-equip) to the air runs. A result for an aircraft that is gone or a seat whose
@@ -7181,7 +7195,14 @@ void drainAircraft() {
             // the game enables DoDrivebys + UseVehicle for them; firing from the seat is unverified in game.
             if (i >= 1) {
                 airSeatMark(a.crew[i], true);  // seated: uncapped ammo after every arm step (review 1)
-                a.crewSeatCombat[i] = airSetSeatCombat(a.crew[i], 1, a.index);
+                if (i == launcherSeat) {
+                    // 0.5.13 air-launcher ordering: the launcher gunner's vehicle combat is held until the tracked
+                    // launcher is confirmed in hand (launcherConfirmedInHand) or the role ends and he gets the T2 seat
+                    // gun (endAirLauncher); the queue-failed fallback below enables it at once.
+                    logf(KEROSENE_LOG_INFO, "air %d: seat %d vehicle combat held until the launcher is in hand", a.index, i);
+                } else {
+                    a.crewSeatCombat[i] = airSetSeatCombat(a.crew[i], 1, a.index);
+                }
             }
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy(a.type));
             if (i == launcherSeat) {
@@ -7193,6 +7214,7 @@ void drainAircraft() {
                 if (queueAirLauncherArm(a, i) == 0) {
                     airLauncherMark(a.crew[i], false);
                     resetAirLauncherSeat(a, i);
+                    airLauncherEnableSeatCombat(a, i, "launcher arm could not be queued, T2 seat gun");
                     armOrQueue(a.crew[i], a.type, true);
                 }
             } else {
