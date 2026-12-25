@@ -526,12 +526,28 @@ int ammoMeleeTries = 0;
     double huntAvoidUntil = 0.0;
     int huntMode = 0;
     bool huntClose = false;       // mode 2 is a close-in move (wall / not in combat), not a run at the target
+    bool huntCloseUp = false;     // 0.5.13: that close-in heads for the target's real position on another floor (stairs)
     double huntOrderAt = -1e9, huntNextAt = -1e9, huntBestAt = 0.0, huntSearchAt = 0.0;
     KeroVec3 huntGoal{}, huntLastPos{}, huntTargetLast{};
     float huntBestDist = 0.f, huntDist = 0.f;
     int huntStuck = 0;
     int huntSearchStep = 0;       // next search point, so a finished search never repeats the same spot
     double huntStillAt = 0.0;     // last time he moved 3 m while in fight mode
+    // 0.5.13 idle-in-combat: a mode 1 hunter flagged IN_COMBAT who barely moves over a window and shows no sign of
+    // fighting (see huntIdleCheck). huntIdleActs and huntIdleCoolUntil are per ped per hunt (war / ally call) and
+    // survive a momentary exclusion (huntResetOrders); the target fields reset when the target changes.
+    bool huntIdle = false;          // currently flagged idle-in-combat (window expired without evidence)
+    bool huntIdleSwitch = false;    // next target pick prefers a similar height (set by an idle target switch)
+    bool huntIdleTrack = false;     // short window armed: tracked gun read in hand at the last sample
+    double huntIdleStart = 0.0;     // window start on g_huntNow (0 = no window yet)
+    double huntIdleSampleAt = 0.0;  // last rounds / in-hand / target health sample of this window
+    double huntIdleCoolUntil = 0.0; // earliest next idle action (close-in / target switch)
+    KeroVec3 huntIdlePos{}, huntIdleTgtPos{};  // own position and target position at window start
+    int huntIdleWeak = 0;           // weak-evidence resets (target health drop / target moved) used in this window
+    int huntIdleRounds = -1;        // last tracked rounds read of this window (-1 = unknown / not tracked / not in hand)
+    int huntIdleTgtHp = -1;         // last target health read of this window (-1 = unknown)
+    int huntIdleActs = 0;           // full-rate idle actions (close-ins + target switches) this hunt for this ped
+    int huntIdleTargetActs = 0;     // close-ins spent on the current target
     double pendingReissueAt = -1.0;  // 0.5.13 review 2: g_elapsed when pendingReissue was set (issue only later)
     int hurtByPlayerLast = -1;
     bool hurtCounted = false;
@@ -1664,7 +1680,8 @@ void manhuntClearAll(bool restoreOrders);
 constexpr float kAllyManhuntRadius = 150.f;
 constexpr int kHuntAmbientMax = 32;  // unadopted ambient law handles kept from the truce scan for hunting
 extern int g_manhunt, g_huntAmbientCount, g_huntOrders, g_huntMoves, g_huntFights, g_huntSearches, g_huntStuckTotal;
-extern int g_huntWarStarts, g_huntDeathsActive, g_huntAllyBase[5];
+extern int g_huntIdlePeds, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches;  // 0.5.13 idle-in-combat
+extern int g_huntWarStarts, g_huntDeathsActive, g_huntAllyBase[9];
 extern double g_huntNow, g_huntWarTime, g_huntAllyTime;
 extern bool g_huntWarOn, g_huntAllyOn;
 extern KeroHandle g_huntAmbient[];
@@ -10516,6 +10533,9 @@ void startWar() {
     // the next war does not spend three failed gives rediscovering a bad hash. addonInit clears it on reload.
     g_airSent = g_airLost = g_airRappelled = 0;
     g_huntOrders = g_huntMoves = g_huntFights = g_huntSearches = g_huntStuckTotal = 0;  // 0.5.13 manhunt
+    g_huntIdlePeds = g_huntIdleDetects = g_huntIdleUp = g_huntIdleCloseIns = g_huntIdleSwitches = 0;  // 0.5.13 idle-in-combat counters, per war
+    if (g_huntAllyOn)  // an ally call already hunting when this war starts: re-base its summary counters (zero now)
+        for (int& b : g_huntAllyBase) b = 0;
     g_huntWarStarts = g_huntDeathsActive = 0;
     g_huntWarTime = 0.0;
     g_huntAmbientCount = 0;
@@ -10973,9 +10993,9 @@ void stopWar(const char* reason) {
     if (g_huntWarStarts > 0)  // 0.5.13 manhunt war summary (deaths = all sides, while a truce hunt ran)
         logf(KEROSENE_LOG_INFO,
              "manhunt: war summary: truce hunts %d, active %.0f s, deaths during hunts %d; orders %d (moves %d, "
-             "fights %d, searches %d), stuck %d",
+             "fights %d, searches %d), stuck %d; idle-in-combat detected %d (other-floor %d), close-ins %d, switches %d",
              g_huntWarStarts, g_huntWarTime, g_huntDeathsActive, g_huntOrders, g_huntMoves, g_huntFights,
-             g_huntSearches, g_huntStuckTotal);
+             g_huntSearches, g_huntStuckTotal, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches);
     logf(KEROSENE_LOG_INFO, "aircraft seat combat: %d passenger(s) with ped_vehicle_combat on at end, %d call(s) failed (firing from the seat unverified in game)",
          airSeatOn, airSeatFail);
     // 0.5.13 review L1: accurate labels. rolled = aircraft a launcher roll ran for (50% mode included); hit =
@@ -15384,12 +15404,15 @@ void endAllyAssist(const char* why, bool cooldown) {
              g_allySpawnInCircle, g_allySpawnOutCircle);
     if (g_huntAllyTime > 0.0)  // 0.5.13 manhunt encounter summary (counts since this encounter's hunt began)
         logf(KEROSENE_LOG_INFO,
-             "manhunt: ally summary: active %.0f s; orders %d (moves %d, fights %d, searches %d), stuck %d",
+             "manhunt: ally summary: active %.0f s; orders %d (moves %d, fights %d, searches %d), stuck %d; "
+             "idle-in-combat detected %d (other-floor %d), close-ins %d, switches %d",
              g_huntAllyTime, g_huntOrders - g_huntAllyBase[0], g_huntMoves - g_huntAllyBase[1],
              g_huntFights - g_huntAllyBase[2], g_huntSearches - g_huntAllyBase[3],
-             g_huntStuckTotal - g_huntAllyBase[4]);
+             g_huntStuckTotal - g_huntAllyBase[4], g_huntIdleDetects - g_huntAllyBase[5],
+             g_huntIdleUp - g_huntAllyBase[6], g_huntIdleCloseIns - g_huntAllyBase[7],
+             g_huntIdleSwitches - g_huntAllyBase[8]);
     g_huntAllyTime = 0.0;
-    g_huntAllyOn = false;
+    g_huntAllyOn = false;  // idle-in-combat counters are shared with a running war hunt: not zeroed here
     note("Ped War: ally assist ended.");
 }
 void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid = false, float acx = 0.f, float acy = 0.f, float ar = 0.f);
@@ -15753,6 +15776,22 @@ void allyOnShutdown() {
 //    he closes in to 12 m first). Stuck = 7 s without closing 3 m and without own displacement > 3 m / target move:
 //    he fights from where he is for 8 s, then takes another target if one is known. Cap per target = max(4, ceil(hunters / targets)). Search
 //    keeps one goal until reached (6 m), stuck or 25 s; the last known enemy position is tried first.
+//  - idle-in-combat: a mode 1 hunter whose ped_info says IN_COMBAT but who barely moves (<= 3 m) over a window and
+//    shows no fighting evidence is flagged idle. Evidence: tracked rounds falling (ped_ammo_get, only while Finite
+//    Ammo tracks the ped AND the tracked gun is the weapon in hand, ped_ammo_get(ped, 0) OK; Kerosene's own shot
+//    count) = strong; target health falling or target moved > 5 m = weak, at most 2 weak resets per window. Without
+//    a tracked-gun-in-hand read the window is longer (12 s), not 8 s. First he closes in once per target (another
+//    floor |dz| > 3 m: the target's real position so navigation can use stairs, 20 s cap; same floor: the 12 m point
+//    when farther, 5 m short of the target when closer, never farther away, 10 s cap), then takes another target
+//    preferring a similar height (cost adds 4 per metre of height difference over 3 m), avoided 16 s, next order
+//    after 1.5 s. Samples at most every 2 s (two ped_ammo_get for a tracked ped in hand, one ped_info for
+//    ambient/ally targets) plus one baseline sample at window start. Budget: 1 close-in per target; 4 full-rate
+//    actions per ped per hunt 12 s apart, then a slow retry every 50 s (never a full stop; budget and back-off
+//    survive a momentary exclusion). State resets at war start/stop, truce hunt clear, ally call end, target change
+//    (per-target fields) and off; every fighter's hunt state is reset, also those in mode 0. Counters: flagged now
+//    (current state, cleared with the hunt); detection episodes (a ped flagged again after a close-in or switch
+//    counts again), of those other-floor, close-ins, switches - cumulative per war like g_huntOrders, zeroed only at
+//    war start, so truce end / ally end never wipe them.
 //  - slicing: each tick while serving: one O(n) claims scan, <= 2 war hunters + 1 ally hunter round robin, no
 //    ped_info for target picking (ambient positions come from the truce scan; only the chosen ambient target is
 //    validated with one ped_info), one O(n) state line every 10 s.
@@ -15763,6 +15802,26 @@ constexpr double kHuntMoveRefreshS = 5.0, kHuntMoveMinS = 1.5;
 constexpr float kHuntMoveMoved = 8.f;
 constexpr double kHuntStuckS = 7.0, kHuntStuckProgress = 3.0;
 constexpr double kHuntCombatStallS = 8.0, kHuntStandStillS = 15.0, kHuntSearchTimeoutS = 25.0;
+// 0.5.13 idle-in-combat: a mode 1 hunter with KEROSENE_PEDFLAG_IN_COMBAT who barely moves (<= 3 m) over the window
+// and shows no sign of fighting. Evidence: tracked rounds falling (ped_ammo_get, only when Finite Ammo tracks the
+// ped AND the tracked gun is in hand: ped_ammo_get(ped, 0) OK) = strong; target health falling or target moved
+// > 5 m = weak. Without a tracked-gun-in-hand read the window is longer and only weak resets apply.
+constexpr double kHuntIdleWindowS = 8.0;       // window while the tracked gun is read in hand (slow-firing guns)
+constexpr double kHuntIdleNoTrackS = 12.0;     // window otherwise (no tracked read, or the tracked gun is not in hand)
+constexpr double kHuntIdleSampleS = 2.0;       // rounds / in-hand / target health sample spacing inside a window
+constexpr int kHuntIdleWeakMax = 2;            // weak-evidence resets per window before it counts as idle anyway
+constexpr int kHuntIdlePedMax = 4;             // full-rate idle actions per ped per hunt before the slow retry
+constexpr double kHuntIdleCoolS = 12.0;        // minimum time between two full-rate idle actions for one ped
+constexpr double kHuntIdleBackoffS = 50.0;     // slow retry once kHuntIdlePedMax is spent (never stops for the hunt)
+constexpr int kHuntIdleTargetMax = 1;          // close-in moves per target; the next expiry switches target
+constexpr float kHuntIdleMoved = 3.0f;         // own displacement that restarts the window
+constexpr float kHuntIdleTgtMoved = 5.0f;      // target displacement that counts as weak evidence
+constexpr float kHuntIdleSwitchBias = 4.0f;    // height preference on an idle target switch (cost per metre over 3 m)
+constexpr float kHuntIdleFloorDz = 3.0f;       // |dz| above this = another floor (close-in goal, switch preference, log)
+constexpr float kHuntCloseNear = 5.f;          // same-floor close-in goal when already within kHuntCloseDist
+constexpr double kHuntCloseCapS = 10.0;        // same-floor close-in cap (arrival or re-issue ped_fight)
+constexpr double kHuntCloseFloorCapS = 20.0;   // other-floor close-in cap (stairs route)
+constexpr double kHuntIdleSwitchDelayS = 1.5;  // pace to the next order after an idle target switch
 constexpr int kHuntPerTargetMin = 4;
 constexpr float kHuntBandMargin = 50.f;
 double g_huntNow = 0.0;
@@ -15775,8 +15834,12 @@ KeroVec3 g_huntLastEnemyPos[3];  // last known enemy, per hunting side
 double g_huntLastEnemyAt[3] = {-1e9, -1e9, -1e9};
 size_t g_huntCursorWar = 0, g_huntCursorAlly = 0;
 int g_huntOrders = 0, g_huntMoves = 0, g_huntFights = 0, g_huntSearches = 0, g_huntStuckTotal = 0;
+int g_huntIdlePeds = 0;        // currently flagged idle-in-combat (set by the 10 s log line)
+int g_huntIdleDetects = 0;     // idle-in-combat detection episodes (flag events, NOT distinct peds: a ped flagged again after a close-in or switch counts again) since the counters were cleared
+int g_huntIdleUp = 0;          // of those detection episodes: target another floor (|dz| > 3 m) at flag time
+int g_huntIdleCloseIns = 0, g_huntIdleSwitches = 0;  // 0.5.13 idle-in-combat cumulative counters
 int g_huntWarStarts = 0, g_huntDeathsActive = 0;
-int g_huntAllyBase[5] = {};  // order counters when the current ally hunt began
+int g_huntAllyBase[9] = {};    // order and idle-in-combat counters when the current ally hunt began
 double g_huntWarTime = 0.0, g_huntAllyTime = 0.0;
 bool g_huntWarOn = false, g_huntAllyOn = false, g_huntServing = false;
 double g_huntLogAt = -1e9;
@@ -15809,9 +15872,13 @@ bool manhuntExcluded(const Fighter& f) {
     if (!f.allyAssist && g_havePlayer && wantsPlayer(f.faction)) return true;
     return false;
 }
-void manhuntResetFighter(Fighter& f) {
+// Order-state reset only: a ped who is momentarily excluded (pending re-issue, retaliation window, crew/role state)
+// or no longer on a hunting side. The per-ped idle budget (huntIdleActs) and the back-off (huntIdleCoolUntil) are
+// kept on purpose, so a brief exclusion cannot refill the budget and bypass the idle cap.
+void huntResetOrders(Fighter& f) {
     f.huntMode = 0;
     f.huntClose = false;
+    f.huntCloseUp = false;
     f.huntTarget = KeroHandle{};
     f.huntAvoid = KeroHandle{};
     f.huntAvoidUntil = 0.0;
@@ -15819,13 +15886,35 @@ void manhuntResetFighter(Fighter& f) {
     f.huntNextAt = 0.0;
     f.huntBestAt = 0.0;
     f.huntSearchStep = 0;
+    f.huntIdle = false;
+    f.huntIdleSwitch = false;
+    f.huntIdleTrack = false;
+    f.huntIdleStart = 0.0;
+    f.huntIdleSampleAt = 0.0;
+    f.huntIdlePos = KeroVec3{};
+    f.huntIdleTgtPos = KeroVec3{};
+    f.huntIdleWeak = 0;
+    f.huntIdleRounds = -1;
+    f.huntIdleTgtHp = -1;
+    f.huntIdleTargetActs = 0;
+}
+// Full per-fighter hunt reset: order state, idle window and the per-ped idle budget / back-off.
+void manhuntResetFighter(Fighter& f) {
+    huntResetOrders(f);
+    f.huntIdleActs = 0;
+    f.huntIdleCoolUntil = 0.0;
 }
 // Clears every hunt state. restoreOrders: normal orders resume at once (retargetAll for war fighters; for allies
 // the normal 70 m retarget plus an own-position hold when no ally target is left, so a hunt task cannot linger).
 void manhuntClearAll(bool restoreOrders) {
     bool anyWar = false, anyAlly = false;
     for (Fighter& f : g_fighters) {
-        if (f.huntMode == 0) continue;
+        if (f.huntMode == 0) {
+            // No hunt order to restore, but the fighter may still hold idle state from this hunt (just switched
+            // target, cooling, budget spent): reset every fighter's hunt state, not only those in a hunt mode.
+            manhuntResetFighter(f);
+            continue;
+        }
         const bool wasAlly = f.allyAssist;
         const bool running = f.huntMode != 1 && !manhuntExcluded(f);
         manhuntResetFighter(f);
@@ -15856,6 +15945,7 @@ void manhuntClearAll(bool restoreOrders) {
         g_huntServing = false;
         logLine(KEROSENE_LOG_INFO, "manhunt: off; hunt orders cleared");
     }
+    g_huntIdlePeds = 0;  // current-state count only: the cumulative idle counters are per war, like g_huntOrders
     if (restoreOrders) {
         if (g_warActive && anyWar) { retargetAll(); g_retargetTimer = 0.0; }
         if (g_allyActive && anyAlly) allyRetargetAll();
@@ -15901,12 +15991,15 @@ bool huntIsEnemyProc(const Fighter& o, const Fighter& f, bool ally) {
     if (ally) return false;  // allies only take g_allyTargets
     return areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout);
 }
-void huntOrderMove(Fighter& f, const KeroVec3& to, bool close) {
+void huntOrderMove(Fighter& f, const KeroVec3& to, bool close, bool up = false) {
     if (g_api->ped_go_to(g_api->context, f.h, to, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntMoves; }
     f.huntMode = 2;
     f.huntClose = close;
+    f.huntCloseUp = close && up;
     f.huntGoal = to;
     f.huntOrderAt = g_huntNow;
+    f.huntIdle = false;      // 0.5.13 idle-in-combat: a move breaks the watching window
+    f.huntIdleStart = 0.0;
 }
 float huntFlatDist(const KeroVec3& a, const KeroVec3& b) {
     const float dx = a.x - b.x, dy = a.y - b.y;
@@ -15939,15 +16032,193 @@ void huntSearch(Fighter& f, int idx, HuntSide side, const KeroVec3& pp) {
     if (g_api->ped_go_to(g_api->context, f.h, goal, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntSearches; }
     f.huntMode = 3;
     f.huntClose = false;
+    f.huntCloseUp = false;
     f.huntGoal = goal;
     f.huntOrderAt = g_huntNow;
     f.huntSearchAt = g_huntNow;
     f.huntBestAt = g_huntNow;
     f.huntLastPos = f.pos;
 }
+// ---- 0.5.13 idle-in-combat (mode 1 hunter flagged IN_COMBAT who barely moves and shows no sign of fighting) ----
+// The addon API has no shooting flag and no ped-to-ped line-of-sight call (IN_COMBAT is IS_PED_IN_COMBAT(ped, 0),
+// ARMED only says a weapon is carried). What exists: ped_ammo_get (Kerosene's own count of shots, ONLY while the ped
+// is tracked with ped_ammo_set = Finite Ammo on AND the tracked gun is the weapon in hand; a sidearm or old untracked
+// gun in hand shows a flat count), target health from ped_info (or the polled hp of a war enemy Fighter), and
+// positions. Signals: tracked rounds fell while read in hand = strong (he fired); target health fell or the target
+// moved > 5 m = weak (someone else can drop the health; the target moves on its own).
+// Close-in goal shared by the old no-fight / standing close-in and the idle-in-combat close-in. Another floor
+// (|dz| > 3 m): the target's real position, so navigation can take stairs (up = true). Same floor: the 12 m point
+// when farther than that, 5 m short of the target when closer - never a point farther from the target than he
+// already is. Returns false when there is nothing to close (same floor and already within 5 m).
+bool huntCloseGoal(const Fighter& f, const KeroVec3& tpos, KeroVec3& goal, bool& up) {
+    up = std::fabs(tpos.z - f.pos.z) > kHuntIdleFloorDz;
+    if (up) { goal = tpos; return true; }
+    float dx = f.pos.x - tpos.x, dy = f.pos.y - tpos.y;
+    float l = std::sqrt(dx * dx + dy * dy);
+    if (l <= kHuntCloseNear + 0.5f) return false;
+    const float to = l > kHuntCloseDist ? kHuntCloseDist : kHuntCloseNear;
+    goal.x = tpos.x + dx / l * to;
+    goal.y = tpos.y + dy / l * to;
+    goal.z = f.pos.z;
+    return true;
+}
+// Issues the close-in move for tpos with the shared goal helper and the close-in bookkeeping. False = nothing to close.
+bool huntOrderCloseIn(Fighter& f, const KeroVec3& tpos) {
+    KeroVec3 goal{};
+    bool up = false;
+    if (!huntCloseGoal(f, tpos, goal, up)) return false;
+    huntOrderMove(f, goal, true, up);
+    f.huntBestAt = g_huntNow;
+    f.huntLastPos = f.pos;
+    f.huntStillAt = g_huntNow;
+    return true;
+}
+// Tracked rounds of the tracked gun, only while it is the weapon in hand. The host counts only the tracked gun's
+// shots and answers ped_ammo_get(ped, 0) OK only when a tracked gun is in hand; anything else in hand (sidearm, old
+// untracked gun) gives no round evidence and therefore the long window. Two ped_ammo_get at most per sample.
+// Returns the count (>= 0) when readable, else -1; inHand = the tracked gun was read as the weapon in hand.
+int huntTrackedRounds(const Fighter& f, bool& inHand) {
+    inHand = false;
+    if (!g_api || !f.ammoFinite || f.gunHash == 0 || !hasAmmoGet()) return -1;
+    int32_t t = 0;
+    if (g_api->ped_ammo_get(g_api->context, f.h, 0u, &t) != KEROSENE_OK) return -1;
+    int32_t r = -1;
+    if (g_api->ped_ammo_get(g_api->context, f.h, f.gunHash, &r) != KEROSENE_OK) return -1;
+    inHand = true;
+    return int(r);
+}
+int huntTargetHealth(bool ally, const KeroHandle& tgt) {
+    if (!g_api || !handleValid(tgt)) return -1;
+    if (!ally) {
+        for (const Fighter& o : g_fighters)  // war enemy Fighter: health from the existing polling snapshot
+            if (!o.allyAssist && sameHandle(o.h, tgt)) return (o.alive && !o.despawned && o.hp > 0.f) ? int(o.hp) : -1;
+    }
+    KeroPedInfoV1 pi{};  // ambient law target / ally law target: one ped_info
+    pi.size = sizeof pi;
+    if (g_api->ped_info(g_api->context, tgt, &pi) != KEROSENE_OK || !pi.alive) return -1;
+    return int(pi.health);
+}
+void huntIdleRestart(Fighter& f, const KeroVec3& tpos, int weak = 0) {
+    f.huntIdle = false;
+    f.huntIdleStart = g_huntNow;
+    f.huntIdleSampleAt = g_huntNow - kHuntIdleSampleS;  // first sample on the next visit: baseline at window start
+    f.huntIdlePos = f.pos;
+    f.huntIdleTgtPos = tpos;
+    f.huntIdleWeak = weak;
+    f.huntIdleTgtHp = -1;
+    f.huntIdleRounds = -1;
+    f.huntIdleTrack = false;
+}
+void huntIdleForgetTarget(Fighter& f) {  // target changed: per-target retries restart, the per-ped budget does not
+    f.huntIdle = false;
+    f.huntIdleStart = 0.0;
+    f.huntIdleSampleAt = 0.0;
+    f.huntIdleWeak = 0;
+    f.huntIdleTgtHp = -1;
+    f.huntIdleRounds = -1;
+    f.huntIdleTrack = false;
+    f.huntIdleTargetActs = 0;
+}
+// Called for a mode 1 hunter within fight distance whose ped_info says IN_COMBAT (and who is not on the old
+// 15 s/18 m standing path). Returns true when an idle action (close-in move or target switch) was issued.
+// Bounded per visit: one sample every kHuntIdleSampleS (never per visit, also while due and cooling), two
+// ped_ammo_get for a tracked ped, one ped_info for ambient/ally targets.
+bool huntIdleCheck(Fighter& f, bool ally, const KeroHandle& tgt, const KeroVec3& tpos) {
+    if (!handleValid(tgt)) return false;
+    if (f.huntIdleStart <= 0.0) huntIdleRestart(f, tpos);
+    // own displacement > 3 m: he is doing something, the window restarts (no API calls)
+    if (dist3(f.huntIdlePos, f.pos) > kHuntIdleMoved) { huntIdleRestart(f, tpos); return false; }
+    const bool canTrack = f.ammoFinite && f.gunHash != 0 && hasAmmoGet();
+    if (g_huntNow - f.huntIdleSampleAt >= kHuntIdleSampleS) {
+        f.huntIdleSampleAt = g_huntNow;
+        if (canTrack) {
+            bool inHand = false;
+            const int r = huntTrackedRounds(f, inHand);
+            if (r >= 0) {
+                if (f.huntIdleTrack && f.huntIdleRounds >= 0 && r < f.huntIdleRounds) {
+                    // strong: the tracked gun in hand fired during this window. Restart with the count just read as
+                    // the new baseline, so shots right after this sample are seen too.
+                    huntIdleRestart(f, tpos);
+                    f.huntIdleRounds = r;
+                    f.huntIdleTrack = true;
+                    return false;
+                }
+                f.huntIdleRounds = r;
+                f.huntIdleTrack = true;
+            } else {  // tracked gun not in hand (or unreadable): no round evidence, long window
+                f.huntIdleRounds = -1;
+                f.huntIdleTrack = false;
+            }
+        }
+        const int hp = huntTargetHealth(ally, tgt);
+        if (hp >= 0) {
+            if (f.huntIdleTgtHp < 0 || hp > f.huntIdleTgtHp) f.huntIdleTgtHp = hp;
+            else if (hp < f.huntIdleTgtHp) {  // weak: target health fell (someone else can do that too)
+                f.huntIdleTgtHp = hp;
+                if (f.huntIdleWeak < kHuntIdleWeakMax) {
+                    const int keepRounds = f.huntIdleRounds;
+                    const bool keepTrack = f.huntIdleTrack;
+                    huntIdleRestart(f, tpos, f.huntIdleWeak + 1);
+                    f.huntIdleTgtHp = hp;
+                    f.huntIdleRounds = keepRounds;
+                    f.huntIdleTrack = keepTrack;
+                    f.huntIdleSampleAt = g_huntNow;  // keep the 2 s sample spacing across a weak reset
+                    return false;
+                }
+            }
+        }
+    }
+    // Short window only while the tracked gun was read in hand; otherwise (no tracking, or another gun in hand) 12 s.
+    const double window = (f.huntIdleTrack && f.huntIdleRounds >= 0) ? kHuntIdleWindowS : kHuntIdleNoTrackS;
+    if (g_huntNow - f.huntIdleStart < window) return false;
+    // weak: the target moved away during the window (capped like the health drops)
+    if (dist3(f.huntIdleTgtPos, tpos) > kHuntIdleTgtMoved && f.huntIdleWeak < kHuntIdleWeakMax) {
+        const int keepRounds = f.huntIdleRounds;
+        const int keepHp = f.huntIdleTgtHp;
+        const bool keepTrack = f.huntIdleTrack;
+        huntIdleRestart(f, tpos, f.huntIdleWeak + 1);
+        f.huntIdleRounds = keepRounds;
+        f.huntIdleTgtHp = keepHp;
+        f.huntIdleTrack = keepTrack;
+        f.huntIdleSampleAt = g_huntNow;  // keep the 2 s sample spacing across a weak reset
+        return false;
+    }
+    if (!f.huntIdle) {  // newly flagged idle: one detection episode (not a distinct-ped count); other-floor tells
+        f.huntIdle = true;  // whether the diagnosis holds in game
+        ++g_huntIdleDetects;
+        if (std::fabs(tpos.z - f.pos.z) > kHuntIdleFloorDz) ++g_huntIdleUp;
+    }
+    if (g_huntNow < f.huntIdleCoolUntil) return false;  // cooling: keep sampling at 2 s spacing, no action
+    if (f.huntIdleActs < kHuntIdlePedMax) {  // full-rate budget
+        ++f.huntIdleActs;
+        f.huntIdleCoolUntil = g_huntNow + kHuntIdleCoolS;
+    } else {  // budget spent: slow retry for the rest of the hunt instead of stopping
+        f.huntIdleCoolUntil = g_huntNow + kHuntIdleBackoffS;
+    }
+    if (f.huntIdleTargetActs < kHuntIdleTargetMax && huntOrderCloseIn(f, tpos)) {
+        ++f.huntIdleTargetActs;
+        ++g_huntIdleCloseIns;
+        return true;
+    }
+    // close-in already failed on this target (or same floor and already within 5 m): take another reachable target,
+    // preferring a similar height
+    ++g_huntIdleSwitches;
+    f.huntAvoid = tgt;  // existing avoid window; only used when nothing else is known
+    f.huntAvoidUntil = g_huntNow + 16.0;
+    f.huntTarget = KeroHandle{};
+    f.huntMode = 0;
+    f.huntClose = false;
+    f.huntCloseUp = false;
+    f.huntIdleSwitch = true;
+    f.huntIdle = false;
+    f.huntIdleStart = 0.0;
+    f.huntIdleTargetActs = 0;
+    f.huntNextAt = g_huntNow + kHuntIdleSwitchDelayS;  // a short pace only: he was idle, nothing to let him shoot
+    return true;
+}
 void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int perLimit, const KeroVec3& pp) {
     const bool ally = side == HS_ALLY;
-    if (manhuntExcluded(f)) { if (f.huntMode != 0) manhuntResetFighter(f); return; }
+    if (manhuntExcluded(f)) { if (f.huntMode != 0) huntResetOrders(f); return; }  // order state only: the idle budget survives
     if (g_huntNow < f.huntNextAt) return;
     const float band = truceAreaRadius() + kHuntBandMargin;
     KeroVec3 tpos{};
@@ -15969,8 +16240,10 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
     }
     if (have) { g_huntLastEnemyPos[side] = tpos; g_huntLastEnemyAt[side] = g_huntNow; }
     if (!have) {
+        if (handleValid(f.huntTarget) || f.huntMode == 1 || f.huntMode == 2) huntIdleForgetTarget(f);
         f.huntTarget = KeroHandle{};
         f.huntClose = false;
+        f.huntCloseUp = false;
         if (f.huntMode == 1 || f.huntMode == 2) f.huntMode = 0;
         KeroHandle best{};
         KeroVec3 bpos{};
@@ -15986,8 +16259,12 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
             if (!handleValid(h)) return;
             if (g_huntNow < f.huntAvoidUntil && sameHandle(h, f.huntAvoid)) { avoided = h; avoidedPos = p; return; }
             const float d = dist3(f.pos, p);
+            // 0.5.13 idle-in-combat switch: prefer a target at a similar height (another floor is the usual cause)
+            const float cost = f.huntIdleSwitch
+                                   ? d + kHuntIdleSwitchBias * std::max(0.f, std::fabs(p.z - f.pos.z) - 3.f)
+                                   : d;
             if (d < overD) { overD = d; over = h; overPos = p; }
-            if (d < bestD && claims.get(h) < perLimit) { bestD = d; best = h; bpos = p; }
+            if (cost < bestD && claims.get(h) < perLimit) { bestD = cost; best = h; bpos = p; }
         };
         if (ally) {
             for (const AllyTarget& a : g_allyTargets) consider(a.h, a.pos);
@@ -16028,14 +16305,25 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
             f.huntStuck = 0;
             f.huntMode = 0;
             f.huntClose = false;
+            f.huntCloseUp = false;
             f.huntSearchStep = 0;
+            huntIdleForgetTarget(f);  // 0.5.13 idle-in-combat: target change restarts the per-target state
+            f.huntIdleSwitch = false;
         }
     }
     if (!have) { huntSearch(f, int(idx), side, pp); f.huntDist = -1.f; return; }
     const float d = dist3(f.pos, tpos);
     f.huntDist = d;
     bool near = (f.huntMode == 1) ? (d <= kHuntFightOut) : (d <= kHuntFightIn);  // hysteresis 35 / 55 m
-    if (f.huntMode == 2 && f.huntClose && dist3(f.pos, f.huntGoal) <= 6.f) { f.huntMode = 0; f.huntClose = false; near = d <= kHuntFightIn; }
+    // arrival: same floor within 6 m of the goal; another floor (stairs route) on the goal's floor within 6 m flat
+    if (f.huntMode == 2 && f.huntClose &&
+        (f.huntCloseUp ? (std::fabs(f.pos.z - f.huntGoal.z) <= 2.f && huntFlatDist(f.pos, f.huntGoal) <= 6.f)
+                       : dist3(f.pos, f.huntGoal) <= 6.f)) {
+        f.huntMode = 0;
+        f.huntClose = false;
+        f.huntCloseUp = false;
+        near = d <= kHuntFightIn;
+    }
     if (!near) {
         // progress: own displacement, target movement, or closing 3 m since the best sample
         if (dist3(f.huntLastPos, f.pos) > 3.f) { f.huntLastPos = f.pos; f.huntBestAt = g_huntNow; }
@@ -16069,7 +16357,9 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
         return;
     }
     // Within fight distance.
-    if (f.huntMode == 2 && f.huntClose && g_huntNow - f.huntOrderAt < 10.0) return;  // still closing the last metres
+    if (f.huntMode == 2 && f.huntClose &&
+        g_huntNow - f.huntOrderAt < (f.huntCloseUp ? kHuntCloseFloorCapS : kHuntCloseCapS))
+        return;  // still closing the last metres (longer cap for a stairs route to another floor)
     KeroPedInfoV1 pi{};
     pi.size = sizeof pi;
     const bool infoOk = g_api->ped_info(g_api->context, f.h, &pi) == KEROSENE_OK && pi.alive;
@@ -16080,31 +16370,38 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
         if (dist3(f.huntLastPos, f.pos) > 3.f) { f.huntLastPos = f.pos; f.huntStillAt = g_huntNow; }
         const bool standing = d > kHuntCloseDist + 6.f && g_huntNow - f.huntStillAt >= kHuntStandStillS;
         if (inCombat) f.huntBestAt = g_huntNow;
-        if (inCombat && !standing) return;  // never restart ped_fight on a fighter who is fighting
+        else { f.huntIdle = false; f.huntIdleStart = 0.0; }  // not in combat: the old no-fight path below owns him
+        if (inCombat && !standing) {
+            // 0.5.13 idle-in-combat: IN_COMBAT alone is not proof he fights (IS_PED_IN_COMBAT(ped, 0) can stay set
+            // while he stands there, e.g. target on another floor); a window without movement or fighting evidence
+            // first closes in, then switches target (see huntIdleCheck for the evidence and caps).
+            huntIdleCheck(f, ally, f.huntTarget, tpos);
+            return;
+        }
         if (standing || g_huntNow - f.huntBestAt >= kHuntCombatStallS) {
-            // no fight for 8 s, or standing still for 15 s (wall or distance): close to about 12 m first
-            float dx = f.pos.x - tpos.x, dy = f.pos.y - tpos.y;
-            float l = std::sqrt(dx * dx + dy * dy);
-            if (l < 0.5f) { dx = 1.f; dy = 0.f; l = 1.f; }
-            KeroVec3 cp{};
-            cp.x = tpos.x + dx / l * kHuntCloseDist;
-            cp.y = tpos.y + dy / l * kHuntCloseDist;
-            cp.z = f.pos.z;
-            huntOrderMove(f, cp, true);
+            // no fight for 8 s, or standing still for 15 s (wall or distance): close in first. Shared helper: the
+            // target's real position on another floor (stairs), the 12 m point when farther, 5 m short when closer.
+            if (huntOrderCloseIn(f, tpos)) return;
+            // same floor and already within 5 m: nothing to close, re-issue ped_fight in place on the next visit
+            f.huntMode = 0;
+            f.huntClose = false;
+            f.huntCloseUp = false;
             f.huntBestAt = g_huntNow;
-            f.huntLastPos = f.pos;
         }
         return;
     }
     if (g_api->ped_fight(g_api->context, f.h, f.huntTarget) == KEROSENE_OK) { ++g_huntOrders; ++g_huntFights; }
     f.huntMode = 1;
     f.huntClose = false;
+    f.huntCloseUp = false;
     f.huntOrderAt = g_huntNow;
     f.huntBestAt = g_huntNow;
     f.huntBestDist = d;
     f.huntTargetLast = tpos;
     f.huntLastPos = f.pos;
     f.huntStillAt = g_huntNow;
+    f.huntIdle = false;      // a fresh idle-in-combat window starts on the next IN_COMBAT visit
+    f.huntIdleStart = 0.0;
 }
 int huntLimit(int hunters, int targets) {
     return targets > 0 ? std::max(kHuntPerTargetMin, (hunters + targets - 1) / targets) : kHuntPerTargetMin;
@@ -16121,8 +16418,11 @@ void manhuntPass(double dt) {
     if (!warSrv) g_huntWarOn = false;
     if (allySrv && !g_huntAllyOn) {
         g_huntAllyOn = true;
-        const int now[5] = {g_huntOrders, g_huntMoves, g_huntFights, g_huntSearches, g_huntStuckTotal};
-        for (int i = 0; i < 5; ++i) g_huntAllyBase[i] = now[i];
+        // order counters plus the idle-in-combat counters (detected, other-floor, close-ins, switches): diffs for the
+        // ally summary, so an ally call ending never zeroes counters a running war hunt still reports
+        const int now[9] = {g_huntOrders,        g_huntMoves,       g_huntFights,   g_huntSearches, g_huntStuckTotal,
+                            g_huntIdleDetects,   g_huntIdleUp,      g_huntIdleCloseIns, g_huntIdleSwitches};
+        for (int i = 0; i < 9; ++i) g_huntAllyBase[i] = now[i];
         g_huntAllyTime = 0.0;
     }
     if (!allySrv) g_huntAllyOn = false;
@@ -16172,9 +16472,9 @@ void manhuntPass(double dt) {
             g_huntCursorWar = (idx + 1) % total;
             if (f.allyAssist) continue;
             const bool gang = gangSide(f);
-            if (!gang && !lawSide(f)) { if (f.huntMode != 0) manhuntResetFighter(f); continue; }
+            if (!gang && !lawSide(f)) { if (f.huntMode != 0) huntResetOrders(f); continue; }
             // only fighters who can act now use up one of the two visits
-            if (manhuntExcluded(f)) { if (f.huntMode != 0) manhuntResetFighter(f); continue; }
+            if (manhuntExcluded(f)) { if (f.huntMode != 0) huntResetOrders(f); continue; }
             if (g_huntNow < f.huntNextAt) continue;
             ++done;
             manhuntOne(f, idx, gang ? HS_GANG : HS_POLICE, claims, gang ? limGang : limPolice, KeroVec3{});
@@ -16200,23 +16500,29 @@ void manhuntPass(double dt) {
     }
     if (g_huntNow - g_huntLogAt >= 10.0) {
         g_huntLogAt = g_huntNow;
-        int moving = 0, fighting = 0, searching = 0, targets = 0, totalHunt = 0;
+        int moving = 0, fighting = 0, searching = 0, idleInCombat = 0, targets = 0, totalHunt = 0;
         float sumD = 0.f;
         int nD = 0;
         HuntClaims tset;
         for (const Fighter& f : g_fighters) {
-            if (f.huntMode == 0) continue;
+            if (f.huntMode == 0) {
+                if (f.huntIdle) ++idleInCombat;  // flagged idle just before a target switch (mode 0 now)
+                continue;
+            }
             ++totalHunt;
             if (f.huntMode == 1) ++fighting;
             else if (f.huntMode == 2) ++moving;
             else if (f.huntMode == 3) ++searching;
+            if (f.huntIdle) ++idleInCombat;
             if (f.huntDist >= 0.f) { sumD += f.huntDist; ++nD; }
             if (handleValid(f.huntTarget) && tset.get(f.huntTarget) == 0) { tset.add(f.huntTarget); ++targets; }
         }
+        g_huntIdlePeds = idleInCombat;
         logf(KEROSENE_LOG_INFO,
-             "manhunt: moving %d, fighting %d, searching %d, stuck so far %d, hunters %d, targets %d, avg dist %.0f m, orders %d",
+             "manhunt: moving %d, fighting %d, searching %d, stuck so far %d, hunters %d, targets %d, avg dist %.0f m, "
+             "orders %d, idle-in-combat %d flagged, detected %d (other-floor %d), close-ins %d, target switches %d",
              moving, fighting, searching, g_huntStuckTotal, totalHunt, targets, nD ? double(sumD / float(nD)) : -1.0,
-             g_huntOrders);
+             g_huntOrders, idleInCombat, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches);
     }
 }
 void buildMenus() {

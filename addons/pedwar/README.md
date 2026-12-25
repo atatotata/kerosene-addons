@@ -704,8 +704,24 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 - **Limits / cost**: work is sliced (at most 2 war hunters + 1 ally hunter per tick, round robin, one O(n) claim scan
   per tick while serving). Toggle off, truce end, war stop, ally end and shutdown clear hunt state and normal orders
   resume immediately.
+- **Idle in combat (0.5.13-dev, build-validated only, not verified in game)**: a Manhunt hunter (or ally) can hold
+  `IN_COMBAT` (`IS_PED_IN_COMBAT(ped, 0)`) and stand idle, e.g. target on another floor. A mode 1 hunter who moves
+  <= 3 m over a window while `IN_COMBAT` is set and shows no fighting evidence is flagged idle: he closes in once on
+  the target (another floor: the target's real position via stairs, 20 s cap; same floor: 12 m point when farther,
+  5 m short when closer - never farther than now, 10 s cap), then takes another reachable target, preferring a
+  similar height. Evidence: tracked rounds falling via `ped_ammo_get` while the tracked gun is in hand
+  (`ped_ammo_get(ped, 0)`, 8 s window) resets the window; target health falling and target moved > 5 m are weak
+  (2 resets per window); other guns or no tracking give a 12 s window and weak evidence only, so such a ped can
+  still be re-tasked. No shooting flag or line-of-sight call exists. Limits: 1 close-in per target, 4 actions per
+  ped per hunt 12 s apart then a 50 s slow retry, samples every 2 s per suspect in the existing hunter slice only,
+  existing exclusions and truce unchanged, state reset at war start/stop, truce clear, toggle off, ally call end and
+  target change. Cumulative counters are per war (cleared at war start, like the order counters), so a truce end or
+  ally end never wipes them; the war summary counts the whole war and an ally summary its own ally call. Log:
+  `idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W` in the 10 s line and the
+  war/ally summaries; `detected` counts flag episodes, not distinct peds (a ped flagged again after a close-in or
+  switch counts again). Not verified in game.
 - **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
-  avg dist D m, orders N`, and a summary line on war stop and ally end.
+  avg dist D m, orders N, idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)

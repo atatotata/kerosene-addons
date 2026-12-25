@@ -101,6 +101,14 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
+- **Manhunt peds idle in combat (0.5.13-dev, build-validated only, not verified in game)**: fighters and allies could
+  hold `IN_COMBAT` while standing idle under Manhunt (`huntBestAt` was reset on every `IN_COMBAT` tick). A mode 1
+  hunter who moves <= 3 m over a window with no fighting evidence is now flagged idle: close-in once per target
+  (other floor: the target's real position via stairs, 20 s cap; same floor: never farther than now, 10 s cap), then
+  another reachable target preferring a similar height. Tracked rounds falling while the tracked gun is in hand
+  (`ped_ammo_get`) reset the 8 s window; other guns or no tracking give 12 s and weak health/movement evidence only.
+  Limits: 4 actions per ped per hunt 12 s apart then a 50 s retry. The 10 s log line adds idle-in-combat flagged /
+  detected / other-floor, close-ins, switches. Not verified in game; build-validated only. No host, ABI or header changes.
 - **Police helicopter waves that never arrived (0.5.13-dev, build-validated only, not verified in game)**: after
   the first police helicopter the next model was `policebuzzard`, which is not in Kerosene's model catalogue, so the host
   refused it (rc 2). The model rotation only advances when an aircraft spawns, so every later police aircraft wave
