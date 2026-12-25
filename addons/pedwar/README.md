@@ -1246,7 +1246,8 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   that no more guns are given to that fighter - at most one bat attempt, logged once. No new episode is started
   while a recheck for that fighter is pending or was just posted (a launcher recheck chain is not restarted
   mid-flight). The budget (and the launcher re-equip count) resets only
-  when the periodic read confirms weapon 0 in hand with rounds again, never because a give answered OK. New
+  when the periodic read confirms weapon 0 in hand with rounds again, or when a different tracked gun is accepted,
+  never because a give answered OK. New
   spawns, a real Resupply and tier upgrades are not repairs and are neither blocked nor budgeted. The finite
   cap never re-sets an already tracked gun to the full budget (a holstered-then-drawn gun is not refilled), and
   a read-only armed verdict no longer wipes the remembered hash, so the next holster is not treated as a fresh

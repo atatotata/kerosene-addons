@@ -3092,18 +3092,20 @@ int resolveUnconfirmed(KeroHandle ped, int type, const char* why, uint32_t gunHa
 // hand" verdict queues the ~1 s re-verify instead of giving the bat at once. Returns a WPN_* code.
 int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why, bool deferAllowed, bool countSeen,
                        uint32_t* gunHashOut = nullptr, uint32_t gunHash = 0, unsigned epoch = 0,
-                       bool upgrade = false) {
+                       bool upgrade = false, int launcherRepairTries = 0) {
     const int st = workerWeaponState(ped, ammoRc, gunHash);
     if (st == WW_ARMED) return WPN_ARMED;
     if (st == WW_UNKNOWN) return WPN_UNKNOWN;
     if (st == WW_UNCONFIRMED) {
         // H1: wait out the short grace period first (the give may have landed, or the ped holstered the gun for
         // climbing/driving); the recheck re-equips the tracked gun once, then runs the carry-over repair.
-        if (deferAllowed && gunHash && hasGiveWeapon() && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade))
+        if (deferAllowed && gunHash && hasGiveWeapon() &&
+            deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade, launcherRepairTries))
             return WPN_RECHECK;
-        return resolveUnconfirmed(ped, type, why, gunHash, countSeen, gunHashOut, epoch, upgrade);
+        return resolveUnconfirmed(ped, type, why, gunHash, countSeen, gunHashOut, epoch, upgrade, launcherRepairTries);
     }
-    if (deferAllowed && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade)) return WPN_RECHECK;
+    if (deferAllowed && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade, launcherRepairTries))
+        return WPN_RECHECK;
     // 0.5.13 follow-up F4: a repair fallback never draws a launcher, whatever the remembered hash (unknown 0 too).
     return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, -1, false);  // repair: never draws a launcher
 }
@@ -4222,9 +4224,12 @@ void armJob(void* user) {
                                 gaveRan = true;
                                 w = armHeavyGive(it.h, it.type, "heavy give", &gh);
                             }
-                        } else w = ensureWorkerWeapon(it.h, it.type, rc, "arm set", true, true, &gh, it.gunHash, itemEpoch);
+                        } else
+                            w = ensureWorkerWeapon(it.h, it.type, rc, "arm set", true, true, &gh, it.gunHash, itemEpoch,
+                                                   false, it.launcherRepairTries);
                     } else {
-                        w = ensureWorkerWeapon(it.h, it.type, ammoRc, "arm set", true, true, &gh, it.gunHash, itemEpoch);
+                        w = ensureWorkerWeapon(it.h, it.type, ammoRc, "arm set", true, true, &gh, it.gunHash, itemEpoch,
+                                               false, it.launcherRepairTries);
                     }
                     const bool hashGiven = gaveRan && (w == WPN_ARMED || w == WPN_MELEE || w == WPN_UNARMED);
                     postAmmoResult(it.h, ARM_AMMO_ONLY, rc, w, gh, 0, itemEpoch, hashGiven, 0, false, it.seq, nullptr,
