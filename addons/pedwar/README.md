@@ -70,9 +70,13 @@ and safety caps are all menu settings and are saved between sessions.
 - **Combination fixes (0.5.13-dev)** - Escalation off + Finite Ammo arms a Heavy-equivalent give loadout
   instead of falling to T0/bat; Aircraft and anti-air only run when the war's Max tier is 3+ (silent below,
   one war-start log); Police truce reserves ped slots for its police; Wanted backup works in any formation
-  with a partner and does not adopt in Target role; tier upgrades do not refill finite ammo or re-arm walkers.
+  with a partner and does not adopt in Target role (unless the wanted alliance is active: then every partner gang
+  helps against wanted cops in Target and Join faction A too); tier upgrades swap a fighter to the new tier gun with a fresh finite budget (see [Escalation](#escalation)).
 - **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
-  engage it (an Escalation toggle, on by default).
+  engage it (an Escalation toggle, on by default). Gunners keep their slot while alive and are ordered at the
+  aircraft only while the launcher is in hand (up to 3 re-equip tries, then the role ends and the fighter returns to
+  normal orders). A launcher fighter with no aircraft or vehicle target still fights normal targets and may fire
+  the launcher at people on foot. They follow the truce rule (no shooting partner aircraft during a police truce).
 - **Finite ammo (0.5.5)** - every armed fighter can be given a limited ammo budget (60, 120, 240 or 480 rounds) and
   switches to melee, retreat or resupply at the anchor when empty. See [Finite ammo](#finite-ammo).
 - **Female-only and male-only factions (0.5.5)** - each faction slot can be restricted to female or male models.
@@ -80,6 +84,19 @@ and safety caps are all menu settings and are saved between sessions.
   gangs hold fire while a share of each gang keeps fighting. See [Police truce](#police-truce).
 - **Moving war (0.5.7-dev, off by default)** - in Follow-player mode, driving fast makes rival cars and crews clash
   on the road ahead while foot, car and transport waves pause. See [Moving war](#moving-war).
+- **Indoors (0.5.13-dev, needs a Kerosene host with World API fork minor 20; unverified in game)** - when you are
+  under a roof, a ped war's foot spawns ask the host for indoor floor points: your floor in the building, then points
+  nearer you with the clear distance relaxed from `avoid_player` to 5 m and then 3 m, then, for wars only, confirmed
+  street-level points outside within 60 m. This path is used by faction, formation and faction-count choices, radius
+  from smallest to largest, Follow and moving wars, waves, relocate passes, animals and reserve, and `Spawn near
+  cover` is scored on the indoor candidates too. A small room fits fewer fighters: when 24 do not fit, fewer are
+  placed in that batch and later waves or relocate passes top up when there is room (no stacking, no endless retry).
+  `Call local allies` asks the host not to use the street fallback (`KEROSENE_SPAWN_NO_STREET_FALLBACK`), so allies
+  are placed on your floor or the host answers `KEROSENE_NOT_FOUND`. One such answer does not end the call any more:
+  the remaining planned stages and the bounded retries still run, and the call ends with "no safe spawn point" (no
+  cooldown) only when every stage and retry is used up with zero allies. Car waves, boats
+  and aircraft crews are not indoor spawns: cars keep to roads and vehicle nodes, boats to water and aircraft to air
+  spawns. On an older host the flag is ignored and things work as before.
 - **Wanted backup and vehicle busters (0.5.8-dev, off by default; any partner since 0.5.13-dev)** - in any war with at least one partner faction, police that come for
   you while wanted are adopted as backup targets; your partner gangs turn launchers on their cars. See
   [Wanted backup](#wanted-backup).
@@ -96,7 +113,11 @@ and safety caps are all menu settings and are saved between sessions.
   truce police, and do not fight the truce police; holdouts are rolled only for partner fighters, and holdouts of
   allied same-camp gangs stay neutral to each other. While the truce is armed, ambient law peds are not recruited
   into a law faction; they are left for the truce. See [Police truce](#police-truce).
-- **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
+- **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down. Since 0.5.13-dev a
+  **wanted alliance** is core behaviour (always on, no toggle): while the player has any wanted state (white/hollow/flashing
+  wanted stars, law wanted score, solid/hollow red heat stars), every gang faction in the war and its holdout side is the
+  player's companion and no gang order targets the player, in every role - **Target and Join faction A included**. Law
+  factions, truce police, wanted cops and animals keep their normal relation. See [Wanted backup](#wanted-backup).
 - **Configurable world-ped cap (0.5.11-dev)** - Ped War reads the host's active per-addon ped cap through the
   World API 1.9 `world_ped_limit` getter (Kerosene's `Settings > Advanced > Addon Settings > Limits > Max World
   Peds`, default 48, range 8..512) on every call. **Max total peds** now ranges 8..512 (default 40 unchanged);
@@ -104,8 +125,8 @@ and safety caps are all menu settings and are saved between sessions.
   changes, and raising the host setting raises the limit. Older hosts without the getter fall back to 48.
 - **All-star wanted backup and gendered crews (0.5.12-dev)** - Wanted backup now triggers on every wanted/heat
   star state (hollow white wanted stars, solid red and hollow red heat stars, and the law's wanted score) through
-  World API 1.11 `wanted_state_get()`, called only while the backup is armed for the war, falling back to
-  `wanted_get()` on older hosts; and vehicle, aircraft and
+  World API 1.11 `wanted_state_get()`, read every war since 0.5.13-dev (the wanted alliance uses the same trigger);
+  earlier builds called it only while the backup was armed, and older hosts fall back to `wanted_get()`; and vehicle, aircraft and
   boat crews follow the Faction gender setting (Female only / Male only) through World API 1.12
   `spawn_*_crew_model`. See [Wanted backup](#wanted-backup).
 - **Lower idle polling cost (0.5.12-dev)** - behavior-preserving performance pass: fighters in combat, pursuing,
@@ -115,6 +136,7 @@ and safety caps are all menu settings and are saved between sessions.
   snapshot per tick, and the transport-places worker rescan is throttled to 10 s and only runs while a
   place-using transport kind (plane, drop, train, boat) is enabled. Spawning, relations, truce/recruit logic,
   waves and menus are unchanged; not verified in-game.
+- **Lower tick cost (0.5.13-dev, build-validated only, not verified in game)** - polls, scans, aircraft reads, new-fighter setup and retarget orders are spread over ticks under one shared `ped_info` budget of 24/tick (per-pass caps: poll 6, aircraft watch 2 + crew 1, truce 6, wanted 5, recruit 2; holds and the accuracy sweep take the last 2). Caps are maxima taken from what is left in call order, not reserves: aircraft reads and the 0.5 s priority / 2 s idle poll targets (6 reads/tick = 180/s at 30 fps, 120/s at 20 fps) hold only for modest counts; above that the due queue is served oldest first (70 priority + 10 idle at 20 fps: about 0.6 s) and nobody is skipped. Allies are polled every 0.5 s war or not. Scans take handles once, continue through ordinary Follow-mode movement (abandon only on a jump past 80 m or 3/4 of the scan radius) and decide only on a complete scan; wanted also drops on episode close or a player teleport. New fighters configure 2/tick (1-6 ticks for a 3-fighter wave, ceil(N/2) generally); retarget issues 8/tick and the 3 s restart waits for a running pass (role, alliance and relation changes restart at once; war stop clears it). A `warperf` line every 10 s of war time logs tick averages/worst, section averages, `ped_info` calls per tick and live counts; the slow-tick line stays. No host, ABI or header change; unverified in game, no FPS or crash-fix claim.
 - **Merged 0.5.13-dev** - combines all of the above: the 0.5.12-dev wanted/heat state gating, gendered
   crew-model fallback, snapshot gender, no-weapon melee fallback and arm verification, together with the
   0.5.12-dev staggered fighter polling, shared nearby snapshot and transport throttle. Built against the merged
@@ -201,7 +223,17 @@ There is no installer, no admin rights and no internet requirement. See
 To upgrade, replace `PedWar.asi` (and Kerosene too if the release notes ask for
 a newer World API). To uninstall, close the game and delete `PedWar.asi`; delete
 `Kerosene.asi` and `Kerosene\` only if you also want the bundled Kerosene gone.
-Saved settings live in Kerosene's `values.ini` and can be removed by hand.
+Saved settings live in Kerosene's `values.ini` and can be removed by hand. Upgrading to 0.5.13-dev needs no
+change to `values.ini`: page titles and row labels are unchanged, `Clean up now` and `World ped cap` are not saved
+rows, and the saved rows that moved to another page (Factions to War Zone: Moving war, Skirmish spacing, Skirmish
+lead; Factions to Combat: Combat style, Spawn near cover; Factions to Reinforcements: Ambient recruits, Recruit
+radius; Factions to Police: Police truce, Police needed, Truce holdouts, Truce area, Wanted backup, Backup
+radius, Vehicle busters; Safety to Reinforcements: Max total peds) keep their old key. Each moved row shows a
+visible row on its new page and a hidden legacy row on its old page (hidden `item_set_visible`, or the hidden
+`Ped War: Safety` page); the hidden row owns the old `<page title>/<label>` key and the visible row mirrors it, so
+the old value is read on the first start after the update and a change in the menu is written back under the old
+key. One key holds each setting, so a new value can never be replaced by an old one. With Kerosene's
+`Save Addon Values` setting off, nothing is saved or loaded, as before.
 
 ## Build from source
 
@@ -265,119 +297,176 @@ and `LICENSE`. Pass `-KeroseneDir <built Kerosene checkout>` to also write
 
 ## Menu
 
-All numbers, toggles and lists are stored with `item_set_saved` (Kerosene `values.ini`).
+All numbers, toggles and lists are stored with `item_set_saved` (Kerosene `values.ini`) under
+`<page title>/<label>`. Page titles and row labels are unchanged from 0.5.12, and every row that moved to another
+page in 0.5.13-dev keeps its old saved key through a hidden legacy row on its old page (see
+[Upgrade and uninstall](#upgrade-and-uninstall)); existing `values.ini` files carry over untouched.
+
+The root page holds the three actions, the two most-used settings, then one link per page in the order a war is
+usually set up. Page titles (in brackets) are the internal keys kept for `values.ini`.
 
 ```
 Addons > Ped War
   Start War / Stop War                 (action; label follows the war state)
   Status                               (live: alive, deaths, elapsed, sides)
+  Clean up now                         (action; despawn everything this addon owns)
+  ---- Quick settings ----
   Intensity                            Skirmish 4 v 4 | Brawl 8 v 8 | Warzone 12 v 12 (default Brawl)
   Zone radius                          50-300 m (default 120)
-  War Zone >
-    Mode                               Fixed at start | Follow player
-    End condition                      Timer | Last standing | Endless
-    Duration                           60-600 s (default 180)
-  Factions >
-    Formation                          Gangs | Gangs vs Police | Random
-    Factions                           2-4
-    Use locals                         ambient local models instead of gang members; each faction gets
-                                       its own subset (default off)
-    Include animals                    extra hostile animal pack (default off)
-    All factions                       Mixed | Female only | Male only; sets all four faction slots;
-                                       Mixed leaves each per-faction slot as-is below (default Mixed)
-    Faction 1 gender                   slot 1: who fights for faction 1, on foot and in vehicle,
-                                       aircraft and boat crews (see All factions)
-    Faction 2 gender                   slot 2: likewise
-    Faction 3 gender                   slot 3: likewise
-    Faction 4 gender                   slot 4: likewise
-    Combat style                       Assault | Stand | Cover
-    Spawn near cover                   prefer spots shielded from the nearest enemy;
-                                       may be slightly slower (default off; needs a
-                                       newer Kerosene, else an info row says so)
-    Police truce                       every formation: enough ambient police in the
-                                       zone make the partner gangs hold fire against each other while a share of
-                                       each keeps fighting; a law faction counts as
-                                       police, partners still fight it; reserves ped slots
-                                       (default off; takes effect next war;
-                                       see "Police truce")
-    Police needed                      1 police | 2 police | 4 police | 6 police | 8 police ambient
-                                       police in the zone to trigger (default 4; takes
-                                       effect next war)
-    Truce holdouts                     0% | 10% | 25% | 40% of each gang keeps fighting
-                                       during a truce (default 25%; takes effect next war)
-    Moving war                         follow mode only: while you drive, rival cars and
-                                       crews clash on the road ahead; foot, car and
-                                       transport waves pause while rolling (default off;
-                                       takes effect next war; see "Moving war")
-    Skirmish spacing                   15 s | 20 s | 30 s (or spacing x 9 m driven) between
-                                       rolling skirmishes (default 20 s; takes effect next war)
-    Skirmish lead                      140 m | 180 m | 220 m ahead of your vehicle
-                                       (default 180 m; takes effect next war)
-    Wanted backup                      any formation with a partner (Watching/Join A/Target)
-                                       police become backup targets for your partner
-                                       gangs (default off; takes effect next war; see
-                                       "Wanted backup")
-    Backup radius                      150 m | 200 m | 250 m around the player for
-                                       adopting police and partner orders (default 200 m;
-                                       takes effect next war)
-    Vehicle busters                    0% | 25% | 50% of partner gang fighters carry a
-                                       launcher for police cars (default 25%; takes
-                                       effect next war)
-  Combat >
-    Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
-    Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
-    Pursuit                            Squad | Individual (default Squad)
-    Finite Ammo                        every armed fighter runs out of ammo (default off; needs
-                                       Kerosene with ped_ammo_set, else an info row says so;
-                                       takes effect next war)
-    Ammo per Fighter                   60 rounds | 120 rounds | 240 rounds | 480 rounds (default 120;
-                                       takes effect next war)
-    When Empty                         Melee | Retreat | Resupply at anchor (default Melee;
-                                       takes effect next war)
-  Escalation >
-    Escalation                         raise weapons and vehicles over time (default off)
-    Step every                         minutes per tier, 1-10 (default 2)
-    Max tier                           highest tier reached, 1-4 (default 4); aircraft
-                                       needs 3 or more, below that anti-air is inert
-    Start tier                         tier the war starts at, 0-2 (default 0)
-    Upgrade existing fighters          re-arm living fighters when the tier rises; with
-                                       Finite Ammo a fighter whose tracked gun is still
-                                       tracked keeps that old gun (holstered or not) and
-                                       is not counted as upgraded (default on)
-    Aircraft                           send an air wave once the war reaches tier 3 (needs
-                                       Escalation and Max tier 3+; default off; needs
-                                       the air World API)
-    Max aircraft                       1-2 alive at once (default 1)
-    Aircraft behaviour                 Circle & shoot | Land & rappel (default Circle & shoot)
-  Reinforcements >
-    Foot waves                         on/off (default off)
-    Wave interval                      20-120 s
-    Peds per wave                      1-8
-    Max alive                          same limit the waves respect (default 32, cap 40)
-    Car waves                          on/off (default off; needs the vehicle World API)
-    Car interval                       30-180 s (default 60)
-    Cars per wave                      1-3 (default 1)
-    Crew per car                       2-4 (default 2)
-    Max cars alive                     stop sending at this many; hard cap 12 (default 3)
-    Police cars                        one car per wave is law with police crew (default off)
-    Transport >
-      Boats                            boat crew landed at the nearest shore (default off)
-      Parachute drops                  plane crew dropped over the faction (default off)
-      Plane landings                   plane lands at an airport and unloads (default off)
-      Trains (experimental)            train crew at a station; crash risk (default off)
-      Choose transport by area         Auto | Cars only | Mixed (default Auto)
-      Limits                           info row; each missing API toggle shows "Needs newer Kerosene"
-  You >
-    Role                               Watching | Join faction A | Target (default Watching)
-    Keep wanted down                   on/off (default on); paused while Wanted backup
-                                       is armed for the war
-    Faction blips                      on/off (default off)
-  Safety >
-    Clean up now                       despawn everything this addon owns
-    Max total peds                     cap on peds owned at once (default 40, range 8-512)
-    World ped cap                      info row: effective cap = min(Max total peds, host
-                                       Max World Peds, default 48, range 8-512)
+  ---- Pages ----
+  War Zone >                           Zone mode, end condition, timer and moving war
+  Factions >                           Who fights, how many and their models
+  Combat >                             Combat style, pursuit and finite ammo
+  Reinforcements >                     Waves, recruits, transport and ped limits
+  Escalation & aircraft >              Timed weapon and vehicle tiers, aircraft and anti-air
+  Police >                             Police truce and wanted backup
+  Ally assist >                        Call local NPCs to fight surrounding law enforcement
+  You & display >                      Your role in the war and map blips
+
+  War Zone >                         (Ped War: War Zone)
+    Mode                             Fixed at start | Follow player (ABI 1.16: Fixed at start takes the zone
+                                     centre X/Y from freecam_pos while a Spooner Mode / Detached Freecam /
+                                     Ghost Observer camera is active - expected, unverified in game - keeping
+                                     the player Z, else the player position; Follow player is unchanged)
+    End condition                    Timer | Last standing | Endless (default Timer)
+    Duration                         60-600 s (default 180; used when End condition is Timer)
+    ---- Moving war ----
+    Moving war                       follow mode only: while you drive, rival cars and crews clash on the road
+                                     ahead; foot, car and transport waves pause while rolling (default off;
+                                     takes effect next war; see "Moving war")
+    Skirmish spacing                 15 s | 20 s | 30 s (or spacing x 9 m driven) between rolling skirmishes
+                                     (default 20 s; takes effect next war)
+    Skirmish lead                    140 m | 180 m | 220 m ahead of your vehicle (default 180 m; takes effect
+                                     next war)
+
+  Factions >                         (Ped War: Factions)
+    Formation                        Gangs | Gangs vs Police | Random (default Gangs)
+    Factions                         2-4 (default 2)
+    ---- Genders ----
+    All factions                     Mixed | Female only | Male only; sets all four faction slots; Mixed leaves
+                                     each per-faction slot as-is below (default Mixed)
+    Faction 1 gender                 slot 1: who fights for faction 1, on foot and in vehicle, aircraft and boat
+                                     crews (see All factions)
+    Faction 2 gender                 slot 2: likewise
+    Faction 3 gender                 slot 3: likewise
+    Faction 4 gender                 slot 4: likewise
+    ---- Models ----
+    Use locals                       ambient local models instead of gang members; each faction gets its own
+                                     subset (default off)
+    Include animals                  extra hostile animal pack (default off)
+
+  Combat >                           (Ped War: Combat)
+    Combat style                     Assault | Stand | Cover (default Assault)
+    Spawn near cover                 prefer spots shielded from the nearest enemy; may be slightly slower
+                                     (default off; needs a newer Kerosene, else an info row says so)
+    ---- Pursuit ----
+    Pursue enemies                   move out-of-range or idle fighters toward the enemy (default off)
+    Engage range                     stop chasing and fight inside this distance, 20-120 m (default 35)
+    Pursuit                          Squad | Individual (default Squad)
+    ---- Ammo ----
+    Finite Ammo                      every armed fighter runs out of ammo (default off; needs Kerosene with
+                                     ped_ammo_set, else an info row says so; takes effect next war)
+    Ammo per Fighter                 60 rounds | 120 rounds | 240 rounds | 480 rounds (default 120; takes
+                                     effect next war)
+    When Empty                       Melee | Retreat | Resupply at anchor (default Melee; takes effect next
+                                     war)
+
+  Escalation & aircraft >            (Ped War: Escalation)
+    ---- Tiers ----
+    Escalation                       raise weapons and vehicles over time (default off)
+    Step every                       minutes per tier, 1-10 (default 2)
+    Max tier                         highest tier reached, 1-4 (default 4); aircraft needs 3 or more, below
+                                     that anti-air is inert
+    Start tier                       tier the war starts at, 0-2 (default 0)
+    Upgrade existing fighters        re-arm living fighters when the tier rises; with Finite Ammo each gets the
+                                     new tier gun and a fresh finite budget (details under Escalation in README)
+                                     (default on)
+    ---- Aircraft ----
+    Aircraft                         send an air wave once the war reaches tier 3 (needs Escalation and Max
+                                     tier 3+; default off; needs the air World API)
+    Max aircraft                     1-2 alive at once (default 1)
+    Aircraft behaviour               Circle & shoot | Land & rappel (default Circle & shoot)
+    Anti-air (gangs)                 gang factions put rocket gunners on incoming aircraft while Escalation
+                                     is on and Max tier is 3 or more (default on)
+
+  Reinforcements >                   (Ped War: Reinforcements)
+    ---- Foot waves ----
+    Foot waves                       on/off (default off)
+    Wave interval                    20-120 s (default 45)
+    Peds per wave                    1-8 (default 4)
+    Max alive                        same limit the waves respect (default 32, cap 40)
+    ---- Car waves ----
+    Car waves                        on/off (default off; needs the vehicle World API)
+    Car interval                     30-180 s (default 60)
+    Cars per wave                    1-3 (default 1)
+    Crew per car                     2-4 (default 2)
+    Max cars alive                   stop sending at this many; hard cap 12 (default 3)
+    Police cars                      one car per wave is law with police crew (default off)
+    ---- Recruits ----
+    Ambient recruits                 adopt nearby gang and law peds into the war; 0 turns it off (default 12,
+                                     range 0-24)
+    Recruit radius                   how far around the zone recruits are taken, 50-300 m (default follows the
+                                     zone radius)
+    ---- Transport ----
+    Transport >                      Boats, parachute drops, plane landings and trains
+    ---- Population limits ----
+    Max total peds                   cap on peds owned at once (default 40, range 8-512)
+    World ped cap                    info row: effective cap = min(Max total peds, host Max World Peds,
+                                     default 48, range 8-512)
+
+    Transport >                      (Ped War: Transport)
+      Boats                          boat crew landed at the nearest shore (default off)
+      Parachute drops                plane crew dropped over the faction (default off)
+      Plane landings                 plane lands at an airport and unloads (default off)
+      Choose transport by area       Auto | Cars only | Mixed (default Auto)
+      Trains (disabled: unsafe)      info row: trains are disabled, the game native is unsafe in this build
+      Limits                         info row; each missing API toggle shows "Needs newer Kerosene"
+
+  Police >                           (Ped War: Police; new page in 0.5.13-dev)
+    ---- Police truce ----
+    Police truce                     every formation: enough ambient police in the area make the partner gangs
+                                     hold fire against each other while a share of each keeps fighting; a law
+                                     faction counts as police, partners still fight it; reserves ped slots
+                                     (default off; takes effect next war; see "Police truce")
+    Police needed                    1 police | 2 police | 4 police | 6 police | 8 police ambient police in
+                                     the area to trigger (default 4; takes effect next war)
+    Truce holdouts                   0% | 10% | 25% | 40% of each gang keeps fighting during a truce (default
+                                     25%; takes effect next war)
+    Manhunt                          fighters run at their enemies during a truce and in Ally assist (default off)
+    Truce area                       Warzone only | 100 m | 200 m | 300 m around the zone centre where police
+                                     count for the truce and truce police are kept; never smaller than the
+                                     war zone (default 200 m; takes effect next war; needs World API 1.13 for
+                                     areas beyond your own nearby list, otherwise best effort from it)
+    ---- Wanted backup ----
+    Wanted backup                    any formation with a partner (Watching/Join A/Target) police become
+                                     backup targets for your partner gangs (default off; takes effect next
+                                     war; see "Wanted backup")
+    Backup radius                    150 m | 200 m | 250 m around the player for adopting police and partner
+                                     orders (default 200 m; takes effect next war)
+    Vehicle busters                  0% | 25% | 50% of partner gang fighters carry a launcher for police cars
+                                     (default 25%; takes effect next war)
+
+  Ally assist >                      (Ped War: Ally assist)
+    Call local allies                (action) spawn the local ally group around you; same as the hotkey
+    Stop ally assist                 (action) end the encounter now and clean up the allies
+    ---- Settings ----
+    Ally assist                      on/off (default off; see "Ally assist")
+    Auto-offer                       on/off (default off); corner note when ambient law keeps you surrounded
+    Ally number                      3 allies | 5 allies | 7 allies | 10 allies | 15 allies | 20 allies (default 5
+                                     allies; staged in small groups, large calls unverified in game)
+    Keep allies in the search circle on/off (default off; needs Kerosene ABI 1.18 heat_area_get; spawning
+                                     only; circle reading is a hypothesis, unverified in game)
+
+  You & display >                    (Ped War: You)
+    Role                             Watching | Join faction A | Target (default Watching)
+    Keep wanted down                 on/off (default on); paused while Wanted backup is armed for the war
+    Faction blips                    on/off (default off)
 ```
+
+The old `Ped War: Safety` page is hidden and empty on screen; its title is kept only for the hidden legacy row
+that still owns the saved key `Ped War: Safety/Max total peds`. Rows moved from `Ped War: Factions` leave the same
+kind of hidden legacy row there under their old label; nothing extra is shown on either page.
+
 
 ## How it fights
 
@@ -390,8 +479,16 @@ Addons > Ped War
   200 m zone. Each ped's query centre is pre-jittered by a golden-angle offset of 3-8 m, and the query carries a
   unique `seed` from a monotonic query serial that never resets between wars, plus `min_separation` 2.0 and
   `avoid_player` 8.0 when the Kerosene header provides those fields. `q.size` is always `sizeof q`, so an older
-  Kerosene simply sees the short struct. In Follow mode each deployment batch re-centres its anchors on the current
-  zone, and the batch line reports the real spawn centroid (distance from the zone and offset from the anchor), so
+  Kerosene simply sees the short struct. 0.5.13 spawn balance: each faction also has two alternative anchors on its
+  own sector angle, pulled toward the zone centre (`max(8 m, 0.20 x radius)` and `max(4 m, 0.10 x radius)`, never
+  farther out than its normal anchor). When a spawn query answers `KEROSENE_NOT_FOUND`, deployment moves to the next
+  alternative after 2 consecutive no-safe answers at its current anchor, while a reinforcement or relocate wave
+  moves to the next alternative after each single no-safe answer (so its 3-answer stop covers all three anchors);
+  a wave's anchor-switch retry does not use up one of its ped slots. The same query flags and host safety check are
+  used and the farthest query centre stays inside `0.7 x radius` of the zone centre. An alternative anchor is only a
+  better place to ask: the host still decides what is safe; near the zone centre the alternatives of different
+  sides can be about 10 m apart, so their spawn rings may overlap there. Deployment anchors are fixed
+  when the deployment starts, also in Follow mode; waves use the zone position at the time they are sent. The batch line reports the real spawn centroid (distance from the zone and offset from the anchor), so
   a batch can be checked to be centred on its own anchor. After every spawn the addon reads the real `ped_info`
   position and keeps the war's spawn list: a result within 1.5 m of another *living* ped logs
   `pedwar: stacked spawn N` (counted) even if the engine did not separate it. A dead ped's old point stops counting,
@@ -417,11 +514,18 @@ Addons > Ped War
   `HATE`; in Gangs vs Police the police camp is `HATE` to every gang and the gangs are `NEUTRAL` to each other.
   Game-owned groups are never touched.
 - When available, `player_side_relation` sets each faction's relation to the player both ways: Watching =
-  `RESPECT`, Target = `HATE`, Join faction A = A `RESPECT`, the rest `HATE`. It is reset to `NEUTRAL` on
-  Stop War, cleanup and addon shutdown. Without that call the target-selection fallback below applies.
+  `RESPECT`, Target = `HATE`, Join faction A = A `RESPECT`, the rest `HATE`. While the **wanted alliance** is active
+  (0.5.13-dev, always on: any wanted star, law score or red heat star on the player) every gang faction and its holdout
+  side is `COMPANION` to the player in every role, Target and Join faction A included; law factions, truce police,
+  wanted cops and animals keep the role relation. The relations are re-applied once a second while a war runs, on
+  role changes, at once when the wanted alliance starts or ends, and when the player ped changes (respawn, character
+  swap, model change). It is reset to `NEUTRAL` on Stop War, cleanup and addon shutdown. Without that call the
+  target-selection fallback below applies.
 - Humans get the Heavy weapon loadout and Assault (chase) combat by default: advance, chase on foot, never
   flee. The nearest enemy is refreshed every 3 s. Stand and Cover map to `KEROSENE_COMBAT_STAND` and
   `KEROSENE_COMBAT_COVER_HOLD`. Per-ped accuracy is randomised: 60-75 for Assault and Cover, 45-55 for Stand.
+  At escalation tier 4 gang-type factions get higher accuracy instead (75-88 Assault/Cover, 60-70 Stand; see
+  [Escalation](#escalation) and the note there: more accurate gangs are more dangerous to the player when hostile).
 - Animals use `ped_go_to` toward the prey and `ped_fight` inside 6 m. Flee is never used.
 - Stalemate push: if 15 s pass without a death and total HP drops less than 5% over that window, half of each
   faction is sent 60% of the way toward the nearest enemy faction's centroid and then told to fight; pushes are
@@ -455,16 +559,58 @@ Addons > Ped War
   (`0x1FEF3CBD`, the Hauners H-AT Kerosene's Heavy set uses, then `0xBC1A27DB`; the old
   `0x86F4CC1D`/`0xFFE8A461` hashes are not giveable to peds in this build). Any hash that
   fails three gives is blacklisted and skipped, and gunners fall back to `ped_arm_set` Heavy
-  without retrying. The crew is re-targeted on the pilot/vehicle every 3 s, and only
-  re-picked, re-armed and logged when the set of gunners actually changes. Gunners are
-  unassigned when the aircraft leaves the 300-400 m window (logged once as
-  `air N left the AA range`) and re-assigned only when it is back inside 300 m. Released, dead
-  and erased fighters are dropped from the crew before every re-task, dead gunners are
-  replaced, roles are cleared on a switch, and the pilot is re-read from the aircraft.
-  `updateAircraft` logs one `air N lost` line per aircraft: `lost (shot down)` when AA gunners
-  were assigned and it was destroyed, `lost (destroyed)` otherwise; low-altitude removals are
-  logged separately. Only destroyed aircraft (or dead pilots) count as downed, not ones that
-  fly out of range.
+  without retrying. Only hostile aircraft count: hostility uses the truce/holdout-aware
+  `areEnemiesEx`, so a truce that starts mid-engagement makes partner gangs drop each other's
+  aircraft on the next 3 s pass (truce police traffic stays a valid target). **Stable crew
+  (0.5.13-dev):** valid living gunners keep their slot; only empty slots (dead, released, gone
+  or no longer holding a launcher role) are filled with the nearest eligible fighter that is
+  not already a gunner, and only newly added gunners get an arm job. A re-picked gunner keeps a
+  launcher he already has tracked: `aaArmJob` reads `ped_ammo_get(ped, launcherHash)` first
+  and never sets the budget again on an already tracked launcher (no fresh rounds from
+  re-assignment). The launcher is tracked by its explicit hash (`ped_ammo_set(ped, hash, ...)`)
+  and the hash is reported back to `Fighter.gunHash` / `Fighter.launcherHash`; the old
+  weapon-0 set, which was skipped whenever the give had not put the launcher in hand yet, is
+  gone. **Engaging:** every 3 s each gunner is ordered `ped_fight` onto the live pilot's ped
+  handle (the pilot is re-read from the aircraft; the old vehicle-handle fallback always
+  answered `KEROSENE_BAD_HANDLE` because `ped_fight` takes a taskable ped only; the pilot target is only a ped
+  that belongs to that aircraft's own `crew[]`). The order is only issued while the tracked launcher is the weapon
+  in hand: with finite ammo the tracker must hold the launcher hash (`ped_ammo_get(ped, launcherHash) == OK`) and
+  the weapon in hand must be that tracked gun (`ped_ammo_get(ped, 0) == OK`) - the weapon-0 read alone also answers
+  OK for a tracked rifle, so it is never trusted by itself. If another weapon is in hand the gunner is not ordered
+  to fight that pass and a worker re-equip (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) puts the tracked
+  launcher back in hand with no refill. Re-equips are bounded: at most 3 attempts per role assignment (reset only
+  by a confirmed in-hand read); after the last one the role ends as a failed launcher role and the fighter
+  returns to normal orders (see below). The off-hand `ped_fight` on foot targets still has whatever weapon the game
+  leaves in hand, so a launcher may be fired at people on foot when the game keeps it out; there is no API to force
+  the holster. A dry gunner goes through When Empty instead (see [Finite ammo](#finite-ammo)). Whether the rockets
+  hit the aircraft is up to the game. A crew whose aircraft is gone or has no valid pilot is held for a 10 s grace
+  before it is released, so a short gap causes no crew churn and no role ends; an aircraft that still exists but is
+  no longer hostile (truce, alliance) is different: the crew is released at once (not a failure, no
+  `launcherFails`), and the ex-gunners are re-tasked right away (a new target, else the hold/normal orders), so
+  their old `ped_fight` on that pilot is replaced; once a truce ends crews form again. After the grace the crew is
+  unassigned (logged once as `air N left the AA range` when the aircraft still exists) and re-assigned only when an
+  aircraft is back inside 300 m. Released, dead and erased fighters are dropped from the crew before every re-task,
+  dead gunners are replaced, roles are cleared on a switch, and the pilot is re-read from the aircraft.
+  When an AA role ends on a living fighter (crew dropped, re-equip attempts exhausted, arm failed, the aircraft
+  stayed lost past the grace) the launcher role is cleared and the normal current-tier loadout is queued through
+  the paced arm queue (`ARM_RESTORE`): the new primary is tracked with `carry` rounds - the saved pre-launcher rifle
+  count read by the old `gunHash` before the launcher replaced the tracker when that is known (`launcherSavedRounds`;
+  not overwritten while he already holds a launcher, cleared when a different gun is accepted or a normal resupply
+  happens), else the launcher's remaining tracked rounds, else the launcher budget. A carry of 0 (dry launcher, or a
+  saved count of 0) is tracked at 0 rounds and left to When Empty, never turned into a full budget, so ending a role
+  never hands out a fresh full budget. A failure - launcher arm failed, 3 failed re-equips, or 3 failed launcher
+  resupplies - goes through `failLauncherRole`: the buster role is turned off (no re-arm or re-roll as a buster in
+  that war, out of the buster queue), `launcherFails` is incremented (at 2 the fighter is never picked as an AA
+  gunner again that war; not reset by success and not counted for a crew drop, melee strip or a holdout leaving),
+  `aaRole` is cleared so the next AA pass drops him from the crew, and the normal restore runs. A non-failure end
+  (crew drop, holdout leaving) of a buster who still holds the buster launcher keeps that role. Ex-gunners are not
+  re-picked for 15 s. Gunners are not picked while their When Empty state is active or pending (melee bat or
+  resupply in flight). `aaArmJob` counts an arm as successful only when the launcher give landed AND the
+  explicit-hash tracking succeeded (finite ammo on), and its Heavy fallback tracks the gun in hand where the host
+  allows it (a host `KEROSENE_LIMIT` or a failing set can still leave that fallback ped untracked, so the finite
+  cap is best effort there); `air N lost` is as before (`lost (shot down)` when AA gunners were assigned and it
+  was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately). Only destroyed aircraft (or dead
+  pilots) count as downed, not ones that fly out of range.
 - **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
   each other's view. Once a second, per faction, a fighter that is alive, on foot, and either has its nearest
   living enemy beyond **Engage range** or has had no HP drop or nearby death for 8 s counts as idle/far.
@@ -488,8 +634,241 @@ Addons > Ped War
 - Faction blips use distinct game colours through `blip_colour` (red, green, blue, yellow, purple) when the
   call is present; otherwise they fall back to distinct blip sprites.
 - Without `player_side_relation`, player role is driven by target selection as a fallback: Watching excludes
-  the player, Join faction A keeps faction A off the player, Target makes everyone hunt the player.
+  the player, Join faction A keeps faction A off the player, Target makes everyone hunt the player. The wanted
+  alliance also applies to target selection: while it is active no gang fighter chooses the player as a target.
+- **Friendly fighters attacking the player (0.5.13-dev).** With World API 1.14 (`ped_targets_player`) a
+  round-robin probe checks a couple of living fighters per tick (UI fiber) for every fighter who should be friendly
+  under the current role and alliance (Watching, Join faction A's partners, and every partner gang in every role
+  while the wanted alliance is active - `wantsPlayer` is false for them, so they are probed and corrected too;
+  animals and AA gunners are skipped). On a hit the side and the side's player relation are re-applied, and with
+  World API 1.15 (`ped_forget_player` when present and the player is alive: immediate clear, forget the player as
+  target, clear the damage record; `ped_clear_tasks` otherwise and for the player lost/dead path) the old fight task
+  is cleared and the new order (normal new target, or a
+  `ped_go_to` hold order at his own position when there is none) goes out on the next tick, so the game has
+  dropped the old task first. Per-fighter back-off after a correction that did not hold: 4 s, 8 s, 16 s, then 30 s,
+  checked before probing so a fighter who keeps returning to the player is not probed again until it expires; only
+  a clean probe after the back-off resets the step to 4 s. Busy (vehicle, AA, ammo, pending arm) and
+  retaliation-window detections wait 4 s before the same fighter is probed again, so the counts stay comparable;
+  hurt-by-player is counted once per fighter (the same flag, so `ped_forget_player` clearing the game's damage
+  record does not recount him); the 15 s window rests on its own timer, not on the sticky flag staying 1, so it
+  cannot reopen even though the flag drops back to 0 after a correction. `ped_forget_player` BAD_ARG (unsafe
+  moment: in a vehicle, getting in or out, climbing, vaulting, downed, ragdolling or in the air - no height rule since host a96eb34) is never replaced by a plain clear: the probe
+  retries 1 s later, up to 5 times, without counting a correction or raising the back-off step, then uses
+  `ped_clear_tasks` and the normal back-off. It is never used on police, animals, busy fighters or during the
+  retaliation window, and it does not touch weapons or the finite-ammo tracker. The crosshair effect of the
+  one-way relation is intended but untested. This holds for unprovoked attacks; when the player shoots a friendly fighter first, the
+  recommended default leaves that one fighter uncorrected for 15 s (one window only), then corrects him normally -
+  no window during the wanted alliance. While a non-alliance retaliation window is open on a non-busy on-foot fighter, retargetAll, the stalemate push and pursuit skip him so he keeps fighting back, and he gets a normal order when it ends. An ammo-melee order on the player is released like any other player order; orders after a clear always go out on a later tick and those fighters are skipped by the passes until then; unsafe-moment retries are not counted as new detections and a failed target read is not a clean probe. Moving war (which needs the real player handle) is effectively newly active with ABI 1.15 player_ped. Fighters in a vehicle, AA gunners,
+  empty fighters running back and fighters with a pending arm/resupply are counted, keep their side and player
+  relation re-applied, and are never cleared or re-tasked; the same holds for a `ped_clear_tasks` before the hold
+  order when a role change or the wanted alliance makes an ordered player invalid. The host's `ped_fight` is
+  `TASK_COMBAT_PED` and `ped_go_to` is `TASK_GO_TO_COORD_ANY_MEANS`, neither clears tasks first; whether the
+  clear works as intended in-game is unverified.
+  - **Shootable gangs (0.5.13-dev, expected not proven).** With World API 1.15 (`player_side_relation_ex`) every
+    relation write sets the friendly direction to RESPECT/COMPANION and the player's side to NEUTRAL (hostile
+    roles keep HATE both ways; reset writes NEUTRAL both ways), which is expected to stop the game showing the
+    blocked "do not shoot" crosshair on war peds. Not verified in-game.
+  - **Player found (0.5.13-dev).** With ABI 1.15 `player_ped` the player handle is now real (the old scan of
+    `peds_near` never found the player), so Target and Join faction A really order their fighters at the player
+    and may be harder than before; Watching never targets the player. A dead/respawning player is noticed the
+    next tick (old orders cleared for a new one); a respawn/swap re-applies relations and re-orders the fighters
+    that were on the player. Each ABI 1.15 call is gated: without it the addon falls back (old scan, two-way
+    relation, no task clear, no hurt probe) and logs the missing set once per war.
 
+## Air combat (0.5.13-dev, build-validated only)
+
+- Circle & shoot passengers keep one target each and are re-ordered only for a new/changed target (or gone / no longer an enemy),
+  a closer enemy switched early (12 m, at most once per 4 s), or when NOT in combat and the staggered 4 s passed (dead/gone
+  passengers skipped, failed ped_info issues no order). The circle stays 50 m radius / 40 m altitude (host minHeight 40 rule);
+  no claim of flying lower/closer. The normal seat weapon is T2-capped on every arm path (passengers first try a stronger seat gun; see Seat guns below), and seated passengers stay UNCAPPED.
+- Targets: enemy gangs, plan police, truce police and wanted cops (when backup is active); never allies, the
+  player, bodyguards or ambient unadopted police (not Fighters). Aircrew are not Fighters (uncapped while seated; on
+  rappel the seat marker clears before the ground arm item and he is a normally capped Fighter). No API can clear a seated passenger's old order (limit).
+- A friendly AA gunner on foot who targets the player is cleared with the normal wrapper and re-ordered at his
+  aircraft next tick (role ends if no valid aircraft). Launcher re-equips have a per-fighter, per-war total cap of 8
+  (not reset by confirmation): each cycle added an untracked round; at 8 the role ends via the failure path, once logged.
+- The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
+  a truce with no deaths for 60 s logs a diagnostic line.
+- Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order (and the seated-uncapped marker is cleared first). Firing from the seat is unverified in game. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints living passengers of live aircraft with seat combat on at end and failed calls. Car, boat and moving-war crews show the same seated-firing symptom in principle (armed the same way without vehicle-combat attributes) but were not changed.
+- Seat guns (0.5.13-dev, build-validated only, not verified in game): each aircraft passenger (never the pilot; the pilot and car, boat and moving-war crews are unchanged) first tries a stronger gun and falls back to the normal T2-capped seat gun. Order: AdB M350, then Kozlov KZ-59, then Duke 556 (aircraft only spawn at tier 3 and up). Each candidate is tried once per passenger: the game is given the gun, the held weapon is read after a 3 s settle, and if that read is not "held" the gun is re-equipped once and read again about 1 s later. "Held" keeps the gun. Only the second read, with a successful re-equip, can be "no" (refused: another gun is in hand); empty hands give no held value, which is "unknown" like anything else and never condemns a gun. A refused gun is skipped for later aircraft only after two different aircraft refused it this session (two passengers of one helicopter count once; air seats only; ground fighters are unaffected), and the skip is logged. After the list, or after 25 s from spawn, the passenger gets the normal seat gun once; late trials are dropped. Landing, rappel, death, war stop and old hosts leave no tracking behind, and passengers end untracked with the game's own ammo. Logs: one line per verdict `air N: seat S seat gun <name> (<hash>): held yes|no|unknown (read rc A then B, re-equip rc E, give rc G, track rc T)` (-1 = not taken), the skip line, and a war summary of held, refused, unknown, normal seat gun and skipped. Seat use of rifles/MGs is unverified in game.
+
+## Manhunt (0.5.13-dev, build-validated only, not verified in game)
+
+Saved toggle **Manhunt** on the Police page (default off; off = the old behaviour, no extra orders or logs). On:
+
+- **Police truce**: partner gang fighters, truce police and law plan fighters actively hunt their enemies through `areEnemiesEx` (truce police,
+  law war factions, and holdouts where the truce rules already make them hostile) plus the unadopted ambient law
+  handles the 1 Hz truce scan already found with their positions (the chosen ambient target is validated with one `ped_info`, no extra scan; wanted cops stay with the wanted backup pass and are not hunted here). Gangs still do not fight each
+  other and no relation or holdout rule changes; truce police and law fighters hunt back.
+- **Ally assist**: the 1 Hz law scan widens to 150 m; allies hunt hostile law, and the no-law end waits 45 s (search
+  time) instead of 8 s. The 180 s timeout and the player-left/drove-off ends stay. A police truce still ends an ally
+  encounter at once (unchanged).
+- **Movement**: with hysteresis, a hunter enters the fight at 35 m and goes back to running beyond 55 m; far from the target he runs (`ped_go_to` 4 m/s), re-issued after 5 s, or once the target moved 8 m
+  (at most every 1.5 s); the `ped_fight` order is issued once on entering combat and only re-issued when the fighter is not in combat for 8 s (then he closes in to 12 m first). A hunter stuck (7 s without closing 3 m and without own movement over 3 m or target movement) fights
+  from where he is for 8 s, then takes another target if one is known, or the same one again. A fighter standing still for 15 s away from his
+  target also closes in. Hunters are spread with at most `max(4, ceil(hunters / targets))` per target, counted per side;
+  when every target is full he joins the nearest one. Only with no known target do they search, in small groups: first
+  near that side's last known enemy position, then different points inside the truce area (or within 130 m of the player
+  for allies). A search point is kept until reached (6 m), stuck or 25 s. Never the player, bodyguards, allies or neutral
+  civilians; unarmed fighters, fighters with a launcher, AA gunners, empty/walking-back fighters, pending arm/resupply, open retaliation windows, pending
+  re-issues, vehicle crews, animals and seated aircrew are left alone by their existing systems. Factions that are after the player (Target role, hostile factions in
+  Join faction A) keep attacking the player and do not hunt while his position is known.
+- **Limits / cost**: work is sliced (at most 2 war hunters + 1 ally hunter per tick, round robin, one O(n) claim scan
+  per tick while serving). Toggle off, truce end, war stop, ally end and shutdown clear hunt state and normal orders
+  resume immediately.
+- **Idle in combat (0.5.13-dev, build-validated only, not verified in game)**: a Manhunt hunter (or ally) can hold
+  `IN_COMBAT` (`IS_PED_IN_COMBAT(ped, 0)`) and stand idle, e.g. target on another floor. A mode 1 hunter who moves
+  <= 3 m over a window while `IN_COMBAT` is set and shows no fighting evidence is flagged idle: he closes in once on
+  the target (another floor: the target's real position via stairs, 20 s cap; same floor: 12 m point when farther,
+  5 m short when closer - never farther than now, 10 s cap), then takes another reachable target, preferring a
+  similar height. Evidence: tracked rounds falling via `ped_ammo_get` while the tracked gun is in hand
+  (`ped_ammo_get(ped, 0)`, 8 s window) resets the window; target health falling and target moved > 5 m are weak
+  (2 resets per window); other guns or no tracking give a 12 s window and weak evidence only, so such a ped can
+  still be re-tasked. No shooting flag or line-of-sight call exists. Limits: 1 close-in per target, 4 actions per
+  ped per hunt 12 s apart then a 50 s slow retry, samples every 2 s per suspect in the existing hunter slice only,
+  existing exclusions and truce unchanged, state reset at war start/stop, truce clear, toggle off, ally call end and
+  target change. Cumulative counters are per war (cleared at war start, like the order counters), so a truce end or
+  ally end never wipes them; the war summary counts the whole war and an ally summary its own ally call. Log:
+  `idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W` in the 10 s line and the
+  war/ally summaries; `detected` counts flag episodes, not distinct peds (a ped flagged again after a close-in or
+  switch counts again). Not verified in game.
+- **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
+  avg dist D m, orders N, idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W`, and a summary line on war stop and ally end.
+  The war summary's deaths count every side while a truce hunt ran, not only police.
+
+## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
+
+Everything here is inert until **Ally assist** is switched on (Addons > Ped War > Ally assist). The pass runs from the addon's outer tick, so it works standalone with no war running and during a war. It is a small
+standalone encounter (not a Role and not a fourth war faction): when ambient law enforcement surrounds you in a
+standoff/pre-engagement position - with any wanted level or none - you call local NPCs who fight that law
+enforcement. The aim is assistance for the player character, not a police faction.
+
+- **Trigger**: menu action **Call local allies** / **Stop ally assist** on the Ally assist page, or the rebindable
+  hotkey registered as *Call local allies* (default **F9**, Settings > Hotkeys > Addon Hotkeys; pressing it while
+  an encounter runs stops it). Optional **Auto-offer** (off by default) shows a corner note when the heuristic
+  holds; it never spawns on its own. One encounter at a time; after it ends there is a 30 s cooldown. A call is
+  refused (noted/logged) while a police truce runs, while a wanted backup episode is handling the police, while
+  moving war is rolling, or when the addon is not live.
+- **Auto-offer heuristic** (no interior or aiming signal exists in the device API): `peds_near_wide` scan every 10 s, repeated 4 s after a match
+  (fallback `peds_near`) within 70 m of the player for ambient law peds (`isLawPed`: COP/LAW/SWAT/Military/
+  Security, never ours, never PLAYER/BODYGUARD). Offer when at least 3 are found, they occupy at least 3 of 4
+  quadrants, mean distance 8-60 m, none closer than 4 m, and at most a quarter of the first 6 checked already
+  report `ped_targets_player` (pre-engagement); still true in the scan 4 s later. A passing convoy is unlikely
+  to cover 3 quadrants steadily; this is still a heuristic (see Limits).
+- **Allies**: 3 / 5 / 7 / 10 / 15 / 20 (default 5; the 10/15/20 options are unverified in game) from the plan's gang model pools (first non-law plan; `buildPlans()` runs
+  first when no war has built them). Staged 1+1+1 / 2+2+1 / 2+2+3 / 2+2+2+2+2 / 3+3+3+2+2+2 / 3+3+3+3+2+2+2+2 (first
+  group at once, then one group of at most 3 every 1.5 s, so the last group lands at 3.0 / 3.0 / 3.0 / 6.0 / 7.5 / 10.5 s
+  before worker job time; 20 allies is never one large burst), spawned at 16 m from the player on
+  the side away from the law centroid (lateral +-5 m) through the existing placement spawn, arm queue, combat
+  preset, accuracy, blip and finite-ammo path; no launchers in this first version. Finite ammo follows the
+  war's snapshot during a war, or the Finite Ammo setting as an ally snapshot standalone (no When Empty pass
+  standalone: a dry stand-alone ally simply keeps fighting). Allies never get the When Empty pass or resupply
+  (their bookkeeping faction is the police pseudo-faction, outside the plan factions); in a war with Finite Ammo on
+  they hold their round count and stay at zero when dry. Before every stage the spawn uses the shared room formula
+  `spawnRoom(cap)` (cap minus owned, pending, cleanup, pending crews, reservists, truce/wanted reserves) minus peds
+  already asked of in-flight ally jobs; the stage count is clamped to that room, a stage with no room is skipped, and
+  the shortfall (room or host LIMIT) is added to `short` in the end summary. During a war the cap used is the war's
+  effective cap (the smaller of Max total peds and Kerosene's Max World Peds, default 40 / 48), so war plus 20 allies
+  never exceed it; the truce and wanted-cop reserves are subtracted from the same room, so allies cannot take their
+  slots. If the room is smaller than the chosen number, what fits spawns, a corner note says so once per encounter
+  ("Ped War: room for only A of B allies this stage (ped cap C); spawning what fits.") and the log warns once; a stage
+  with no room posts no job and leaves no reservation. Blips: the host cap is 64 per addon and 40 war peds + 20 allies
+  is 60, so the default fits; vehicle and aircraft blips (faction-colour cars, crewed aircraft, transport) draw from
+  the same 64, and with Max total peds raised far above 44 a missing blip (ped, vehicle or aircraft) is skipped while
+  its owner still spawns.
+  Large calls (10/15/20) trim the Info breadcrumbs to the before-spawn and before-arming lines per ally plus one
+  adoption summary per batch (armed/melee/unarmed counts), because 5 lines x 20 allies would exceed the default 40
+  log lines per 10 s (about 50 lines for a full 20 call).
+- **Own side**: `pedwar_ally` created lazily with `side_create`; player relation `KEROSENE_REL_COMPANION` with the
+  player's direction NEUTRAL through `player_side_relation_ex` when present (fallback `player_side_relation`, two
+  way); `HATE` to the police pseudo side and every law war-faction side, NEUTRAL to gangs, locals and holdouts.
+  Reset to NEUTRAL on encounter end and addon shutdown (the side itself is kept: the addon API has no side-remove
+  call; the handle is reused on the next call in the session). Allied fighters are flagged `allyAssist` and kept
+  out of every war fighter loop, so gang fighters never target them and they never receive war orders, counts or
+  rewards: alive/total/aliveWithin/totalHp/telemetry, faction centroid and enemy centroid, nearest-enemy queries,
+  chooseTarget, target resolution, health/status counts, animal target lookup, vehicle target collection,
+  relocate/catch-up, stalemate push and pursuit, escalation upgrades, AA gunners, wanted backup/buster loops,
+  truce/wanted counts, recruit release paths; their deaths are not counted as war deaths. Ambient law peds are
+  never adopted or owned.
+- **Targeting**: 1 Hz scan of ambient law peds within 70 m of the player (same filter) and a direct
+  `ped_fight(ped, targetPed)` onto the nearest one every 3 s (the host task needs only a live taskable target).
+  Targets are only ambient law peds: never the player, allies or civilians, never wanted-backup cops. If the
+  player is wanted the law's own AI may also fight the player; the addon only controls its allies.
+- **End**: no law target for 8 s, player lost, player > 90 m from the call point or in a vehicle for 3 s (drove
+  off), 180 s timeout, manual stop (menu/hotkey), Stop War / Clean up now, a police truce starting, a wanted
+  backup episode starting, or the feature being switched off. Clean up removes ally blips, untracks finite ammo
+  and despawns the allies in one worker job (direct fallback if the job cannot be queued), resets the ally side
+  relations and logs `ally assist: ended (...)`. Summary counters: calls, spawned, short, law seen, engaged.
+  With a host returning `KEROSENE_NOT_FOUND` (no safe spawn point), the model is not blacklisted: the allies
+  already spawned are kept and the shortfall is logged once. One NOT_FOUND no longer ends the call by itself: the
+  remaining planned stages still run and the peds missing from that stage (all of them when none has spawned yet)
+  are queued as bounded retry stages at the same 1.5 s cadence, groups of at most 3, at most two retry stages per
+  encounter (`kAllyRetryStages`). The call ends with the note "Ped War: no safe place to spawn allies here. Move
+  outside or to open ground and try again.", reason "no safe spawn point" and no 30 s cooldown only once every
+  planned and retry stage is used up with zero allies spawned; when a stage of the same call also hit the ped cap
+  (`g_allyRoomWarned`), the room note is shown instead of "Move outside". A retry result that still fails is counted as short
+  once, so 5 spawned of 20 is not silently the end of the call, and a call that never got anyone in still ends
+  clean after at most its planned stages plus two retries (fits the 180 s timeout). A host that returns
+  `KEROSENE_NOT_ACTIVE` is not a model problem: `spawnOne` returns it without blacklisting, war deploy, animal
+  and wave jobs stop quietly, and an ally batch in flight is dropped, its fighters despawned and its in-flight
+  count returned. `KEROSENE_ERROR` is handled as before (model retry / blacklist).
+  Older hosts never return it: their spawn paths are as before, while ally spawns still emit the Info breadcrumbs
+  and read `ped_info` before arming. Initial deployment tries the factions round-robin, one attempt per turn in
+  each 3-ped job, so a blocked anchor on one side cannot spend the whole batch while the other side waits; when a
+  faction's spawn query answers no-safe it moves to its next alternative anchor (2 per faction, on its own side)
+  after 2 consecutive answers and only after 6 consecutive no-safe answers (all three anchors tried) skips that
+  faction's (or the remaining animals') peds for this deployment, still trying other factions. If nothing could be
+  deployed it stops the war with "Ped War: no safe place to spawn peds here." When a side finishes deployment with
+  fewer than half its planned peds, the log warns `spawn: deployed short: ...` and one corner note says
+  "Ped War: side deployed short: <faction> deployed A of B (no safe spawn)." (the worker queues
+  the text with its war epoch; the next war tick shows it only while that war is still current, and queued notes
+  are cleared at war start; a deployment cut short by `KEROSENE_LIMIT` sends no note). Reinforcement waves try the
+  three anchors (one no-safe answer per anchor switch), stop after 3 consecutive no-safe answers, skip that
+  faction's anchor for 90 s so other factions get waves, and log the shortfall; a wave that already spawned peds
+  and only had its last attempt answered no-safe (no alternative anchor left) ends with an info line and does not
+  cool the anchor. Wave selection still picks the faction with the fewest fighters alive as soon as Max alive and
+  the ped cap leave room; waves never exceed Max alive, Max total, the ped cap or reserves. Relocation respawns use
+  the same alternative anchors and log how many reclaimed fighters were lost (not restored) when they fail. Last
+  standing waits until no deployment/wave/relocate reserve is in flight and says when the other side could not be
+  deployed.
+- **Logs**: `ally assist: called ...` (with the stage plan, e.g. `stages 3+3+3+3+2+2+2+2, every 1.5 s`), `ally: active ...` every 5 s while running, `ally: offer ...`,
+  `ally assist: ended (...)`; per-ally breadcrumbs `ally spawn: gen G idx I: ...` (spawn call, result and actual
+  position with height difference from the player, arm verdict/gun hash, adoption) are Info lines on the ally path
+  only. Large calls (10/15/20) keep the before-spawn and before-arming lines per ally (the arming line carries the
+  position and spawn rc), drop the separate ok / armed-verdict / per-ally adopted lines and log one adoption summary
+  per batch (`adopted N (idx A-B), configured C/N, gun G, melee M, unarmed U`) plus a line when a partial NOT_FOUND
+  is retried; telemetry is unchanged when the feature is off.
+
+- **Standalone and clocks**: with no war running the pass polls allies every 0.5 s and runs corpse cleanup itself, and the ally encounter uses its own monotonic clock (not `g_elapsed`, which a war start resets). A war start ends an active encounter first (Stop War too, before its idle early return). Auto-offer refreshes the player handle standalone. An encounter also ends when every stage finished, nothing is in flight and no ally is alive (clear note if nothing could spawn). Ally blips use the companion/teal style. In-flight ally peds count against `spawnRoom` for every spawn.
+
+- **War isolation and limits**: allies are flagged `allyAssist` and kept out of every war fighter loop (alive/total/
+  HP/telemetry counts, centroids, enemy queries, chooseTarget/target resolution, vehicle target collection,
+  catch-up/relocate, push/pursuit, escalation upgrades, AA picker, wanted backup/buster loops, recruit/truce
+  release paths, war deaths), so gang fighters never target them and they get no war orders. They never get When
+  Empty or resupply; in a war with Finite Ammo on they hold their round count. Every spawn stage uses the shared
+  `spawnRoom(cap)` formula minus in-flight ally peds, clamps to the room, skips empty stages and counts the
+  shortfall as `short`. Spawn jobs are generation-stamped: results arriving after the encounter ended or shutdown
+  are despawned on the worker and never queued; queued results are despawned at shutdown. The ally side is kept for
+  the session (no side-remove API), relations reset to NEUTRAL.
+- **Keep allies in the search circle (ABI 1.18 `heat_area_get`, off by default)**: on the Ally assist page. The addon *tries* to keep allies inside the circle; the host does not strictly keep spawns within max_radius, so the circle placement is best effort and inside/outside counts (in the log and summary) say what actually happened. When you are inside the police search circle (the circle the minimap draws; the host reads it as a hypothesis from heat records, unverified in game), each spawn stage reads `heat_area_get` fresh (KEROSENE_OK with `player_inside` plus the addon's own 2D check) and tries to place the stage anchor inside: the normal away-from-police point if it fits (kept); otherwise a bearing rotated around you at about 16 m that fits, preferring the point farthest from the law centroid (rotated); otherwise a shortened distance down to 6 m (shortened); otherwise normal spawning and a log line (fell back, e.g. circle too small for the spawn spread). The rotate/shorten search also skips candidates within 8 m of any current law target when a fitting clear point exists; if none is clear it uses the farthest-from-centroid choice anyway and the log says "no fitting point clear of law within 8 m; used the farthest from the law centroid". Affected by this option only when the toggle is on; placement with the toggle off is unchanged. Fit reserves the full spawn spread: 3-8 m placement jitter + 5 m spawn ring + 5 m margin = 18 m from the circle edge. Z is always the player's, never the area's. Stage log: `ally: spawn stage N circle: centre X,Y radius R m, player D m from centre, kept|rotated|shortened|normal spawn - reason`. After spawning each ally's actual position is compared with the circle (counts only; strays are never moved or despawned - the option governs spawning only, allies may leave the circle while fighting); the encounter summary adds `search-circle spawns inside N, outside M`. No circle / NOT_FOUND / LOOKING / UNSUPPORTED / error / outside / old host = exactly the old placement. While the toggle is on and Ally assist is enabled, `heat_area_get` is called about every 2 s only when wanted/score/heat is positive or an encounter is active (warms the look before the first stage); nothing when the toggle is off.
+
+### Limits (unverified in game)
+
+- Large ally calls (10 / 15 / 20) are unverified in game. They share the ped cap with a war and draw from the same
+  per-addon owned-ped limit (Kerosene Max World Peds, default 48; Max total peds default 40, both configurable up to
+  512) through `spawnRoom`, so 20 allies need at least 20 free slots against that cap and war reserves; the default
+  cap of 40 fits 20 allies standalone and fits them beside a war only as far as the war leaves room. The host blip
+  limit is 64 per addon (40 + 20 = 60 at the default), and vehicle and aircraft blips come out of the same 64, so
+  above 44 war peds an ally, car or aircraft can spawn without a blip. The
+  trimmed breadcrumbs still write two lines per ally, so a full 20 call is about 50 log lines in 10 s (fits the
+  default 40 per 10 s only partly; raise addon_log_lines or expect some summary lines to be cut).
+- The API exposes no interior/outdoor, aiming or weapon-drawn signal: "surrounded" is inferred from distance,
+  ring coverage and `ped_targets_player` only; an indoor or rooftop standoff is seen the same as an outdoor ring,
+  and false offers or misses are possible.
+- Whether the game's law AI reacts to (fights back against) non-law NPCs spawned by an addon is unverified; the
+  addon does not adopt the officers.
+- Spawn placement near the player inside interiors, the 5 ms tick cost of the 1 Hz wide scan plus 3 s retarget,
+  the F9 default binding and the corner note are unverified in game.
 ## Vehicle waves
 
 Car waves (default **off**) send a small crewed car toward the fighting on their own timer, independent of the
@@ -592,30 +971,197 @@ Telemetry per war, all through `api->log`:
 Weapons are given with `ped_give_weapon` on the worker fiber (32-bit joaat hashes). Each fighter gets a T0
 sidearm plus a primary from its tier:
 
-- **T0** pistol, Klose K17, machete, baseball bat
-- **T1** SMG, combat SMG, pump shotgun, combat shotgun
-- **T2** assault rifle, KZ-59, carbine, Duke 556
-- **T3** machine gun, LMG 6, combat MG, heavy sniper, sniper
-- **T4** rocket launcher, H-AT RPG, GLR40, frag, Molotov
+- **T0 sidearm** (first usable hash): `0x7F0243FE` Pistol (Story Version), else `0x5875B5DC` Klose K17
+- **T1** (first usable hash): `0x9B877501` Vom Feuer VF5 SMG, else `0x2E40179C` Girardi AZ1200 shotgun
+- **T2** (first usable hash): `0xA13BCF8E` Assault Rifle (Story Version), `0x298D4E30` Duke 556, then
+  `0x88996B66` and `0xD25BA34B` (kept as fallbacks; neither has an entry in the item catalogue)
+- **T3** (first usable hash): `0x5DD5E66D` Kozlov KZ-59, then `0xD1882243` AdB M350 LMG, then
+  `0xF6F083A9` Fairview FF-50, then `0xACBF3E81` Hillinger M306 (so in practice the KZ-59, and the M350 only
+  when the KZ-59 is blacklisted)
+- **T4** weighted random mix from `kT4Guns` (see below)
 
-Police skew to rifles at T1-2 and gangs to SMGs/shotguns; at T4 about one fighter in four gets an explosive and
-the rest a T3 heavy. If the running Kerosene has no `ped_give_weapon`, arming falls back to
-`ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms the living on each tier
-change through batched worker jobs (at most six peds per job, one job per tick, upgrade batches paced 3 at a time
-0.5 s apart) and logs how many were queued. With Finite Ammo on a fighter whose tracked gun is still tracked keeps
-that old gun (holstered or not) and is reported as kept, not upgraded; new spawns and no-weapon repairs get the new
-tier. The war summary reports `upgrades N, kept old gun K` from the worker results.
+**T4 primary mix (0.5.13-dev, build-validated only, not verified in game).** Before this change every T4
+primary was the first usable hash of a fixed list, so every T4 fighter got the KZ-59 (or the M350 LMG with the
+small explosive budget on a one-in-four roll) and nobody ever got a launcher. Now an ordinary T4 fighter draws
+one primary by weight (named constants `kT4Weight*` in `src/pedwar.cpp`; their total is 100, checked by a
+`static_assert`):
+
+| Weapon | Hash | Kind | Weight |
+| --- | --- | --- | --- |
+| Kozlov KZ-59 (assault rifle) | `0x5DD5E66D` | assault rifle | 40 % |
+| Duke 556 (assault rifle) | `0x298D4E30` | assault rifle | 15 % |
+| AdB M350 LMG | `0xD1882243` | LMG | 20 % |
+| Hillinger M306 marksman rifle | `0xACBF3E81` | marksman/sniper | 10 % |
+| Fairview FF-50 heavy sniper | `0xF6F083A9` | marksman/sniper | 5 % |
+| Hauners H-AT launcher | `0x1FEF3CBD` | launcher | 10 % |
+
+So assault rifles are 55 %, LMGs 20 %, marksman/heavy sniper 15 % and launchers 10 % (about one in ten). The
+existing launcher fallback `0xBC1A27DB` (the AA role's fallback; not in the item catalogue, only the game's
+locale names it GLR40) has **no share of its own**: it only stands in for the launcher's 10 when the H-AT is
+blacklisted or its give just failed in the same call, and it is never picked when launchers are not allowed.
+When both launcher hashes are unusable (both blacklisted or already failed in the call) the launcher share is
+dropped and its 10 is redistributed over the other guns, so that call draws no launcher at all.
+
+The same mix applies to every faction at tier 4 because they share `giveWeaponsFor`, so Ped War's own police
+at tier 4 get it too; it is a fictional Ped War loadout, **not** a copy of the game's 5-star police gear (those
+loadouts are unknown). Frag and Molotov (`0xC24E18BF`, `0x517AB3F0`) are deliberately left out of the primary
+mix: an equipped primary has to be a firearm the ped fights with, and nothing in the code shows a ped fights
+with a throwable as its primary (the buster path gives its frag unequipped beside the launcher). With Finite
+Ammo on, a launcher gets `launcherBudget()` (a twelfth of the fighter budget, at least 3), every other gun (LMG
+included) the full `ammoBudget()`; the budget is decided by the weapon chosen, not by the tier. Finite Ammo off
+gives 300 rounds, or 10 for a launcher. Blacklisted hashes are skipped and their weight goes to the remaining
+entries; if a give fails, the call makes another weighted pick among the remaining usable guns (the launcher
+share falls from the H-AT to the fallback hash, then is dropped) for at most 4 gives per call, before the
+sidearm / `ped_arm_set` fallback runs, and each give counts its own hash result toward the failure/blacklist
+memo.
+
+A repair, restore or resupply does not turn an ordinary gun carrier into a launcher carrier, whether Finite
+Ammo is on or off:
+
+- A repair or restore that carries rounds over (`carryRounds >= 0`, e.g. `ARM_RESTORE` after a launcher role
+  or a tracked-gun repair) never picks a launcher and still caps the new gun at `min(budget, carried)`, so it
+  neither turns a rifleman into a launcher carrier nor refills him.
+- The repair paths that have no known round count (the tracked gun could not be re-equipped and its remaining
+  rounds read 0 or failed; the no-weapon fallbacks of an existing arm/recheck item whose last known gun is an
+  ordinary T4 gun) also refuse launchers, through an explicit `allowLaunchers = false` argument and not through
+  the Finite-Ammo-adjusted carry value. When every give in such a call fails, the last-resort `ped_arm_set` also
+  stays launcher-free: for tiers 3+ it uses Basic (a pump shotgun and a pistol) instead of Heavy, which can
+  include a launcher; the usual verify and bat fallback still follow.
+- A normal resupply of a fighter whose tracked gun is an ordinary T4 gun stays off launchers (the remaining
+  guns keep their relative weights). A fighter whose tracked gun is a launcher hash, or whose tracked hash is
+  unknown, keeps the full mix: a random launcher carrier gets either a fresh launcher with `launcherBudget()`
+  or an ordinary gun, and an unknown fighter starts the mix fresh.
+- A tier-rise upgrade is not a repair: it deliberately draws the full mix, so an existing rifleman can be
+  upgraded to a launcher when the tier reaches 4.
+
+A fighter who draws a launcher is **not** an anti-air gunner or a vehicle buster: his `launcherHash` stays 0,
+he gets no vehicle targeting and is not picked as a buster; if such a fighter is later drafted into the AA or
+buster role, `savePreLauncherRounds` treats his launcher as a launcher (no rifle rounds saved) and the role
+keeps his tracked rounds instead of refilling them. A dry launcher carrier follows normal When Empty (Melee
+strips it and gives the bat and the tracked T0 sidearm, Retreat runs home, Resupply draws again as above). The
+war summary adds `escalation: T4 primary mix given: N primary(s) landed: assault rifle A, LMG L,
+marksman/sniper M, launcher R` (counts of landed T4 primaries by kind, one line per war).
+
+Police skew to rifles at T1-2 and gangs to SMGs/shotguns. If the running Kerosene has no `ped_give_weapon`,
+arming falls back to `ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms the
+living on each tier change through batched worker jobs (at most three upgrade items per job, at most one of them
+an old-gun removal on a host with `ped_remove_weapon_wait`, upgrade batches 0.5 s apart)
+and logs how many were queued.
+
+With Finite Ammo on (0.5.13-dev, build-validated only, not verified in game) a tier rise gives each living
+ordinary fighter the new tier's loadout through the normal give path, with a fresh finite budget tracked on the
+NEW primary's hash. **Landed** means the primary give answered OK (not sidearm-only), the budget set answered OK
+and `ped_ammo_get(newHash)` reads OK; that is what `upgrades N` counts (once per fighter per tier change, kept as
+`f.gunHash` for later polls, repair, resupply and When Empty). **In hand** is separate: `ped_ammo_get(0)` reading
+the tracked new gun. The immediate weapon-0 read is not treated as failure evidence - if it does not show the gun
+yet, the upgrade stays landed and one bounded delayed check (`ARM_EQUIP_CHECK`, about 1 s later) re-equips newHash
+once with an ammo-0 give (no second budget, no loadout give, no loop) and logs whether it was confirmed in hand;
+the budgeted no-weapon repair is held off during that window. If the give or the tracking failed, the old gun
+is given back (an ammo-0 give, which answers OK only once the ped has it) and keeps its tracking at exactly its
+remaining rounds (counted as `kept`); a failed give never leaves a fighter on a fresh budget. If the old gun
+cannot be given back either, nothing is tracked for it: the existing carry-over no-weapon repair gives the current
+tier loadout capped at the old rounds and never a launcher, with the bat as the last resort; if even that leaves
+nothing in hand the fighter is reported unarmed and the budgeted repair picks him up. Same-hash tiers (e.g. T3 to
+T4 both `0x5DD5E66D`) are a fresh budget on the same gun. Not upgraded: anti-air and vehicle-buster launcher roles (`aaRole`, `buster`, a tracked launcher hash),
+seated aircrew, fighters in a melee or When Empty state (mode chosen, bat given or
+pending, melee fallback, marked unarmed, or walking back), animals, truce police and wanted cops, and allies. A
+fighter whose old gun is dry or no longer tracked when the job arrives is dropped without a give. Upgrade items
+still in flight for a fighter are not queued twice on a later rise: the in-flight item gives the tier current at
+processing time, and stale-war results are dropped. Every worker exit that does not post a result releases the in-flight mark.
+
+Old gun removal (0.5.13-dev, host addon API ABI 1.19, build-validated only, not verified in game): on a host with
+`ped_remove_weapon_wait` the upgrade removes the old gun BEFORE the new tier give, because the game's class remove
+would otherwise also take a new gun of the same carry class; a sidearm of another class stays. The host call takes
+the first body-carried weapon of the class (which may be another weapon of the class), loops like core's `clearKind`
+(bounded: at most 270 frames, about 4.5 s) and answers OK only when the old hash is read back gone; the planned
+primary is picked first so the same-hash draw removes nothing. Any other answer (the class is not limited or
+unknown, the old gun was not found, removal not confirmed, or a host without the field) still runs the give
+exactly as before. **Old hosts (no `ped_remove_weapon_wait`, ABI 1.18 and older):** nothing is removed, as in the
+previous build: after a landed upgrade to a different hash the old gun stays in the inventory untracked (Kerosene
+tracks one entry per ped and the new hash replaces it), and the game AI selecting it again could bypass the round
+cap - unverified and unresolved. On a new host the removal itself is unverified in game (whether the game's NPC
+removal behaves for every ped, and a stored copy would not be taken at all). Pass 2 of a worker job takes restore
+items first and then upgrades, with at most one old-gun-removal-capable upgrade per job, so spawning and arming jobs
+get a turn between removals. After the removal wait one `ped_info` read is made: gone (`KEROSENE_BAD_HANDLE`) or read
+as dead drops the upgrade without a give, as do a stopped or cancelled war and a stale war epoch; any other read
+failure does not drop it while the war is current. An upgrade whose old gun reads 0 rounds left after the wait (or
+after an unconfirmed removal) never drops him gunless and never uses STRIP at 0: it untracks the ped first (which
+also neutralises a strip job already queued for the old gun), tracks the old hash at 0 with FINITE only, gives the
+old gun back equipped as that dry tracked gun (When Empty then owns him; a late equip that is not yet readable
+changes nothing and the next check reads the tracked dry gun), and if the re-give fails untracks it again (never
+tracking a gun he lacks) and uses the melee bat fallback. A failed upgrade may leave the T0
+sidearm it tried (or engine-collection weapons from `ped_arm_set` on a total give failure) untracked in the
+inventory. The war summary reports `upgrades N, kept old gun K`.
+
+**Gang accuracy at tier 4** (0.5.13-dev, build-validated only, not verified in game): at escalation tier 4
+gang-type factions (`FT_GANG`) roll higher accuracy, 75-88 for Assault/Cover and 60-70 for Stand (named
+constants, every applied value clamped to 0-100). **This makes more accurate gangs also more dangerous to the
+player when a gang is hostile.** Every other faction type, and every gang below tier 4 or with Escalation off,
+keeps the base ranges (60-75 / 45-55). The range follows the ped's owning faction type, not the spawn path: foot
+waves and relocates (`spawnOne`, `plan.type`), car crews and converted car crew (`carCrewType`), aircraft crews
+and rappelled passengers (`a.type`), transport/boat crews and landed or dropped crew (`t.theme`), moving-skirmish
+crews and converted crew (`carCrewType`), and ambient gang recruits (`g_plans[faction].type`). Police, wanted
+cops, truce police, locals, animals and the player's ally-assist spawns are never boosted (ally spawns pass no
+faction type). Living gang fighters already alive when the tier reaches 4 mid-war are raised by a UI-fiber sweep
+(`gangAccuracyBoostPass`, right after `updateEscalation`; `ped_accuracy` is a UI-fiber call, runs only while a
+war is active): at most 4 eligible fighters examined per tick, where a `ped_info` check and a `ped_accuracy` call
+each use one slot of that budget, so dead, gone or released peds cannot cause a long run of calls in one tick.
+A fighter is raised on a successful `ped_accuracy` (`Fighter::accuracyBoosted`); a failed call counts in
+`ped_accuracy failed`, leaves his accuracy at the value that was really applied, and is retried at most once
+(2 attempts per fighter per war). Independent of **Upgrade existing fighters** (that setting is about guns).
+Seated crews are not in the fighter list; when a crew member later leaves the seat and becomes a fighter, the
+conversion rolls at the tier current at that moment, so at tier 4 he gets the boosted range then. If the tier
+falls below 4 during a war (Escalation switched off or Start tier lowered) the sweep pauses and new spawns roll
+base again: fighters already raised keep the boosted value for the rest of the war, the rest keep their base roll
+and are picked up if the tier returns to 4. The sweep state resets at war start and war stop, so nothing carries
+over into the next war (the escalation tier itself is not touched at war stop). A war that starts at tier 4 (only
+reachable if a saved config allows Start tier 4; the menu clamps Start tier to 0-2) needs no sweep: its spawns
+roll the boosted ranges directly. When the sweep first runs out of work it logs one line, `accuracy boost: tier 4
+raised N living gang fighter(s) to 75-88 (Assault/Cover) / 60-70 (Stand); F call(s) failed`, where N and F are
+that first completed sweep's successes and failures; fighters raised by a later returning tier in the same war
+are not added to that line and no second line is written. The sweep's `ped_accuracy` results count in the
+existing `ped_accuracy ok/failed` summary counters.
 
 Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
 
-- **Gangs** — T0 emperor/primo/stanier, T1 buccaneer/tulip/dominator, T2+ burrito/rumpo
-- **Police** — T0 lowline/stanierg2, T1 buffalo6/granger, T2 riot/apc, T3 patriot/brigade/stockade; one rhino
+- **Gangs** — T0 emperor/primo/stanier, T1 buccaneer/tulip/dominator, T2-3 burrito/rumpo; car waves at T4
+  (and the transport fallback) draw from the armoured table `apc`/`brigade`/`stockade` instead (see below).
+  Moving-war skirmishes stay on burrito/rumpo.
+- **Police** — T0 lowline/stanierg2, T1 buffalo6/granger, T2 riot/apc, T3 patriot3/brigade/stockade; one rhino
   at most per war, T4 only
 - **Locals** — T0 minivan, T1+ baller2
 
+**Armoured tier 4 gangs (0.5.13-dev, build-validated only, not verified in game).** Tier 4 gang car waves (and the
+transport fallback) use `apc`, `brigade`, `stockade`: plain Emergency & Military names hashed with `modelKey`
+(`carModelKey` only special-cases lowline/stanierg2/buffalo6/granger, so police and gang `apc` use the same plain
+key, not the Police APC catalogue variant). The data has no armour, armament or seat fields, so these are
+assumptions from the names, not proven: armoured; seats 4/4/2. The Stockade's assumed 2 seats cap its gang T4 crew
+to 2 *before* the crew reserve is taken (a fallback T2 car keeps that smaller crew). `riot` is titled "Police
+Riot" in the data and stays in the police table; no `rhino` tank is given to gangs by default. On a BAD_ARG/ERROR
+spawn failure with no vehicle, a non-stale worker retries once with the previous gang model (burrito/rumpo) and
+logs `car: <model> could not be spawned (rc); falling back to <model>`; the model is stored in the session
+model-fail memo (second failure blacklists it for the session). A job that went stale during the model load does
+not retry. After a car or aircraft is drained, one `ped_info` check per crew member logs the seated count once per
+vehicle (`car 12 (stockade): 2 of 2 crew seated`, `air 3 (valkyrie): 3 of 3 crew seated`) because the host creates
+every requested crew ped without checking the seats. Archived logs: plain-named `apc`, `riot` and `rhino` each
+spawned once in police car waves with "crew 4" reported (the reported count, not proof that four were seated); no
+archived log has a `brigade`, `stockade` or `valkyrie` spawn. An unseated car-crew ped is armed at drain and
+becomes a Fighter when the car unloads; an unseated helicopter passenger falls from the spawn altitude. Moving-war skirmishes stay on T2 burrito/rumpo (spawned 8-20 m
+from the player's car, never driven, unloaded within seconds).
+
 **Aircraft** (default **off**, needs `spawn_air_crew`, `air_task`, `ped_rappel` and
 `entity_height_above_ground`) sends a helicopter instead of a car on every other car wave once the tier is 3
-for police or 4 for gangs. At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
+for police or 4 for gangs. Police use polmav; gangs use maverick, except at T4 in **Circle &
+shoot** where they use `valkyrie` (plain Emergency & Military model, assumed armed and assumed 4 seats for the
+3-person crew; not proven by the data; buzzard is not used because it is assumed 2 seats) with maverick as the
+fallback, including a one-retry worker fallback (`air: <model> could not be spawned (rc); falling back to
+maverick`) with the same session model-fail memo and the same stale job check before the retry. The drained
+aircraft logs `air <n> (<model>): <seated> of <crew> crew seated` once; an unseated passenger would start at the
+spawn altitude and fall.
+**Land & rappel** keeps maverick (rappelling from an armed model's gunner seats is unverified). Nothing in the
+addon makes a pilot or passenger fire a helicopter's mounted weapons; passengers only get combat orders, seat
+combat and launchers as described below (and whether those actually fire from a seat is unverified in game).
+At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
 crew against the ped cap. A crew is a pilot and two gunners spawned 150-250 m out at 70 m altitude in the
 faction's sector. **Circle & shoot** orbits the nearest enemy centroid at 50 m radius and 40 m altitude,
 re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** lands
@@ -636,22 +1182,42 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   of every fighter armed by the war: spawned fighters, car, air and transport crews, recruits (adopted peds), AA
   gunners and tier upgrades. On top of the game's own gives the budget is set with `ped_ammo_set(..., FINITE)` on
   the worker fiber as each fighter is armed: the T0 sidearm gets a quarter of the budget (at least 10), the tier
-  primary the full budget, T4 explosives a twelfth (at least 3), and the AA launcher a twelfth (at least 3).
-  Escalation tier weapons use the same budget. With Finite Ammo off nothing changes (gives stay at 60/300/10/20).
+  primary the full budget (the T4 LMG and every other ordinary T4 gun included), and a launcher (a T4 mix draw,
+  the AA/buster role launcher or the AA launcher) a twelfth (at least 3). With Finite Ammo off nothing changes
+  (gives stay at 60/300/10/20).
 - **When Empty**:
   - **Melee** (default): the budget is set with `FINITE | STRIP_WHEN_EMPTY`; at 0 Kerosene removes the empty gun's
     class, the worker gives the proven Baseball Bat (`0x29E48687`, not equipped) once via `ped_give_weapon`, then
     once per fighter re-gives and equips the T0 sidearm and sets `FINITE | STRIP_WHEN_EMPTY` on it so the sidearm
     also runs out (the bat itself is never given a budget). The fighter is pinned to the Assault style and keeps
     fighting its target. A failed bat give is retried once on a later pass (one warning line).
-  - **Retreat**: `FINITE` only. At 0 the fighter is ordered `ped_go_to` the faction anchor and is skipped by
-    retargeting, the stalemate push and pursuit until it has rounds again.
-  - **Resupply at anchor**: `FINITE` only. The fighter retreats like Retreat; after 10 s within 15 m of the anchor
-    a worker job re-gives the loadout first (`ped_give_weapon`, or `ped_arm_set` when weapon gives are not
-    available) and then sets the budget again on the gun in hand (`ped_ammo_set`); it never sets weapon 0 on empty
-    hands. The worker reports the outcome back; the pending flag is cleared either way and the 10 s hold restarts,
-    so a resupply that failed or left the ped untracked is retried after another 10 s. An arm-queue item whose
-    `post_job` fails goes back to the front of the queue instead of being dropped.
+  - **Retreat**: `FINITE` only. At 0 the fighter runs back with `ped_go_to` at `kAmmoRunSpeed = 4.0f` m/s (0.5.13-dev;
+    was a 1.0 m/s walk; the host passes the speed straight to the go-to task, so whether the game actually sprints is
+    an in-game check) to the faction anchor and is skipped by retargeting, the stalemate push, pursuit, catch-up and
+    the AA/buster order passes until it has rounds again. The run order is not re-issued on every ammo check: only
+    when there is none (or the last order failed), the anchor moved 3 m, the fighter made no progress for 3 s (stuck
+    fallback), or after 6 s as a refresh.
+  - **Resupply at anchor**: `FINITE` only. The fighter retreats like Retreat (same run speed); once it is within
+    15 m of the anchor, a worker job runs after the fighter has been empty/unfilled for 10 s. The 10 s clock starts
+    when the gun is first found empty (not on arrival) and restarts when each resupply result comes back, so a
+    fighter that empties inside 15 m of the anchor is resupplied 10 s after it runs dry, and one that resupplies and
+    is still dry is retried every ~10 s; for a fighter coming from further away the clock has usually already
+    elapsed on arrival, so it does not wait another 10 s there. The worker job re-gives the loadout first
+    (`ped_give_weapon`, or `ped_arm_set` when weapon gives are not available) and then sets the budget again on the
+    gun in hand (`ped_ammo_set`); it never sets weapon 0 on empty hands. **Launcher resupply (0.5.13-dev):** a
+    fighter whose launcher role is still confirmed (anti-air gunner, or a buster whose launcher give landed) gets
+    the launcher back instead: the worker re-gives that launcher, untracks it and tracks it again by explicit hash
+    with a fresh launcher budget (a twelfth of the fighter budget, at least 3 rounds). That is the Resupply path
+    itself, not a refill: re-assignment and re-arming never re-set a tracked launcher. The worker reports the
+    outcome back; the pending flag is cleared either way and the 10 s hold restarts, so a resupply that failed or
+    left the ped untracked is retried after another 10 s. If the launcher give landed but the by-hash tracking
+    failed, the worker first retries on the weapon in hand (the launcher just equipped, verified back to the
+    launcher hash) so the ped is not left untracked; if tracking still fails the role is kept for up to 3 failed
+    resupplies, after which it ends as a failed launcher role (`failLauncherRole`: buster role off, counted in
+    `launcherFails`), the empty state is cleared and the fighter returns to normal orders and a normal loadout. The war summary logs `ammo: resupply outcomes: queued Q, succeeded S, failed F, died before
+    refill D` (D = died in the Resupply empty state before rounds were confirmed again). An arm-queue item whose
+    `post_job` fails goes back to the front of the queue instead of being dropped (`ARM_RESTORE` items are paced
+    with the upgrade batches).
 - Polling: a round robin checks at most 3 fighters per tick with `ped_ammo_get`, never more than once per fighter
   every ~2 s. Any non-OK read (a dead handle, `KEROSENE_UNSUPPORTED` for a ped or weapon that is not tracked, or
   `KEROSENE_BAD_ARG` with nothing in hand) is treated as unknown, never as empty.
@@ -666,7 +1232,7 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   at `ped_arm_set` (the Heavy collection, which in this build can leave nothing in hand and used to drop the
   fighter to a T0 loadout or the bat). When `ped_give_weapon` is available the worker gives the Heavy-equivalent
   loadout directly with `giveWeaponsFor` at tier 3 (same T0 sidearm + T3 primary a Heavy escalation fighter gets,
-  never the T4 explosive), caps the rounds and tracks it; the spawn path, the arm queue, resupply and the T0
+  so never the T4 weighted mix or a launcher), caps the rounds and tracks it; the spawn path, the arm queue, resupply and the T0
   recheck all use this path. Only when every give fails does it fall back to `ped_arm_set` and the verification
   below. Without `ped_give_weapon` the old `ped_arm_set` behaviour stays.
 - **No weapon in hand fallback (0.5.11-dev, refined 0.5.12-dev):** with Escalation off (or when every give hash
@@ -690,13 +1256,9 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   fallback. The empty pass only queues this check for a finite fighter that has not reached the empty state yet
   (no When Empty action taken, no melee bat give pending or given): once per episode, then every 10 s while it
   stays marked unarmed (not counted again). When Empty Melee, Retreat and Resupply keep working exactly as
-  before. **Escalation upgrade + Finite Ammo (0.5.13-dev):** a tier rise is not a refill - the upgrade skips
-  fighters walking back to their anchor (Retreat/Resupply), and a finite-ammo fighter whose tracked gun is still
-  tracked by `ped_ammo_get` keeps that old gun, holstered or not, and whatever rounds remain (no re-give, no
-  re-cap); it is counted as kept, not upgraded. New spawns and no-weapon repairs get the new tier. Upgrade re-arms
-  are queued per fighter at most once per tier rise (later rises coalesce into the same pending item, which
-  gives the tier current when the worker runs it), sent in small batches with a short gap between them as a
-  precaution against many weapon handouts at once, and new spawns, resupply and no-weapon repairs go first.
+  before. **Escalation upgrade + Finite Ammo (0.5.13-dev):** a tier rise gives the new tier gun with a fresh
+  budget on the new hash, holds repairs during the ~1 s in-hand confirm and keeps the old tracking and rounds if the
+  give fails; the full rules, exclusions and known limits are in [Escalation](#escalation).
   **No-weapon repairs (0.5.13-dev):** a fighter that reads as empty-handed is given the loadout for the war's
   current tier (with Escalation off and Finite Ammo, the Heavy-equivalent T3 give loadout); the bat stays the
   last resort. The gun hash Ped War gave each finite-ammo fighter is remembered. `ped_ammo_get(ped, hash)`
@@ -719,13 +1281,25 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
 
 ## Police truce
 
-**Factions > Police truce** (default **off**) is an optional truce for wars in every formation (Gangs, Gangs vs
+**Police > Police truce** (default **off**) is an optional truce for wars in every formation (Gangs, Gangs vs
 Police and Random, 2-4 factions), set up by three saved settings snapshotted at war start (changing them mid-war
 takes effect next war):
 
 - **Police truce**: on/off (default off).
 - **Police needed**: 1, 2, 4, 6 or 8 ambient police in the area to trigger (default 4).
 - **Truce holdouts**: 0%, 10%, 25% or 40% of each gang keeps fighting during the truce (default 25%).
+- **Truce area (0.5.13-dev)**: Warzone only, 100 m, 200 m or 300 m around the zone centre where ambient police
+  count for the truce, are adopted as truce police and are kept (default 200 m). The effective truce area is
+  `max(live warzone radius, Truce area)`, so it is never smaller than the warzone and a warzone radius change
+  mid-war applies at once; **Warzone only** keeps the old warzone-radius detection. Tradeoff: with Police needed
+  at 1, a wide area means truces start more often and last longer.
+  Detection beyond the player's own nearby list needs a Kerosene with `peds_near_wide` (World API 1.13); on an
+  older host the truce falls back to `peds_near`, which is best effort from the player's own short list, and logs
+  `truce: this Kerosene has no peds_near_wide; the truce area is limited to the player's own nearby list (keep
+  Truce area small)` once per war. Live truce police are capped at `max(need, 8)`, never above half the ped cap
+  and nearest to the zone first; cops beyond the limit stay ambient (still counted in the diagnostic) and are
+  adopted later if slots free up. Detection itself is best effort: a dense crowd can still keep distant law peds
+  out of the scan.
 
 Saved setting note (0.5.10-dev): `values.ini` stores the list index, and adding "1 police" at index 0 shifted the
 other choices up one. A **Police needed** index saved by 0.5.9-dev or earlier now picks the next-lower count
@@ -839,17 +1413,29 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
   holdout flags are cleared and living fighters are put back on their faction sides, any surviving adopted truce
   police are released (`ped_release`, entries removed without despawn), pursuit state is reset and the 20 s
   cooldown starts. Stopping the war releases truce police and reverts relations too; the next war starts clean.
-  **Truce police that leave the zone** (for example a cop adopted out of a patrol car that drives away) are
-  released when the 1 Hz zone scan does not find them among the peds near the zone centre for 3 consecutive
-  passes (`ped_release`, blip removed, logged as `truce police: released (left the area)`, never despawned); if
-  that leaves no living truce police, the normal 3 s hysteresis ends the truce. The check uses the scan's handle
-  list only, with no extra per-ped calls, and does not touch wanted cops.
+  **Truce police that leave the truce area** (for example a cop adopted out of a patrol car that drives away)
+  are released only once they are beyond the truce area plus 50 m for 3 consecutive 1 Hz passes (`ped_release`,
+  blip removed, never despawned, logged as `truce police: released (left the truce area (D m from the zone, edge
+  E m))`). A truce cop missing from the 128-ped scan is judged by its `ped_info` position, so being crowded out
+  of the scan no longer counts as having left; a valid handle whose `ped_info` fails counts as a miss
+  (`left the truce area (position unknown)`), so it cannot hold the truce open forever. If that leaves no living
+  truce police, the normal 3 s hysteresis ends the truce. Wanted cops are untouched.
+- **Fighting in the truce area (0.5.13-dev)**: while a truce is active, the catch-up pass and the relocation
+  pass follow the truce area (the reclaim line is never inside the truce area + 50 m), so gang fighters sent
+  after truce police outside the warzone are not pulled back to the zone centre or reclaimed and respawned
+  mid-fight. For 15 s after a truce ends the wider reclaim line is kept so distant fighters can walk back, and
+  ambient recruits are not released inside truce area + 50 m while the truce runs. Engage range, pursuit caps
+  and the warzone radius itself are unchanged. Precaution: during a truce, a partner fighter on foot with no
+  target gets one walk-to-its-own-position order per truce (never repeated each tick; not for gunners, ammo
+  walkers, holdouts, animals, crews in vehicles or cops) so a combat task still aimed at another gang is
+  dropped; this is a precaution and is not proven to be the cause of gang deaths during truces.
 - **Scan diagnostics (0.5.9-dev)**: while a truce-armed war is running, the 1 Hz scan keeps the count of
-  unadopted ambient law peds in the zone (on foot + in vehicles, whether or not a truce is active) and logs at
+  unadopted ambient law peds in the truce area (on foot + in vehicles, whether or not a truce is active) and logs at
   most once per 10 s `truce: ambient law N (F on foot, V in vehicles) unadopted, P truce police live, need K,
-  zone R m`, so a log shows whether the truce is waiting for law peds or for adoptable ones. The same unadopted
-  count is the `ambient` field of the 5 s telemetry line and its war-long maximum is the `ambient peak` field of
-  the war-end truce summary.
+  zone R m, truce area A m`, so a log shows whether the truce is waiting for law peds or for adoptable ones.
+  The truce-start line and the war-start `police truce on` line also give the truce area and warzone radius. The
+  same unadopted count is the `ambient` field of the 5 s telemetry line and its war-long maximum is the
+  `ambient peak` field of the war-end truce summary.
 - **Limitations**: ambient law peds adopted by another addon or in the player's group cannot be adopted and are
   skipped; `ped_adopt` may refuse a law ped still sitting in a vehicle, and such a ped is simply retried on later
   scans; the scan sees only the nearest 128 peds of any kind around the player inside the zone radius, so in a
@@ -862,7 +1448,7 @@ are no gang or local factions, missing `ped_adopt`/`ped_release`, or holdout sid
 
 ## Moving war
 
-**Factions > Moving war** (default **off**) turns Follow-player wars into rolling road skirmishes: while you drive
+**War Zone > Moving war** (default **off**) turns Follow-player wars into rolling road skirmishes: while you drive
 fast, rival cars spawn ahead on the road, stop, unload and their crews become ordinary fighters, and the foot, car
 and transport waves pause for as long as you keep rolling. It is set up by three saved settings snapshotted at war
 start (changing them mid-war takes effect next war):
@@ -930,7 +1516,7 @@ build-validated only.
 
 ## Wanted backup
 
-**Factions > Wanted backup** (default **off**) makes the police that respond to you while wanted part of a
+**Police > Wanted backup** (default **off**) makes the police that respond to you while wanted part of a
 gang-vs-gang war. It is snapshotted at war start, so changing it takes effect next war.
 
 - **Wanted backup**: on/off (default off).
@@ -958,12 +1544,41 @@ suppressed for the whole war (clearing wanted would close the backup window the 
 setting itself is untouched (the in-game tooltip says so) and it applies again next war, or whenever Wanted
 backup is not armed.
 
+**Wanted alliance and Wanted backup together (0.5.13-dev).** The alliance does not arm the backup on its own: with
+Wanted backup off, gangs only stay friendly to the player. With Wanted backup on and the alliance active, every
+partner gang can assist against wanted police in every role (Target and Join faction A included), with the existing
+backup limits (radius, at most 6 adopted cops, ped cap, buster share, no adoption while a truce is active). In Target
+and Join faction A that eligibility exists only while the alliance is active: when it ends, the backup window closes
+with `no partner can assist in this role` and the adopted cops are released. Watching is unchanged. The war-start
+backup gate has no role check, so a Target or Join faction A war can use it as soon as the player becomes wanted.
+
+**Wanted alliance (0.5.13-dev, core behaviour, always on, no setting).** While the player has any wanted state -
+wanted stars > 0 (white, hollow or flashing), the law's wanted score > 0, or red heat > 0 (solid or hollow) - every
+partner (non-law) war faction and its holdout side is `KEROSENE_REL_COMPANION` to the player and no gang order may
+target the player, in every role: **Target and Join faction A are overridden for gangs**. Law factions, truce police,
+wanted cops and animals keep their normal relation, and gang-vs-gang fighting and the police truce rules are
+unchanged. This works with Wanted backup on or off: `wanted_state_get()` is read every war when the API has it (each
+call stamps Kerosene's heat look-on-demand). The alliance starts on the transition (relations re-applied at once and
+the fighters re-targeted, so orders on the player are replaced by a new target or a hold order), also when a war
+starts while the player is already wanted. When the state clears the alliance ends after the same 5 s delay as the
+backup and the role's relations return. A heat LOOKING read never starts the alliance and holds an active one for at
+most 8 s. The gamemode log lines are `alliance: gang factions become the player's companions (...)`,
+`alliance: off, wanted state cleared (...)`, `alliance: player ped changed; role relations re-applied` and the
+war-start line, and the summary has `player alliance: on N, off N; hostile to player: detected N (Watching N, Join
+faction A N, Target N), corrected N, hold orders N, not corrected (vehicle/aa/ammo busy) N, correction did not hold N`.
+The `hostile:` line also carries the wanted state text, the side the ped reports (`ped_get_side`) against the expected
+side, the fighter's age since first configuration and spawn kind (wave/car crew/air crew/transport/recruit/moving/
+truce cop/wanted cop), the alliance and truce flags and the fix number; `correction did not hold` is appended when the
+same fighter is detected again after a correction. The look-hold budget (8 s for backup and alliance) starts only on
+a real wanted/score/heat trigger, so flapping between LOOKING and a known heat 0 cannot restart it.
+
 **How it works (0.5.12-dev: every wanted/heat star state).** While this war has Wanted backup armed, every tick
 on the UI thread the mod makes one `wanted_state_get()` call (World API 1.11) and keeps the result in a per-tick
-snapshot used by the backup pass, the keep-wanted-down check and the telemetry line. A war without Wanted backup
-armed (toggle off, or the war / API did not qualify) never calls `wanted_state_get()`: each call drives Kerosene's
-heat watch, so those wars read only the plain wanted stars with `wanted_get()` and telemetry prints `score n/a`
-and `heat n/a`. The backup is triggered by any of the game's wanted/heat star states: the wanted stars including
+snapshot used by the backup pass, the keep-wanted-down check and the telemetry line. Since 0.5.13-dev that call is
+made every war when the API has it (the wanted alliance above uses the same snapshot), also with Wanted backup off;
+telemetry then prints the score and heat in every war. On hosts without `wanted_state_get` (older Kerosene) the mod
+reads only the plain wanted stars with `wanted_get()` and telemetry prints `score n/a` and `heat n/a`. The backup is
+triggered by any of the game's wanted/heat star states: the wanted stars including
 hollow white (`wanted > 0`), the law's wanted score (`score > 0`, which the game can raise while the stars are
 still hollow white or not yet shown - crime reported, suspect not identified) and the red heat stars (`heat > 0`,
 solid while the stars are up and hollow as the heat drains with no current description). While the records for the
@@ -992,9 +1607,50 @@ only for Join A and none for Target).
 **Vehicle busters.** At creation, each partner-faction fighter is rolled as a buster with the chosen share
 (deterministic per faction: 25 % is every 4th fighter, 50 % every 2nd). A worker job gives busters the Hauners H-AT
 launcher and frag grenades; if the give fails the buster falls back to the Heavy loadout (`ped_arm_set` tier 2).
-Under Finite Ammo the launcher is capped to the same in-hand launcher ammo the anti-air gunners use. Busters prefer
-wanted cops that are still in a vehicle and fire at the ped, never at a car handle. When a wanted cop's car
-disappears or they get out, the next target pick simply treats them as ordinary wanted cops.
+Under Finite Ammo the launcher is capped by its explicit hash to the same launcher ammo the anti-air gunners use
+(a twelfth of the fighter budget, at least 3 rounds), and the launcher hash is reported back to the fighter only
+when the tracking succeeded (`applyFiniteAmmo`; if the by-hash set fails, the worker retries on the weapon in hand,
+the launcher just equipped, and requires the launcher hash to read back; otherwise the Heavy fallback runs and
+tracks the fallback gun in hand under the finite budget where the host allows tracking - a host `KEROSENE_LIMIT`
+or a failing set can still leave that fallback ped untracked, it is not claimed to be impossible; the launcher
+role itself is what is bounded below). A buster
+whose launcher gives or re-equips keep failing has a failed launcher role (`failLauncherRole`: no longer a buster,
+no re-arm or re-roll that war, counted in `launcherFails`). The launcher is never re-set on a buster who already
+has it tracked (no fresh rounds from re-arming). Before the launcher replaces the tracker, the tracked rounds of
+his current gun are saved and restored exactly when the buster role ends (saved 0 goes to When Empty).
+
+**Launcher targeting (0.5.13-dev).** Any fighter with a confirmed launcher role (a buster whose launcher give
+landed, reported back by the arm job; the buster roll alone does not count; AA gunners use their own crew path) is
+an anti-vehicle fighter: in `retargetAll` it first looks for the nearest occupied hostile vehicle within 70 m and
+orders `ped_fight` onto the ped inside it - Fighters riding in a vehicle (wanted cops in cars, truce police vehicles,
+moving-war car crews), addon cars currently carrying a crew (the driver must be that car's own `crew[]`), and
+aircraft at or below 45 m (landed or low, the pilot must be that aircraft's own `crew[]`, so the player or a
+bodyguard in a captured vehicle is never targeted). No extra fighters are armed beyond the existing toggles: the
+Vehicle busters share (and a T4 random launcher carrier is not a launcher role: his `launcherHash` stays 0 and he
+gets no vehicle preference) and
+the anti-air crew. Hostility uses the truce/holdout-aware `areEnemiesEx`: partner gangs paused by a truce do not
+shoot each other's cars, while truce police and wanted cop vehicles stay valid targets; the player and bodyguards
+are never in the list. The vehicle pass is skipped while the fighter's role targets the player (Target, Join A).
+With no vehicle target in range it falls back to the normal nearest-enemy targeting at once (it never idles
+waiting for a car), and the wanted-cop buster preference above is unchanged for busters that do not hold a
+launcher. `backupOrderPass` leaves confirmed launcher fighters and dry ones to the vehicle pass and When Empty.
+Only while the tracked launcher is the weapon in hand is it ordered onto the vehicle target (`ped_ammo_get(hash)`
+and `ped_ammo_get(0)` both OK); otherwise a worker re-equip puts the tracked launcher back in hand (no ammo set,
+no refill; at most 3 attempts per role assignment, then the role ends as below). The World API has no
+vehicle-target combat task, so the fighter still targets a ped; whether the game fires the launcher at the vehicle
+and whether rockets hit is up to the game (an exposed shoot-at-entity / vehicle-target task would be a host
+addition). **Launchers may still be fired at people on foot:** there is no holster or weapon-switch API, so with
+no vehicle target the fighter keeps its normal orders and the game decides which weapon it uses. Ammo: a dry
+launcher fighter follows When Empty like any other gun - Melee strips the launcher and ends the role (bat + normal
+targets), Retreat runs to the anchor, Resupply runs to the anchor and a launcher resupply returns the launcher to a
+fighter whose role is still confirmed. When a launcher role ends (re-equip attempts exhausted, tracking failed
+repeatedly, or a Melee bat / other gun really landed) the launcher hash is cleared and, unless the launcher is dry
+and no saved pre-launcher count is known, one paced `ARM_RESTORE` item gives the current-tier loadout carrying the
+saved pre-launcher rifle count exactly (else `min(budget, remaining launcher rounds)`) over, so a role change never
+hands out a fresh full budget (a saved 0 is tracked at 0 rounds and left to When Empty); a failed role (see above)
+counts in `launcherFails` and ends the buster role, and the ex-fighter is left out of launcher roles for 15 s.
+**Launcher notes.** When a wanted cop's car disappears or they get out, the next target pick simply treats them as
+ordinary wanted cops (or as a foot target for a launcher fighter with no vehicle in range).
 
 **Police truce deferral.** Wanted cops are not truce police: the truce never counts, releases or restarts them, and
 they keep their flag through truce start and end. While a truce is active the backup issues no adoption and no
@@ -1016,10 +1672,18 @@ Limitations: the launcher and frag hashes are whatever Kerosene accepts - a reje
 buster falls back to the Heavy loadout; "in a vehicle" comes from `ped_info().in_vehicle`, so a cop who is still
 targeted while climbing out or getting in can be shot at on foot; busters and orders only act on peds the mod
 already tracks (cops adopted before the backup ends); a buster that died or vanished before its arm job ran is
-skipped, and the escalation re-arm can replace a buster's launcher with the tier loadout later in the war;
-eligibility only checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the all-star
-coverage (wanted stars, law wanted score, red heat stars) relies on what `wanted_state_get` reports and is not
-verified in-game yet - 0.5.12-dev and the merged 0.5.13-dev are build-validated only.
+skipped, and escalation upgrades no longer replace a buster's launcher with the tier loadout later in the war (the
+upgrade queue skips anti-air/vehicle-buster launcher roles, a tracked launcher hash and wanted cops; the
+stale-loadout guard keeps a confirmed launcher `gunHash`, and a role that ends through the normal ARM_RESTORE path
+gives the tier loadout carrying the saved rounds); the launcher
+priority targets a ped inside the vehicle, so rocket hits on vehicles are up to the game; eligibility only
+checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the all-star coverage (wanted
+stars, law wanted score, red heat stars) relies on what `wanted_state_get` reports and is not verified in-game yet -
+0.5.12-dev and the merged 0.5.13-dev are build-validated only. Launcher targeting is build-validated only too: in
+the 2026-12-22 ammo log no aircraft was downed by AA gunners, which the old code explains (launcher tracking was
+skipped when the give had not put the launcher in hand yet, the vehicle-handle fallback could never be tasked, and
+dry gunners were excluded from When Empty), but the log cannot show whether the game's AI fires a launcher at an
+aircraft once the launcher is tracked and in hand.
 
 ## Toggle combinations (0.5.13-dev)
 
@@ -1056,9 +1720,9 @@ matters:
   `aircraft skipped: needs Escalation max tier 3+ (...)` once. The Aircraft and Anti-air menu tooltips say so.
 - **Escalation off + Finite Ammo**: arms with the Heavy-equivalent give loadout instead of the Heavy
   collection; see [Finite ammo](#finite-ammo).
-- **Escalation upgrade + Finite Ammo**: tier upgrades do not refill tracked guns and skip fighters walking back
-  to their anchor; see [Finite ammo](#finite-ammo). Upgrade re-arms are paced (small batches with a short gap)
-  as a precaution against handing out many weapons at once after a big tier jump.
+- **Escalation upgrade + Finite Ammo**: a tier rise swaps a living ordinary fighter to the new tier gun with a fresh
+  budget (see [Escalation](#escalation) for what counts as landed and in hand, the skipped fighters and the known
+  limits); repair is held during the ~1 s in-hand confirm, and upgrade re-arms stay paced.
 - **No-weapon repairs keep the tier (0.5.13-dev)**: when a fighter reads as empty-handed, the repair gives the
   war's current tier loadout (T3 Heavy-equivalent when Escalation is off with Finite Ammo and `ped_give_weapon`),
   never a silent drop to T0; the bat stays the last resort. Known rounds are kept per gun, so a repair does not
@@ -1086,7 +1750,7 @@ job 8 s after death, so their world-ped slots come back and a wave's room is
 `min(max alive - alive, cap - owned live)`, where owned live excludes despawned peds. When a setting exceeds
 the cap it logs `pedwar: capped by Kerosene limit L` (L is the live host limit, 48 by default), and the first
 wave that has no room logs `pedwar: wave skipped: alive a/max m, owned o/cap c`. The effective cap is shown on
-**Safety > World ped cap** as `E peds (Kerosene limit L)`. If a spawn still returns `KEROSENE_LIMIT`, that wave
+**Reinforcements > World ped cap** as `E peds (Kerosene limit L)`. If a spawn still returns `KEROSENE_LIMIT`, that wave
 stops, a single warning is logged, and it is not retried.
 
 ## Logging
@@ -1105,6 +1769,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   where centroid and spread come from that batch's real `ped_info` positions and cover is only the *request* (the
   addon cannot see which method the engine used). Any attempt landing within 1.5 m of another living ped this war
   adds `pedwar: stacked spawn N`. The engine logs its own covered/open placement detail.
+- Spawn balance (0.5.13): `pedwar: spawn: no safe place near faction f anchor; trying anchor s of 3 on its side (d m
+  from zone centre)` when a faction or wave moves to an alternative anchor, the skip and wave-stop warnings as
+  before, `pedwar: spawn: no safe place for the last n of m ped(s) of faction f wave; wave ended, anchor not cooled
+  down`, `pedwar: spawn: deployed short: ...` (and the corner note `Ped War: side deployed short: ...`), and
+  `pedwar: wave skipped: ...` when Max alive or the ped cap leaves no room (unchanged).
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
 - Every 5 s: alive/dead per faction plus `police alive/dead` (the pseudo-faction of law recruits when the war has
@@ -1120,7 +1789,22 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Escalation (0.3.0): `pedwar: escalation tier N (weapons X, vehicles Y)` on each tier change, plus
   `pedwar: escalation upgrade: queued N fighters for tier T (re-arming N at a time, 0.5 s apart; new spawns,
   resupply and no-weapon repairs go first)` when existing fighters are upgraded (0.5.13-dev: paced, coalesced).
-  The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun; unconfirmed
+  Tier-4 gang accuracy (0.5.13-dev): one `accuracy boost: tier 4 raised N living gang fighter(s) to 75-88
+  (Assault/Cover) / 60-70 (Stand); F call(s) failed` line when the mid-war sweep first runs out of work (not one
+  line per ped); N and F are that first completed sweep's successes and failures (later returning-tier raises are
+  not added; `ped_accuracy ok/failed` in the summary counts every call).
+  The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun (a failed or
+  skipped upgrade; a landed upgrade counts in `upgrades U`). Per-fighter worker lines: `escalation upgrade: type
+  T new gun H at loadout landed, N round(s) tracked by hash (same gun re-budgeted; no second gun added | same gun
+  removed, given again and re-budgeted | old gun removed before the give, confirmed gone by read-back | old gun
+  removal not confirmed; it may stay in the inventory untracked | old gun stays in inventory untracked);
+  confirmed in hand | ; not yet in hand, delayed check queued`, `escalation upgrade: type T new gun H delayed
+  check: confirmed in hand | still not in hand after one re-equip ...`, `escalation upgrade: type T kept old gun O
+  at N round(s) after the new tier give failed | tracking failed ... rc R`, and (old gun could not be given back
+  either) `escalation upgrade: type T old gun O not re-given (rc R) after the new tier give failed (...);
+  carry-over repair capped at N round(s), no launcher: new loadout landed and tracked | gun given but its tracking
+  did not read back | melee fallback only (no-when-empty repair not needed) | nothing in hand; budgeted no-weapon
+  repair queued`; unconfirmed
   tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it (confirmed in hand; the give hands
   back one round outside the tracker)` (rate limited) or `tracked gun H could not be re-equipped; repairing to
   the <loadout> give loadout with R round(s) kept`; exhausting a fighter's repair budget logs once
@@ -1135,11 +1819,43 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Finite ammo (0.5.5): `pedwar: ammo: finite, budget B rounds per fighter, when empty: melee|retreat|resupply`
   at war start (or one `pedwar: ammo: Finite Ammo is on but this Kerosene has no ped_ammo_set; ammo stays infinite
   this war` line when the API is missing); `pedwar: ammo: fighter N empty (faction F) -> melee|retreat|resupply`
-  once per empty episode; `pedwar: ammo: ped_ammo_set(FINITE|FINITE|STRIP, B rounds) failed rc R` (or `skipped:
-  nothing in hand (rc R)`) and `pedwar: ammo: untrack (ped_ammo_set without FINITE) failed rc R` are rate limited
+  once per empty episode; `pedwar: ammo: ped_ammo_set(FINITE|FINITE|STRIP, B rounds) failed rc R; fighter stays
+  infinite` (other failures; rc 3 prints `skipped rc 3 (KEROSENE_BAD_HANDLE: ped is gone or not owned)` instead,
+  because rc 3 only means the ped is gone, dead or not owned, not an infinite-ammo verdict), `skipped: nothing in
+  hand (rc R)` and `pedwar: ammo: untrack (ped_ammo_set without FINITE) failed rc R` are rate limited
   to at most one warning per 10 s per reason, and a `KEROSENE_UNSUPPORTED` answer on a set is logged once per
   session. The 5 s telemetry line adds `ammo empty N, resupplied M (budget B)` and the war-end summary adds
   `pedwar: ammo: budget B rounds, empty N, resupplied M` when the war started with Finite Ammo on.
+- Launchers (0.5.13-dev): rate-limited (10 s, shared budget) `pedwar: launcher: ...` lines: `faction F fighter
+  armed with launcher H` (arm verdict), `faction F AA gunner has launcher H in hand -> aircraft` / `faction F
+  fighter has launcher H in hand -> vehicle (D m)` (target kind when the launcher is confirmed in hand), `faction F
+  fighter's launcher H is not in hand; queued a re-equip`, `faction F fighter's launcher H confirmed in hand`,
+  `resupply returned launcher H to a faction F fighter`, `resupply of launcher H for a faction F fighter failed rc
+  R; role kept, retried`; the `aa: faction F assigns N gunners vs air A` line shares the same rate limit and
+  `aa: faction F keeps N gunners, now vs air A` logs an aircraft switch without a crew change. The war summary adds
+  `pedwar: launchers: assignments N, confirmed N, aircraft orders N, vehicle orders N, foot orders N, re-equip
+  orders N, launcher resupplies N, dry skipped N, role ends N, arm fails N` (foot orders = passes where a
+  confirmed launcher fighter had no vehicle in range and fell back to normal targeting; dry skipped = dry launcher
+  fighters that went to When Empty; role ends = launcher roles ended on a living fighter; arm fails = anti-air arm
+  jobs that reported no tracked launcher). A war with empty fighters also logs `pedwar: ammo: resupply outcomes:
+  queued Q, succeeded S, failed F, died before refill D`.
+- Wanted alliance and hostile-to-player probe (0.5.13-dev): transitions are logged once each (`pedwar: alliance:
+  gang factions become the player's companions (wanted W, score S, heat H, role R); ...` and `pedwar: alliance: off,
+  wanted state cleared (...); role relations restored`), a player ped change is logged, and each war logs the start
+  line or `alliance: player not wanted at war start`. With World API 1.14 `ped_targets_player` the probe logs at
+  most one line per 10 s: `pedwar: hostile: faction F role R targets the player at D m; ...` with how it was handled
+  (`normal target`, `hold order`, or `side and player relation re-applied, not re-tasked (in a vehicle|aa gunner|ammo walk-back|pending arm/resupply)`, logged on its own 10 s throttle),
+  the wanted text, side against expected side, age and spawn kind, alliance and truce flags, and `correction did not
+  hold` on a repeat detection; police (law factions, truce police, wanted cops) and animals are never probed or
+  re-tasked, a busy fighter keeps his side and player relation re-applied without a task change, and a probe never cancels a run-back, resupply or launcher arm. Since ABI 1.15 the line also carries the real distance and
+  `hurt by player yes|no|unknown`, the correction says `tasks cleared`/`clear failed`/`no task clear` + `order next
+  tick`, a retaliation window logs `retaliation window, not corrected`, each war logs `api 1.15 missing: ...` or
+  the present calls, and the summary adds `hostile follow-up: hurt by player N, retaliation windows N, retaliation
+  holds N, clears ok N, failed N, re-orders next tick N; forget ok N, refused (unsafe) N, failed N`; the alliance line ends `correction did not hold N, held
+  after correction N` (the second counts corrections whose back-off expired and the next probe was clean). New wave/relocate fighters get their army side (or truce holdout side) right after spawn on the worker, so they never wait in the game's default group for a UI tick. Summary line: `pedwar:
+  player alliance: on N, off N; hostile to player: detected N (Watching N, Join faction A N, Target N), corrected N,
+  hold orders N, not corrected (vehicle/aa/ammo busy) N, correction did not hold N`. The telemetry line carries
+  `ally 0/1 hostile D/C`.
 - No-weapon fallback (0.5.11-dev, refined 0.5.12-dev): `pedwar: armed: no weapon in hand after <step>; trying
   the T0 give loadout` (or `giving the melee fallback`, or `no ped_give_weapon to fall back on, normal fight
   orders stay`), `pedwar: armed: fighter had no weapon in hand; gave the melee fallback (baseball bat)`,
@@ -1176,12 +1892,13 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   cops (...)`, `backup: wanted state (wanted W, score S, heat H look|unsupported): ...`,
   `backup: wanted cop died|released (reason)`, `backup: over after T s: wanted/heat state cleared (...), ...`,
   `backup: armed N busters (...)` and rate-limited `backup: ...` warnings. The 5 s telemetry line adds `backup A
-  wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when this war has no Wanted backup
-  armed or `wanted_state_get` is unavailable, `heat` prints `look` while the records are being looked for);
-  `wanted_state_get` is not called at all while Wanted backup is not armed for the war. The war-end summary adds
+  wanted W score S heat H cops C busters B` (`score` and `heat` print `n/a` when `wanted_state_get` is unavailable,
+  `heat` prints `look` while the records are being looked for; 0.5.13 wanted alliance: `wanted_state_get` is read
+  during every war, also without Wanted backup armed). The war-end summary adds
   `wanted backup: starts S, active T s, cops adopted A, killed K, released R, buster orders N` when the war
   started with it armed. 0.5.13: `backup: no partner can assist in this role (Target); wanted cops not adopted`
-  once when the role leaves no partner to assist, and one `recruit scan: N law peds left for wanted backup`
+  once when the role leaves no partner to assist (in Target, and in Join faction A when no faction 0 is present, that
+  is now only while the wanted alliance is not active), and one `recruit scan: N law peds left for wanted backup`
   per war while a backup window holds law recruits back for the wanted cops.
 - Toggle combinations (0.5.13-dev): `aircraft skipped: needs Escalation max tier 3+ (...)` once at war start
   when Aircraft is on but the war's Max tier is below 3; `police truce on (need N, holdouts P%, reserving up to K
@@ -1208,7 +1925,9 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - War end: winner, end reason, duration, first death time, deaths per faction, `police A alive/D dead`, pushes,
   waves, `cars sent/arrived/gave up/unloaded`, `aircraft sent S, lost L, rappelled R`, `near cover: on|off`,
   `pursuit orders N, fights started M`, and with escalation on when the war started
-  `max tier T, upgrades U, weapon gives ok/failed`,
+  `max tier T, upgrades U, weapon gives ok/failed`, and once if any landed `T4 primary mix given: N primary(s)
+  landed: assault rifle A, LMG L, marksman/sniper M, launcher R` (0.5.13-dev, per-war counts by weapon kind,
+  not a line per fighter),
   plus `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls. The transport
   cleanup line is logged on every stop path.
 - Pursuit (0.2.3): `pedwar: pursuit: faction f -> faction g (d m)` once per target change and
@@ -1272,8 +1991,16 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   addon with the game's 64-bit MurmurHash3 model-key algorithm.
 - Safety cap is enforced at spawn time; lowering it during a running war does not despawn existing fighters.
 - **Ped current target:** the World API exposes `ped_info` flags (including `IN_COMBAT`) but no current-target
-  handle, so whether a spawned ped is targeting the player cannot be read; the addon logs that limitation once
-  per war instead of guessing.
+  handle. Without World API 1.14 `ped_targets_player`, whether a spawned ped is targeting the player cannot be read;
+  the addon logs that limitation once per war instead of guessing. With 1.14 the round-robin probe described above
+  reads it (about two `ped_targets_player` calls per tick) and corrects friendly fighters who target the player;
+  with ABI 1.15 `ped_clear_tasks` the old task is cleared before the new order (next tick), plus `player_ped`,
+  `ped_hurt_by_player` and `player_side_relation_ex` for the player handle, the hurt probe and the one-way
+  shootable relation. Whether the clear replaces the old task reliably in-game is unverified.
+- **Hurt by player:** `ped_hurt_by_player` is sticky (the game's damage record is not cleared by the addon), so the
+  addon only sees a 0 -> 1 change and the 15 s retaliation window is one-time per fighter. Near misses and splash
+  damage the game does not attribute to the player are not seen. The whole retaliation default is isolated in
+  `retaliationWindowHolds` and switched by `g_retaliationEnabled`.
 - Animal flee (`TASK_FLEE_PED`) is deliberately never used: it crashes this game build.
 
 ## FAQ
@@ -1346,7 +2073,7 @@ every 5 s, spawn, car, air and transport events, and a war-end summary. See [Log
   cap (`Max World Peds`, default 48) or the vehicle cap was reached, usually with dead fighters still awaiting
   their 8 s corpse clean-up or with another addon holding slots. The next wave retries; raise **Max World Peds**
   under Kerosene's **Settings > Advanced > Addon Settings > Limits** (range 8..512) or lower **Max total peds** /
-  **Max cars alive** if it keeps happening. **Safety > Clean up now** despawns everything Ped War owns.
+  **Max cars alive** if it keeps happening. **Clean up now** (on the Ped War page) despawns everything Ped War owns.
 - **Something goes wrong in game** - filter `ViceHook.log` for `pedwar:` and attach those lines to a bug report.
 
 ## Related projects

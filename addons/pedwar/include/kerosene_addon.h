@@ -11,13 +11,19 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.12, minor 12) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.20, minor 20) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
  * body_shape_model_info and body_shape_copy_from_model after world_ped_limit; 1.11 appends wanted_state_get after
  * body_shape_copy_from_model; 1.12 appends spawn_vehicle_crew_model, spawn_air_crew_model and spawn_boat_crew_model
- * after wanted_state_get). Check KEROSENE_API_HAS(api, field)
+ * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
+ * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
+ * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player; 1.17 appends
+ * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat; 1.19 appends
+ * ped_remove_weapon_wait after heat_area_get; 1.20 adds no field or table entry: it is the indoor floor placement
+ * behaviour behind KEROSENE_SPAWN_AVOID_ROOF and the new KEROSENE_SPAWN_NO_STREET_FALLBACK flag bit, which older
+ * hosts ignore). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -32,7 +38,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 12u
+#define KEROSENE_ADDON_ABI_MINOR 20u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -636,7 +642,12 @@ enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1, KEROSENE_SPAWN_WATER = 
 enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
        KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
        KEROSENE_SPAWN_USE_PLACEMENT = 16,
-       KEROSENE_SPAWN_PREFER_COVER = 32 };  /* soft: score cover, but never fail the query when there is none */
+       KEROSENE_SPAWN_PREFER_COVER = 32,  /* soft: score cover, but never fail the query when there is none */
+       /* Fork minor 20: with AVOID_ROOF and the player under a roof, never fall back to street-level points outside.
+        * An ally call sets it so the allies are only placed on the player's floor inside the building; a war leaves it
+        * clear and may fall back to confirmed street-level points outside (still KEROSENE_NOT_FOUND when none
+        * qualifies). Older hosts ignore the bit, so the call behaves as before there. */
+       KEROSENE_SPAWN_NO_STREET_FALLBACK = 64 };
 
 /* vehicle_info: what a vehicle is and where. size = sizeof(KeroVehicleInfoV1); it may be read on any vehicle. */
 typedef struct KeroVehicleInfoV1 {
@@ -787,6 +798,30 @@ typedef struct KeroBodyModelInfoV1 {
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
 
 /* Pass api->context as the first argument of every call. Callbacks run on the UI fiber and must not wait. */
+/* Flags for KeroHeatAreaV1.flags and heat_area_get (fork ABI 1.18, minor 18).
+ * KEROSENE_HEAT_AREA_LOOKING: no area is known yet; the police-record look is under way or comes next.
+ * KEROSENE_HEAT_AREA_UNSUPPORTED: heat is not available on this game build (heat_area_get returns KEROSENE_UNSUPPORTED). */
+enum {
+    KEROSENE_HEAT_AREA_LOOKING = 1,
+    KEROSENE_HEAT_AREA_UNSUPPORTED = 2
+};
+/* What the police (heat) records currently say about the police search area (fork ABI 1.18, minor 18). This is read
+ * from fields of the game's heat records that no game observation has confirmed yet: the centre is read from
+ * record+0x100 (x, y, z; the notes' copy+0xD0) and the radius from record+0x110 (copy+0xE0). It is EXPECTED TO MATCH
+ * THE SEARCH CIRCLE the minimap draws, UNVERIFIED IN GAME; treat it as a hypothesis. The z value is range-checked but
+ * its meaning is not evidenced and it is not used for the inside test (2D distance only). */
+typedef struct KeroHeatAreaV1 {
+    uint32_t size;            /* sizeof(KeroHeatAreaV1); in: 0 or at least the struct size */
+    KeroVec3 centre;          /* x, y from record+0x100; z from record+0x108 (checked finite/in range, unused) */
+    float radius;             /* metres, record+0x110; plausible range 20..2000 */
+    int32_t tier;             /* heat tier 1..6 of the chosen record; 0 when no area is known */
+    int32_t records;          /* police records known now; valid_records = those holding a plausible area */
+    int32_t valid_records;
+    int32_t player_inside;    /* 1 when the player is within radius of the centre, 2D distance; else 0 */
+    float player_distance;    /* 2D metres from the player to the centre; 0 when no area is known */
+    uint32_t flags;           /* KEROSENE_HEAT_AREA_LOOKING / KEROSENE_HEAT_AREA_UNSUPPORTED */
+} KeroHeatAreaV1;
+
 typedef struct KeroseneApiV1 {
     uint32_t size;
     uint32_t abi_major;
@@ -1144,8 +1179,21 @@ typedef struct KeroseneApiV1 {
 
     /* Placement (worker fiber). find_spawn_point samples rings around query->centre, asking the game for collision,
      * pavement/road nodes, roofs, line of sight and cover; it falls back to a ground snap. Returns KEROSENE_OK and
-     * fills out, or KEROSENE_ERROR. spawn_ped_placed finds a point first when KEROSENE_SPAWN_USE_PLACEMENT is set,
-     * otherwise it spawns at query->centre (a null query means the player); it is spawn_ped with placement. */
+     * fills out, KEROSENE_NOT_FOUND when AVOID_ROOF is set and the player is known but no ring fallback within 60 m
+     * of the player passed the roof/interior check (nothing placed, remembered or logged beyond a rate-limited
+     * "no safe spawn point" line), or KEROSENE_ERROR for other failures. spawn_ped_placed finds a point first when
+     * KEROSENE_SPAWN_USE_PLACEMENT is set, otherwise it spawns at query->centre (a null query means the player);
+     * it is spawn_ped with placement, returns KEROSENE_NOT_FOUND the same way without spawning anything, and
+     * checks its fallback nudge with the same rule.
+     * Fork minor 20: with AVOID_ROOF and the player under a roof, a foot query looks for the player's own floor
+     * inside the building: the requested ring, then near-player steps with falling clearance, then for a war
+     * (KEROSENE_SPAWN_NO_STREET_FALLBACK clear) confirmed street-level points outside within 60 m of the player;
+     * with the flag set (ally calls) the street fallback is skipped. Methods: "indoor floor", "indoor floor+cover",
+     * "indoor floor (open)", "indoor floor (near player, N m clear)", "level floor in view" (a confirmed floor at
+     * the player's level with a clear line from him; KEROSENE_SPAWN_NO_STREET_FALLBACK only), "street fallback",
+     * "street fallback (open)". KEROSENE_NOT_ACTIVE if the addon was deactivated during the search; a search
+     * interrupted by the player changing floor or building returns KEROSENE_NOT_FOUND and logs an "interrupted"
+     * line instead of "no safe spawn point". Outdoor queries are unchanged. */
     int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
     int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
                                              KeroHandle* out);
@@ -1554,6 +1602,134 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* spawn_boat_crew_model)(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
                                                   uint64_t crew_model, KeroHandle* out_vehicle, KeroHandle* out_peds,
                                                   uint32_t peds_cap);
+
+    /* peds_near_wide (fork ABI 1.13, minor 13): appended after spawn_boat_crew_model. UI fiber only, like peds_near.
+     * Same arguments and rules as peds_near (an all-zero pos means the player, entries are within `radius` of pos,
+     * nearest first, at most `cap`), but it is not limited to the player's own short nearby list: a cached walk
+     * starts from that list, expands the nearby lists of the peds found (farthest from the player first) and adds
+     * the occupants of nearby vehicles, a couple of lists per frame while callers keep asking. Best effort: the
+     * walk covers a bounded number of lists per cycle, results are reused for a short time and filtered again on
+     * every call, so a crowd can keep distant peds out. Returns the number of handles written. */
+    uint32_t(KEROSENE_CALL* peds_near_wide)(void* ctx, KeroVec3 pos, float radius, KeroHandle* out, uint32_t cap);
+
+    /* ped_targets_player (fork ABI 1.14, minor 14): appended after peds_near_wide. UI fiber only, read-only. Sets *out
+     * to 1 when `ped` is in combat with the player's ped (IS_PED_IN_COMBAT(ped, player), the guarded route core uses)
+     * and 0 otherwise; *out is set to 0 on every failure when out is not NULL. Returns KEROSENE_OK, KEROSENE_BAD_ARG
+     * (out is NULL), KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE (addon not active) or
+     * KEROSENE_ERROR (no player ped). It never uses GET_CURRENT_TARGET_FOR_PED, which faulted on fresh peds. */
+    int32_t(KEROSENE_CALL* ped_targets_player)(void* ctx, KeroHandle ped, int32_t* out);
+
+    /* ped_clear_tasks (fork ABI 1.15, minor 15): appended after ped_targets_player. UI fiber only. Clears the ped's
+     * tasks with the guarded CLEAR_PED_TASKS core already uses (not the immediate variant). Same taskable rules as
+     * ped_fight. Refuses the player's own ped and any ped sitting in a vehicle (KEROSENE_BAD_ARG), so it cannot be
+     * used to empty a vehicle; a task such as a combat task left on a fighter can be dropped without touching the
+     * game's relationship groups. Returns KEROSENE_OK, KEROSENE_BAD_ARG (player's ped or in a vehicle),
+     * KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (native faulted or not
+     * available in this build). */
+    int32_t(KEROSENE_CALL* ped_clear_tasks)(void* ctx, KeroHandle ped);
+
+    /* player_ped (fork ABI 1.15, minor 15): appended after ped_clear_tasks. UI fiber only, read-only. *out is set to
+     * the zero handle first; on success it receives the player's ped handle. Returns KEROSENE_OK, KEROSENE_BAD_ARG
+     * (out is NULL), KEROSENE_BAD_HANDLE (no living player ped) or KEROSENE_NOT_ACTIVE. The handle is the same one
+     * ped_info, ped_targets_player and the ped_* calls accept; ped_fight accepts it as the
+     * target. Do not give the player's own ped orders. */
+    int32_t(KEROSENE_CALL* player_ped)(void* ctx, KeroHandle* out);
+
+    /* ped_hurt_by_player (fork ABI 1.15, minor 15): appended after player_ped. UI fiber only, read-only. Sets *out to
+     * 1 when the game records that `ped` has been damaged by the player's ped (guarded
+     * HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(ped, player, TRUE, FALSE)), else 0; *out is zero on every failure when out
+     * is not NULL. Kerosene never clears the game's damage record here, but core code does clear damage records itself
+     * (the guard reclaim in Bodyguards, the sandbox helpers), and a dead or downed ped gives KEROSENE_BAD_HANDLE, so
+     * a lethal hit cannot be read back. The answer is sticky until the game clears the record (it does not say when
+     * the hit happened), and it may not cover near misses or splash damage the game does not attribute to the
+     * player. Returns KEROSENE_OK, KEROSENE_BAD_ARG (out is NULL), KEROSENE_BAD_HANDLE
+     * (gone, dead, not a ped or the player's own ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (no player ped, or the
+     * native faulted / is not available in this build). */
+    int32_t(KEROSENE_CALL* ped_hurt_by_player)(void* ctx, KeroHandle ped, int32_t* out);
+
+    /* player_side_relation_ex (fork ABI 1.15, minor 15): appended after ped_hurt_by_player. Like
+     * player_side_relation, but the two directions are written separately: `side_to_player` is how your side feels
+     * about the player's relationship group, `player_to_side` how the player's group feels about your side. Same
+     * validation and ownership as player_side_relation (your own side only; each level is KEROSENE_REL_*;
+     * KEROSENE_BAD_ARG for a bad level, a side you do not own, or the player's own group). Writing the player's
+     * side NEUTRAL while the side stays RESPECT/COMPANION is intended to let the player aim at and shoot the
+     * side's peds while they stay friendly towards the player; that crosshair effect is intended but untested in
+     * game (no Kerosene code reads either direction for its friendly-target checks). player_side_relation still
+     * writes both ways with one level. Returns KEROSENE_OK when both writes succeed, KEROSENE_ERROR when either
+     * write fails (for example the relation native is unavailable or faulted). On addon stop/reload both directions
+     * with the player's group are set back to KEROSENE_REL_NEUTRAL before the side is removed. */
+    int32_t(KEROSENE_CALL* player_side_relation_ex)(void* ctx, uint32_t side, int32_t side_to_player,
+                                                    int32_t player_to_side);
+
+    /* ped_forget_player (fork ABI 1.15, minor 15): appended after player_side_relation_ex. UI fiber only. The
+     * reclaim sequence core uses for a guard that turned on the player (bodyguards.cpp reclaim), without the side
+     * reset (the addon owns its sides): guarded CLEAR_PED_TASKS_IMMEDIATELY (not CLEAR_PED_TASKS), guarded
+     * PED::_REMOVE_TARGET(ped, player) and guarded CLEAR_ENTITY_LAST_DAMAGE_ENTITY(ped). After it, an order such as
+     * ped_fight or ped_go_to may follow in the same tick; ped_targets_player reads 0 once combat ends and
+     * ped_hurt_by_player reads 0 (its damage record is cleared). Side effects of the immediate clear: the ped drops
+     * its current task at once (any animation in progress snaps or blends out, a weapon in hand stays in hand, and
+     * nothing is returned to the inventory). Living, non-player, on-foot ped only. Refuses the player's own ped,
+     * any ped in a vehicle or getting in or out of one, and a ped in an unsafe state for an immediate clear
+     * (climbing, vaulting, downed, ragdolling or in the air) with KEROSENE_BAD_ARG. Returns KEROSENE_OK, KEROSENE_BAD_ARG,
+     * KEROSENE_BAD_HANDLE (gone, dead or not a ped), KEROSENE_NOT_ACTIVE or KEROSENE_ERROR (no living player ped,
+     * or a native faulted or is unavailable). */
+    int32_t(KEROSENE_CALL* ped_forget_player)(void* ctx, KeroHandle ped);
+
+    /* freecam_pos (fork ABI 1.16, minor 16): appended after ped_forget_player. UI fiber only, read-only; reads
+     * positions the host already holds in memory (no natives). *out is set to the position of the active creator /
+     * free camera: the Spooner Mode camera while Spooner Mode is on, otherwise Detached Freecam / Ghost Observer
+     * (it is the character's own position while the camera is in its no-clip fallback). Returns KEROSENE_OK with
+     * *out = that position; KEROSENE_NOT_FOUND when no free camera is active right now (a non-error: the player is
+     * on the normal gameplay camera), with *out zeroed; KEROSENE_BAD_ARG when out is NULL (nothing is written);
+     * KEROSENE_NOT_ACTIVE when the addon context is not yours. *out is zeroed on every failure when out is not
+     * NULL. */
+    int32_t(KEROSENE_CALL* freecam_pos)(void* ctx, KeroVec3* out);
+    /* ped_vehicle_combat (fork ABI 1.17, minor 17): appended after freecam_pos. UI fiber; an owned-style ped that is
+     * not the player's own ped. Sets the game's combat attributes behind firing from a vehicle: on != 0 turns
+     * DoDrivebys and UseVehicle on and LeaveVehicles off; on == 0 turns DoDrivebys and UseVehicle off and
+     * LeaveVehicles on. Only those three SET_PED_COMBAT_ATTRIBUTES flags are written (fault-guarded, through the
+     * build's own attribute ids); the ped's combat style from ped_combat_style is not disturbed, and the two calls
+     * can be made in either order because ped_combat_style does not touch these three flags. Whether the game then
+     * actually fires from a vehicle seat (a helicopter passenger seat in particular) is unverified in game.
+     * Returns KEROSENE_OK; KEROSENE_BAD_HANDLE when ped is gone, dead or not a ped; KEROSENE_BAD_ARG for the
+     * player's own ped; KEROSENE_NOT_ACTIVE; KEROSENE_ERROR when the attribute native is unusable or faults. */
+    int32_t(KEROSENE_CALL* ped_vehicle_combat)(void* ctx, KeroHandle ped, int32_t on);
+    /* heat_area_get (fork ABI 1.18, minor 18): appended after ped_vehicle_combat. UI fiber only; read-only. *out is
+     * zeroed first (size filled in), then filled from the police heat records the wanted_state_get watch already
+     * knows (no new scan, no writes, no memory search; each record is re-checked with the same record test and a
+     * fault-guarded read of record+0x100..0x117). It keeps the same record look going as wanted_state_get (the
+     * watch is stamped with the wanted level and score read now). The centre and radius are EXPECTED TO MATCH THE
+     * SEARCH CIRCLE the minimap draws, UNVERIFIED IN GAME (z is read and range-checked only). Records with
+     * non-finite values, coordinates outside the world bounds, a centre at (0,0) or a radius outside 20..2000 m are
+     * ignored; with several usable records the one containing the player wins, else the nearest centre; the chosen
+     * area is logged (at most every 10 s, or when it changes) with the offsets read, x/y/z, radius, tier, player
+     * distance, inside yes/no and any usable records that disagree.
+     * Returns KEROSENE_OK with a usable area; KEROSENE_NOT_FOUND when no record holds a usable area (flags say
+     * whether a look is under way: KEROSENE_HEAT_AREA_LOOKING); KEROSENE_UNSUPPORTED on a game build without heat
+     * (flags KEROSENE_HEAT_AREA_UNSUPPORTED); KEROSENE_BAD_ARG (null out, or a non-zero size smaller than the
+     * struct; nothing written); KEROSENE_NOT_ACTIVE. *out is otherwise zeroed except size and flags on failure. */
+    int32_t(KEROSENE_CALL* heat_area_get)(void* ctx, KeroHeatAreaV1* out);
+    /* ped_remove_weapon_wait (fork ABI 1.19, minor 19): appended after heat_area_get. WORKER FIBER ONLY (the same
+     * fiber rule as ped_give_weapon; it WAITs on the game, as pedammo's strip does). Asks the game to remove the ped's
+     * weapon_hash through its carry-class remove transaction (_REMOVE_PED_WEAPONS_OF_TYPE: one body-carried weapon of
+     * the class of weapon_hash per call, 3 long gun, 2 handgun, 1 one-of-a-kind) and waits, bounded (at most 6 calls,
+     * at most 45 frames each; worst case 270 frames, about 4.5 s at 60 fps), until weapon_hash is read back gone from
+     * BOTH guarded reads: IS_PED_CARRYING_WEAPON (the body-carried set the removal takes from) and HAS_PED_GOT_WEAPON
+     * (has it at all, body or stored). The game's removal takes the FIRST body-carried weapon of the class, which may
+     * be ANOTHER weapon of the same class than weapon_hash (the call loops, like core's clearKind, to reach
+     * weapon_hash, and other weapons of that class may also be taken); a sidearm in another class stays, nothing is
+     * dropped or stored, only body-carried weapons are touched (a stored-only copy is not removed and counts as not
+     * gone). The ped must be alive and owned or spawned by this addon; after every WAIT the addon must still be active
+     * and the ped still taskable and owned, else the call stops touching it. Whether the game's own removal behaves
+     * for every NPC ped in game is unverified.
+     * Returns KEROSENE_OK only when the read-back confirmed weapon_hash is no longer on the ped; KEROSENE_NOT_FOUND
+     * when the ped did not have weapon_hash before any call (nothing removed); KEROSENE_BAD_ARG when weapon_hash is 0
+     * or its carry class is not one of the three (not limited, e.g. melee/throwables, or an unknown hash; nothing
+     * removed); KEROSENE_BAD_HANDLE (gone, dead, not a ped, or not this addon's ped); KEROSENE_WRONG_FIBER outside the
+     * worker fiber; KEROSENE_ERROR when removal is NOT confirmed gone (reads unavailable/faulted, the removal native
+     * unusable or faulted, a call took nothing away, weapon_hash was still read on the ped when the bound ran out, or
+     * the wait stopped because the addon stopped or the ped was no longer taskable/owned); KEROSENE_NOT_ACTIVE. */
+    int32_t(KEROSENE_CALL* ped_remove_weapon_wait)(void* ctx, KeroHandle ped, uint32_t weapon_hash);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */

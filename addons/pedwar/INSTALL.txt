@@ -24,9 +24,21 @@ anti-air run only when the war's Max tier is 3 or more, the Police truce
 reserves ped slots for its police, Wanted backup works in any formation with
 a partner (never adopting in the Target role), tier upgrades do not
 refill finite ammo and are paced, empty-hand repairs give the current
-tier's weapons, wanted cops get a small slot reserve, and a failed boat
-pick falls back to one other enabled transport), all under
-Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
+tier's weapons, wanted cops get a small slot reserve, a failed boat
+pick falls back to one other enabled transport, and the Police truce
+covers a wider Truce area (Warzone only / 100 / 200 / 300 m, default
+200 m) beyond the warzone radius - needs Kerosene with World API 1.13
+(`peds_near_wide`) for areas beyond your own nearby list, best effort
+otherwise - and caps live truce police at max(need, 8)); 0.5.13-dev also makes a wanted alliance
+core behaviour (always on, no setting): while the player has any wanted state (white/red stars, law
+score or heat) every gang faction and holdout is the player's companion in every role, Target and
+Join faction A included, and friendly fighters that still target the player are detected through
+World API 1.14 (ped_targets_player) and re-tasked (needs Kerosene with World API 1.14 for the
+detection; ABI 1.15 adds ped_clear_tasks, ped_forget_player, player_ped, ped_hurt_by_player and player_side_relation_ex:
+task clear before the new order, the real player handle, the hurt-by-player probe and the
+one-way friendly relation believed to make gangs shootable; the alliance works on older hosts that
+have wanted_state_get); all under
+Addons > Ped War in the Kerosene menu. Manhunt toggle (off by default; build-validated only, not verified in game): during a police truce partner gangs actively hunt hostile law and holdouts, truce police and law factions hunt back, and with Ally assist on allies hunt hostile law out to 150 m. ABI 1.16 adds freecam_pos: in Fixed at start mode the zone centre can be the active creator/free camera X/Y with the player Z kept (expected, unverified in game), else the player position. Ally assist (off by default, 0.5.13-dev, build-validated only): a menu action or rebindable hotkey (default F9) calls up to 3/5/7 local allies from the gang model pools to fight ambient law enforcement surrounding the player; optional auto-offer note only; standalone or during a war; allies have their own companion blip and no When Empty/resupply; no interior/aiming signal, Keep allies in the search circle (off by default, needs Kerosene ABI 1.18 heat_area_get, unverified in game): when you are inside the police search circle the addon tries to keep allies inside it (spawning only; the host does not strictly enforce max_radius, inside/outside counts are logged). law AI reaction unverified in game. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
 Ped War is MIT-licensed. Source and releases:
@@ -110,6 +122,11 @@ INSTALL
 
 4. Start the game, open the Kerosene menu, go to Addons > Ped War, and press
    Start War. Settings are saved between sessions in Kerosene's values.ini.
+   The Ped War page holds the actions (Start War, Status, Clean up now), then
+   Intensity and Zone radius (Quick settings), then one link per page in war
+   setup order: War Zone, Factions, Combat, Reinforcements,
+   Escalation & aircraft, Police, Ally assist, You & display. Each page groups
+   its rows under short headers.
 
 Nothing else is needed: no installer, no admin rights, no internet.
 
@@ -120,6 +137,19 @@ UPGRADING
 Replace PedWar.asi with the new one. The addon-only zip is enough; your
 Kerosene stays as it is. If a release note says the addon now needs a newer
 World API, update Kerosene too (or use the with-Kerosene zip).
+
+0.5.13-dev regroups the menu: new Police page (Police truce and Wanted backup
+rows), Moving war under War Zone, Combat style and Spawn near cover under
+Combat, recruits and Max total peds under Reinforcements, Clean up now on the
+Ped War page. Your saved settings in values.ini carry over unchanged (do not
+delete, move or edit values.ini); the moved rows keep their old saved keys
+through hidden legacy rows. 0.5.13-dev also lets aircraft passengers (never the
+pilot) try a stronger seat gun before the normal seat gun: AdB M350 at tier 3
+and up, then Kozlov KZ-59, then Duke 556. Whether
+a seated passenger actually fires a rifle or machine gun from a helicopter seat
+is unverified in game. An "Aircraft launchers" value saved by an older
+0.5.13-dev build is ignored harmlessly. The ground anti-air and buster
+launchers are unchanged.
 
 
 UNINSTALL
@@ -151,6 +181,11 @@ TROUBLESHOOTING
 - Trains are disabled (since 0.5.4). The game build can fault on a spawned train, so
   the saved toggle is ignored, the menu row reads "Trains (disabled: unsafe)",
   and no train spawn or speed call is made.
+- Looking for a row that moved (0.5.13-dev): Clean up now is on the Addons >
+  Ped War page; Max total peds and the World ped cap info row are on
+  Reinforcements; Moving war is on War Zone; Combat style and Spawn near cover
+  are on Combat; Police truce and Wanted backup rows are on the Police page;
+  Ambient recruits and Recruit radius are on Reinforcements.
 
 
 LICENCES
