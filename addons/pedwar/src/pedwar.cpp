@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -196,6 +197,12 @@ int g_escAirMode = 0;
 // 0 Circle & shoot, 1 Land & rappel
 int g_aaGangs = 1;
 // 0.5.0: non-law factions put gunners on incoming aircraft
+// 0.5.13 launcher frequency: share of the tier-4 primary draw that is a launcher. 0 = Low (10 %), 1 = Normal (20 %,
+// default), 2 = High (30 %). Written by the menu callback on the UI fiber, read by the worker fiber's T4 pick
+// (pickT4Weighted) and the UI resupply permit decision through this atomic, so a change applies to later draws.
+constexpr int kLauncherFreqCount = 3;
+constexpr int kLauncherFreqPct[kLauncherFreqCount] = {10, 20, 30};
+std::atomic<int> g_launcherFreqIdx{1};
 
 // Ambient recruits (0.5.0, core): adopt nearby gang/law peds into the war. 0 turns it off; the cap is the only
 // off switch otherwise. A radius of 0 follows the zone radius.
@@ -472,6 +479,21 @@ std::atomic<bool> g_spawnNoSafe{false};  // why g_spawnFailed was raised: no saf
 std::atomic<unsigned> g_noSafeDeployMask{0};  // sides with zero spawned peds whose deployment group hit no-safe answers
 std::atomic<double> g_waveAnchorCooldownUntil[kMaxFactions]{};  // per faction; reset in startWar
 std::atomic<unsigned> g_warEpoch{0};
+// 0.5.13 launcher frequency (B): in-flight resupply launcher permissions per faction (queued + at the worker),
+// owned by the UI fiber; the token below releases its own count on every exit (result drained or dropped, item
+// dropped, queue cleared, war stopped). Reset at war start/stop and addon init.
+std::atomic<int> g_launcherPermits[kMaxFactions]{};
+struct LauncherPermit {
+    int faction = -1;
+    unsigned epoch = 0;
+    ~LauncherPermit() {
+        if (faction < 0 || faction >= kMaxFactions || epoch == 0) return;
+        if (epoch != g_warEpoch.load()) return;  // an earlier war: its counters were already reset
+        int cur = g_launcherPermits[faction].load();
+        while (cur > 0 && !g_launcherPermits[faction].compare_exchange_weak(cur, cur - 1)) {
+        }
+    }
+};
 
 KeroMenu g_root = 0, g_zoneMenu = 0, g_factionsMenu = 0, g_reinfMenu = 0, g_youMenu = 0, g_safetyMenu = 0;
 KeroMenu g_combatMenu = 0;
@@ -995,6 +1017,9 @@ int g_launcherRoleEnds = 0, g_launcherArmFails = 0;
 // 0.5.13 review: When Empty resupply outcomes for the war summary (queued, succeeded = g_ammoResupplied, failed
 // = worker answered non-OK, died while running back = died with the resupply empty state and not yet counting).
 int g_resupplyQueued = 0, g_resupplyFailed = 0, g_resupplyDied = 0;
+// 0.5.13 launcher frequency (B/E): normal resupplies refused the launcher draw by the carrier limit, and AA crew
+// assignments made while a police truce was active (rival partner aircraft target). Per war, UI fiber writes.
+int g_launcherResupplyRefused = 0, g_aaAssignsTruce = 0;
 int g_stalemateDeaths = 0;
 float g_stalemateHp = -1.f;
 double g_lastDeathTime = 0.0;
@@ -1401,19 +1426,25 @@ const uint32_t kTierWeapons[4][5] = {
 const int kTierWeaponCount[4] = {4, 4, 4, 5};
 const char* const kTierNames[5] = {"T0", "T1", "T2", "T3", "T4"};
 
-// 0.5.13 gear-weapons: T4 weighted primary mix (ordinary fighters of every faction, law included, share this
-// code). Named weights, total 100 (static_assert below): assault rifles 55 % (KZ-59 40, Duke 556 15), LMG 20 %
-// (M350), marksman/heavy sniper 15 % (M306 10, FF-50 5), launchers 10 % (the H-AT share; BC1A27DB is only a
-// substitute for this share, it has no weight of its own). Blacklisted entries and entries that already failed a
-// give in this call are skipped and their weight is redistributed over the rest.
+// 0.5.13 gear-weapons + launcher frequency lane: T4 weighted primary mix (ordinary fighters of every faction, law
+// included, share this draw). Ordinary gun weights keep their named relative proportions: assault rifles 55/90
+// (KZ-59 40, Duke 556 15), LMG 20/90 (M350 20), marksman/heavy sniper 15/90 (M306 10, FF-50 5). They are scaled by
+// kT4OrdinaryScale (14) so the launcher share, a setting (g_launcherFreqIdx: Low 10 %, Normal 20 %, High 30 %
+// of the whole draw; kT4LauncherWeights), resolves to whole weights. Exact totals: ordinary 1260; launcher 140
+// (140/1400 = 10 %), 315 (315/1575 = 20 %), 540 (540/1800 = 30 %). The static_asserts below prove all three.
+// Blacklisted entries and entries that already failed a give in this call are skipped and their weight is
+// redistributed over the rest (so a blacklisted H-AT passes the launcher weight to the fallback hash, and when both
+// are unusable the launcher weight is dropped and the give draws ordinary guns only).
 constexpr int kT4WeightAssaultKz59 = 40;
 constexpr int kT4WeightAssaultDuke556 = 15;
 constexpr int kT4WeightLmgM350 = 20;
 constexpr int kT4WeightMarksmanM306 = 10;
 constexpr int kT4WeightSniperFf50 = 5;
-constexpr int kT4WeightLauncher = 10;
-constexpr int kT4WeightTotal = kT4WeightAssaultKz59 + kT4WeightAssaultDuke556 + kT4WeightLmgM350 +
-                                kT4WeightMarksmanM306 + kT4WeightSniperFf50 + kT4WeightLauncher;
+constexpr int kT4OrdinaryWeightSum = kT4WeightAssaultKz59 + kT4WeightAssaultDuke556 + kT4WeightLmgM350 +
+                                     kT4WeightMarksmanM306 + kT4WeightSniperFf50;
+constexpr int kT4OrdinaryScale = 14;
+constexpr int kT4OrdinaryScaledSum = kT4OrdinaryWeightSum * kT4OrdinaryScale;  // 1260
+constexpr int kT4FreqLauncherWeights[kLauncherFreqCount] = {140, 315, 540};  // Low, Normal, High
 enum T4GunKind { T4K_ASSAULT_RIFLE = 0, T4K_LMG, T4K_MARKSMAN, T4K_LAUNCHER, T4K_KIND_COUNT };
 struct T4Gun {
     uint32_t hash;
@@ -1431,21 +1462,47 @@ constexpr T4Gun kT4Guns[] = {
     {0xD1882243u, kT4WeightLmgM350, T4K_LMG, "AdB M350"},
     {0xACBF3E81u, kT4WeightMarksmanM306, T4K_MARKSMAN, "Hillinger M306"},
     {0xF6F083A9u, kT4WeightSniperFf50, T4K_MARKSMAN, "Fairview FF-50"},
-    {0x1FEF3CBDu, kT4WeightLauncher, T4K_LAUNCHER, "Hauners H-AT"},
+    {0x1FEF3CBDu, 0, T4K_LAUNCHER, "Hauners H-AT"},  // weight from t4WeightFor (launcher frequency), never the table
 };
 constexpr int kT4GunCount = int(sizeof(kT4Guns) / sizeof(kT4Guns[0]));
-constexpr int t4WeightSum() {
+// Weight of table entry i for a launcher frequency index (0 Low / 1 Normal / 2 High, clamped). Ordinary guns are
+// the named weight * kT4OrdinaryScale; the launcher entry carries the setting's launcher weight instead.
+constexpr int t4WeightFor(int i, int freqIdx) {
+    if (i < 0 || i >= kT4GunCount) return 0;
+    const int f = freqIdx < 0 ? 0 : (freqIdx >= kLauncherFreqCount ? kLauncherFreqCount - 1 : freqIdx);
+    if (kT4Guns[i].kind == T4K_LAUNCHER) return kT4FreqLauncherWeights[f];
+    return kT4Guns[i].weight * kT4OrdinaryScale;
+}
+constexpr int t4WeightSum(int freqIdx) {
     int s = 0;
-    for (int i = 0; i < kT4GunCount; ++i) s += kT4Guns[i].weight;
+    for (int i = 0; i < kT4GunCount; ++i) s += t4WeightFor(i, freqIdx);
     return s;
 }
-static_assert(t4WeightSum() == 100, "T4 primary weights must total 100");
-static_assert(kT4WeightTotal == 100, "T4 primary weight constants must total 100");
+// Equivalent guarantee for all three settings: the ordinary guns keep their relative proportions in the rest and
+// the launcher share is exactly kLauncherFreqPct of the whole draw (exact integer cross-multiplication).
+// Blacklisted entries / failed gives are redistributed at pick time (H-AT blacklisted: the fallback hash carries
+// the same launcher weight; both unusable: the launcher weight is dropped, giving an ordinary-only draw).
+constexpr bool t4WeightsExact(int freqIdx) {
+    int ordinary = 0, launcher = 0;
+    for (int i = 0; i < kT4GunCount; ++i) {
+        if (kT4Guns[i].kind == T4K_LAUNCHER) {
+            launcher += t4WeightFor(i, freqIdx);
+            continue;
+        }
+        if (t4WeightFor(i, freqIdx) * kT4OrdinaryWeightSum != kT4Guns[i].weight * kT4OrdinaryScaledSum) return false;
+        ordinary += t4WeightFor(i, freqIdx);
+    }
+    if (ordinary != kT4OrdinaryScaledSum || launcher <= 0) return false;
+    const int total = ordinary + launcher;
+    return launcher * 100 == kLauncherFreqPct[freqIdx] * total && t4WeightSum(freqIdx) == total;
+}
+static_assert(t4WeightsExact(0) && t4WeightsExact(1) && t4WeightsExact(2),
+              "T4 weights must give exactly the 10/20/30 % launcher shares and keep the ordinary gun ratios");
 // 0.5.13 gear-weapons review: BC1A27DB has no share of its own. It is NOT in the item catalogue
 // (src/weapons_catalog.inc; only the game's locale names it GLR40), it is the existing launcher fallback from
 // kAaLaunchers and it is the AA role's fallback. Here it only substitutes for the launcher share when the H-AT is
 // blacklisted or its give just failed in this call (and never when launchers are not allowed). When both are
-// unusable the launcher share is dropped and its 10 weight is redistributed over the other guns (so that call
+// unusable the launcher share is dropped and its weight is redistributed over the other guns (so that call
 // draws no launcher at all).
 constexpr uint32_t kT4LauncherFallbackHash = 0xBC1A27DBu;
 constexpr const char* kT4LauncherFallbackName = "launcher fallback (not in the catalogue)";
@@ -1462,6 +1519,19 @@ bool isOrdinaryT4Gun(uint32_t hash) {
 constexpr int kT4GiveAttemptsMax = 4;
 // Per-war landed T4 primary counts by weapon kind (worker writes, summary reads).
 std::atomic<int> g_t4KindGiven[T4K_KIND_COUNT] = {};
+// 0.5.13 launcher frequency lane: where the landed T4 launchers came from (spawn, upgrade, resupply).
+enum T4GiveSource { T4SRC_SPAWN = 0, T4SRC_UPGRADE = 1, T4SRC_RESUPPLY = 2, T4SRC_SOURCE_COUNT = 3 };
+std::atomic<int> g_t4LauncherBySource[T4SRC_SOURCE_COUNT] = {};
+// 0.5.13 review P2: launchers with rounds left that a bounded re-equip schedule could not put back in hand and
+// that the carry-over repair then replaced with an ordinary gun (worker increments, summary reads).
+std::atomic<int> g_launcherRepairReplaced{0};
+void noteT4Landed(T4GunKind kind, int source) {
+    g_t4KindGiven[int(kind)].fetch_add(1);
+    if (kind == T4K_LAUNCHER) {
+        const int s = source < 0 ? 0 : (source >= T4SRC_SOURCE_COUNT ? T4SRC_SOURCE_COUNT - 1 : source);
+        g_t4LauncherBySource[s].fetch_add(1);
+    }
+}
 
 std::atomic<int> g_escTier{-1};
 // current weapons/vehicles tier, -1 before the first tick
@@ -1562,6 +1632,7 @@ struct ArmItem {
     bool aircrew = false;     // 0.5.13 air combat: seated aircrew get a weapon usable from a seat (tier capped at T2)
     double notBefore = 0.0;
     uint32_t gunHash = 0;  // 0.5.13 (A): the fighter's last known primary hash (0 = unknown), for hash reads
+    int launcherRepairTries = 0;  // 0.5.13 review P2: launcher re-equip attempts already sent for this tracked gun
     unsigned epoch = 0;
     // 0.5.13 review low: war the item was created for (0 = fill from the job / queue pump)
     // 0.5.13 launcher roles: launcherHash != 0 on ARM_RESUPPLY = resupply this launcher (re-give it, untrack, then
@@ -1575,6 +1646,10 @@ struct ArmItem {
     // (noLaunchers). A random launcher carrier (tracked gun is a launcher hash) or an unknown hash keeps the full
     // mix, so the carrier either gets a fresh launcher with launcherBudget() or an ordinary gun.
     bool noLaunchers = false;
+    // 0.5.13 launcher frequency (B): the launcher permission this resupply reserved on the UI fiber (counted in
+    // g_launcherPermits for its faction). Only an ARM_RESUPPLY queued with a permit may draw a launcher; the
+    // token releases the count whenever it is destroyed (result drained or dropped, item dropped, queue cleared).
+    std::shared_ptr<LauncherPermit> permit;
     // 0.5.13 review B3: queue sequence number (stamped when the item enters the arm queue). A result whose seq is
     // older than the fighter's launcher-role seq was queued before that role started: provably stale.
     unsigned seq = 0;
@@ -2312,6 +2387,9 @@ struct AmmoJobResult {
     uint32_t launcherHash = 0;
     bool launcherOk = false;
     unsigned seq = 0;  // 0.5.13 review B3: arm-queue seq of the item / job that produced this result
+    // 0.5.13 launcher frequency (B): launcher permission held by a resupply item (keeps the faction count until
+    // this result is drained or dropped: the token releases on destruction).
+    std::shared_ptr<LauncherPermit> permit;
 };
 std::vector<AmmoJobResult> g_ammoJobResults;
 std::mutex g_ammoResultMutex;
@@ -2391,13 +2469,15 @@ void postSeatGunCheckResult(const SeatGunCheckResult& r) {
 }
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
                     int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
-                    uint32_t launcherHash = 0, bool launcherOk = false, unsigned seq = 0) {
+                    uint32_t launcherHash = 0, bool launcherOk = false, unsigned seq = 0,
+                    std::shared_ptr<LauncherPermit> permit = nullptr) {
     if (!g_api || !g_live) return;
     // 0.5.13 review 1: a seated aircraft passenger is never capped (no When Empty/resupply reaches him).
     if (isAircrewPed(h)) restoreGameAmmo(h);
     std::lock_guard<std::mutex> lock(g_ammoResultMutex);
     g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc, weapon, gunHash, epochStamp ? epochStamp : g_warEpoch.load(),
-                                             upgradeOutcome, gunHashGiven, launcherHash, launcherOk, seq});
+                                             upgradeOutcome, gunHashGiven, launcherHash, launcherOk, seq,
+                                             std::move(permit)});
 }
 // Worker job: untrack a released adopted recruit (default ammo back), then hand the ped back to the game. Both steps
 // must run in that order on the worker: ped_ammo_set is worker-only and needs the ped still owned.
@@ -2529,15 +2609,17 @@ uint32_t t4LauncherHashFor(uint32_t triedMask) {
 }
 bool pickT4Weighted(uint32_t triedMask, bool allowLaunchers, T4Pick& out) {
     const uint32_t launcherHash = allowLaunchers ? t4LauncherHashFor(triedMask) : 0u;  // never the fallback if disallowed
+    const int freq = g_launcherFreqIdx.load();  // worker fiber reads the atomic; the menu writes it on the UI fiber
     int total = 0;
     for (int i = 0; i < kT4GunCount; ++i) {
         if (triedMask & (1u << i)) continue;
+        const int weight = t4WeightFor(i, freq);
         if (kT4Guns[i].kind == T4K_LAUNCHER) {
-            if (launcherHash != 0) total += kT4Guns[i].weight;
+            if (launcherHash != 0) total += weight;
             continue;
         }
         if (kT4Guns[i].weight <= 0 || weaponHashBlacklisted(kT4Guns[i].hash)) continue;
-        total += kT4Guns[i].weight;
+        total += weight;
     }
     if (total <= 0) return false;
     int roll = int(rnd() % unsigned(total));
@@ -2549,7 +2631,8 @@ bool pickT4Weighted(uint32_t triedMask, bool allowLaunchers, T4Pick& out) {
         } else if (kT4Guns[i].weight <= 0 || weaponHashBlacklisted(kT4Guns[i].hash)) {
             continue;
         }
-        if (roll < kT4Guns[i].weight) {
+        const int weight = t4WeightFor(i, freq);
+        if (roll < weight) {
             const bool fallback = launcher && launcherHash != kT4Guns[i].hash;
             out.hash = launcher ? launcherHash : kT4Guns[i].hash;
             out.kind = kT4Guns[i].kind;
@@ -2557,7 +2640,7 @@ bool pickT4Weighted(uint32_t triedMask, bool allowLaunchers, T4Pick& out) {
             out.triedBit = fallback ? (1u << kT4GunCount) : (1u << i);
             return true;
         }
-        roll -= kT4Guns[i].weight;
+        roll -= weight;
     }
     return false;
 }
@@ -2608,7 +2691,8 @@ bool planPrimaryGive(int type, int tier, bool allowLaunchers, PrimaryPlan& out) 
 // whether Finite Ammo is on: with Finite Ammo off carry is forced to -1, and a restore/repair there must still not
 // turn a rifleman into a launcher carrier.
 int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullptr, uint32_t* gunHashOut = nullptr,
-                        int32_t carryRounds = -1, bool allowLaunchers = true, const PrimaryPlan* plan = nullptr) {
+                        int32_t carryRounds = -1, bool allowLaunchers = true, const PrimaryPlan* plan = nullptr,
+                        int source = T4SRC_SPAWN) {
     if (gunHashOut) *gunHashOut = 0;
     if (!hasGiveWeapon()) return KEROSENE_ERROR;
     // 0.5.13-dev repair (review 1): a seated aircraft passenger is only ever handed an ALLOWED seat gun by
@@ -2677,7 +2761,7 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
                 primaryTier = 4;
                 ammo = giveAmmo;
                 primaryOk = true;
-                g_t4KindGiven[int(plan->kind)].fetch_add(1);
+                noteT4Landed(plan->kind, source);
             }
         }
         for (; !primaryOk && attempts < kT4GiveAttemptsMax; ++attempts) {
@@ -2692,7 +2776,7 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
                 primaryTier = 4;
                 ammo = giveAmmo;
                 primaryOk = true;
-                g_t4KindGiven[int(p.kind)].fetch_add(1);
+                noteT4Landed(p.kind, source);
                 break;
             }
         }
@@ -2906,7 +2990,7 @@ bool isUpgradeActive(const KeroHandle& h);           // defined with pushArmItem
 // 0.5.13 review H1: gunHash rides along so a tracked-but-holstered gun is re-equipped later.
 // 0.5.13 final review low: a deferral without a war epoch is dropped rather than stamped with the next war's.
 bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHash = 0, unsigned epoch = 0,
-                        bool upgrade = false) {
+                        bool upgrade = false, int launcherRepairTries = 0) {
     if (!hasGiveWeapon()) return false;  // no fallback to hand out: nothing to wait for
     if (epoch == 0) return false;
     // late deferral from no war: drop it
@@ -2916,6 +3000,7 @@ bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHa
     it.kind = ARM_RECHECK;
     it.giveTried = giveTried;
     it.gunHash = gunHash;
+    it.launcherRepairTries = launcherRepairTries;
     it.epoch = epoch;
     it.keepRounds = upgrade;  // 0.5.13 re-review low: an upgrade recheck still reports a final kept/re-armed outcome
     it.notBefore = steadyNowSeconds() + kWeaponRecheckDelay;
@@ -2930,8 +3015,39 @@ bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHa
 // then reads in hand. Otherwise repair to the current-tier give loadout carrying the remaining rounds over, with
 // the bat only as the last resort. How often a fighter gets here is budgeted on the UI side (maybeQueueRepair:
 // exponential back-off, hard episode cap), not by per-item retry state. Returns a WPN_* code.
+// 0.5.13 review P2: a tracked launcher with rounds left that is not in hand gets that same launcher re-equipped
+// (ped_give_weapon hash ammo 0, never fresh rounds) on a bounded schedule judged on a later read (ARM_RECHECK
+// about 1 s later, at most kLauncherRepairReequipMax gives). Only after the bound does the existing carry-over
+// repair replace it (ordinary guns only, the role ends as before); never leaves the fighter unarmed for good
+// because the existing no-weapon fallback (tier give, then the bat) still runs.
+const int kLauncherRepairReequipMax = 3;
 int resolveUnconfirmed(KeroHandle ped, int type, const char* why, uint32_t gunHash, bool countSeen,
-                       uint32_t* gunHashOut = nullptr) {
+                       uint32_t* gunHashOut = nullptr, unsigned epoch = 0, bool upgrade = false,
+                       int launcherRepairTries = 0) {
+    if (isLauncherRoleHash(gunHash)) {
+        if (hasGiveWeapon() && epoch != 0 && launcherRepairTries < kLauncherRepairReequipMax) {
+            const int32_t rrc = reequipTrackedGun(ped, gunHash);  // gives the launcher back with ammo 0
+            if (ammoWarnDue(AMMO_WARN_NOWEAPON))
+                logf(KEROSENE_LOG_INFO,
+                     "armed: tracked launcher %08X is not in hand; re-equip %d/%d sent (ammo 0, rc %d), checking "
+                     "on a later read",
+                     gunHash, launcherRepairTries + 1, kLauncherRepairReequipMax, int(rrc));
+            if (deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade, launcherRepairTries + 1))
+                return WPN_RECHECK;
+        }
+        int32_t remaining = 0;
+        if (hasAmmoGet()) g_api->ped_ammo_get(g_api->context, ped, gunHash, &remaining);
+        if (ammoWarnDue(AMMO_WARN_NOWEAPON))
+            logf(KEROSENE_LOG_INFO,
+                 "armed: tracked launcher %08X could not be put back in hand after %d re-equip(s) (max %d); "
+                 "repairing to the %s give loadout with %d round(s) kept",
+                 gunHash, launcherRepairTries, kLauncherRepairReequipMax, fallbackGiveName(fallbackGiveTier()),
+                 std::max(0, remaining));
+        const int w = noWeaponFallback(ped, type, why, true, countSeen, gunHashOut,
+                                       remaining > 0 ? remaining : -1, false);
+        if (w == WPN_ARMED && remaining > 0) g_launcherRepairReplaced.fetch_add(1);
+        return w;
+    }
     if (gunHash && reequipTrackedGun(ped, gunHash) == KEROSENE_OK) {
         int32_t inhand = 0;
         const int32_t hrc =
@@ -2972,12 +3088,12 @@ int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why
         // climbing/driving); the recheck re-equips the tracked gun once, then runs the carry-over repair.
         if (deferAllowed && gunHash && hasGiveWeapon() && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade))
             return WPN_RECHECK;
-        return resolveUnconfirmed(ped, type, why, gunHash, countSeen, gunHashOut);
+        return resolveUnconfirmed(ped, type, why, gunHash, countSeen, gunHashOut, epoch, upgrade);
     }
     if (deferAllowed && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade)) return WPN_RECHECK;
     // 0.5.13 review follow-up: the fallback repair of a fighter whose last known gun is an ordinary T4 gun draws no
     // launcher (unknown hash 0 keeps the full mix).
-    return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, -1, !isOrdinaryT4Gun(gunHash));
+    return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, -1, false);  // repair: never draws a launcher
 }
 
 // Worker fiber: the engine loadout (ped_arm_set index), the finite cap when the war runs finite, then verify.
@@ -3180,12 +3296,39 @@ void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false, uint3
     it.gunHash = gunHash;
     pushArmItem(it);
 }
+// 0.5.13 launcher frequency (B): a normal resupply may borrow the T4 launcher share only while the faction's
+// living launcher carriers are below ceil(living fighters x frequency %), at least 1. Everything here is UI-fiber
+// state (g_fighters, g_launcherPermits, g_launcherFreqIdx read atomically), called from queueResupply.
+int launcherFreqPct() { return kLauncherFreqPct[clampInt(g_launcherFreqIdx.load(), 0, kLauncherFreqCount - 1)]; }
+bool launcherCarrierCounted(const Fighter& f, int faction) {
+    return f.alive && !f.despawned && !f.allyAssist && !f.animal && !f.truceCop && !f.wantedCop && f.faction == faction;
+}
+int launcherCarriersAlive(int faction, const Fighter* except = nullptr) {
+    int n = 0;
+    for (const Fighter& f : g_fighters) {
+        if (&f == except) continue;  // 0.5.13 review P1: the resupplying carrier never counts against himself
+        if (launcherCarrierCounted(f, faction) &&
+            (f.launcherHash != 0 || isLauncherRoleHash(f.gunHash)))  // role carrier, or a tracked T4 launcher gun
+            ++n;
+    }
+    return n;
+}
+int launcherCarrierLimit(int faction) {
+    int living = 0;
+    for (const Fighter& f : g_fighters)
+        if (launcherCarrierCounted(f, faction)) ++living;
+    return std::max(1, (living * launcherFreqPct() + 99) / 100);  // ceil(living x pct / 100), at least 1
+}
 // Resupply at a retreat anchor: re-give the loadout (ped_give_weapon), then set the finite budget again.
 // 0.5.13 launcher roles: launcherHash != 0 asks the worker for the launcher resupply instead (re-give that
 // launcher, untrack and track it again with a fresh launcher budget) so a gunner who still has the role gets the
 // launcher back; launcherAmmo is that budget.
-// 0.5.13 gear-weapons: trackedGun = the fighter's last known primary hash; an ordinary T4 gun sets noLaunchers so
-// the resupply draw stays off launchers (a launcher carrier or unknown hash keeps the full mix).
+// 0.5.13 gear-weapons + launcher frequency (B): the launcher draw of a normal resupply (launcherHash == 0) is
+// decided HERE on the UI fiber when the item is queued: granted a permit while the faction's living launcher
+// carriers plus queued/in-flight permits are below launcherCarrierLimit, then noLaunchers stays false and the
+// worker's T4 draw keeps the launcher share; otherwise noLaunchers = true (ordinary guns only) and the refusal is
+// counted. The permit token is held by the ArmItem, the worker job/fiber copy and the result, and releases the
+// count when the last copy dies (result drained or dropped, item dropped, queue cleared, war stopped).
 void queueResupply(KeroHandle ped, int type, uint32_t launcherHash = 0, int launcherAmmo = 0, uint32_t trackedGun = 0) {
     ArmItem it;
     it.h = ped;
@@ -3193,7 +3336,29 @@ void queueResupply(KeroHandle ped, int type, uint32_t launcherHash = 0, int laun
     it.kind = ARM_RESUPPLY;
     it.launcherHash = launcherHash;
     it.launcherAmmo = launcherAmmo;
-    it.noLaunchers = isOrdinaryT4Gun(trackedGun);
+    it.noLaunchers = true;
+    if (!launcherHash) {
+        Fighter* fp = findFighterByHandle(ped);
+        if (fp && g_escTier.load() >= 4 && fp->faction >= 0 && fp->faction < kMaxFactions) {
+            const int faction = fp->faction;
+            // 0.5.13 review P1: the fighter being resupplied is excluded from the carrier count, so an existing
+            // carrier (a random launcher carrier included) still goes through the normal draw with a permit while
+            // the OTHER carriers plus queued permits are below the limit.
+            if (launcherCarriersAlive(faction, fp) + g_launcherPermits[faction].load() <
+                launcherCarrierLimit(faction)) {
+                auto permit = std::make_shared<LauncherPermit>();
+                permit->faction = faction;
+                permit->epoch = g_warEpoch.load();
+                g_launcherPermits[faction].fetch_add(1);
+                it.permit = std::move(permit);
+                it.noLaunchers = false;
+            } else {
+                ++g_launcherResupplyRefused;
+            }
+        }
+    } else {
+        it.noLaunchers = !isOrdinaryT4Gun(trackedGun);  // launcher-role resupply: unused, kept as before
+    }
     pushArmItem(it);
 }
 // 0.5.13 review B4: clear the launcher role fields only (the caller already has, or gives, another gun).
@@ -3965,7 +4130,8 @@ void armJob(void* user) {
                         if (st == WW_ARMED) w = WPN_ARMED;
                         else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                         else if (st == WW_UNCONFIRMED)
-                            w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, false, &gh);
+                            w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, false, &gh, itemEpoch, false,
+                                               it.launcherRepairTries);
                         else if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
                             gaveRan = true;
                             w = armHeavyGive(it.h, it.type, "arm set", &gh);  // 0.5.13 H1: Heavy-equivalent, not T0
@@ -3973,7 +4139,7 @@ void armJob(void* user) {
                             gaveRan = true;
                             // 0.5.13 A: war tier; 0.5.13 gear-weapons: a fighter known to hold an ordinary T4 gun
                             // gets no launcher on this no-weapon give.
-                            w = noWeaponFallback(it.h, it.type, "arm set", true, false, &gh, -1, !isOrdinaryT4Gun(it.gunHash));
+                            w = noWeaponFallback(it.h, it.type, "arm set", true, false, &gh, -1, false);
                         }
                     } else if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
                         // 0.5.13 H1: escalation off + Finite Ammo + ped_give_weapon. A gun already in hand is just
@@ -3983,7 +4149,8 @@ void armJob(void* user) {
                         else if (rc == KEROSENE_BAD_ARG) {
                             const int st = it.gunHash ? workerWeaponState(it.h, rc, it.gunHash) : WW_NONE;
                             if (st == WW_UNCONFIRMED)
-                                w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, true, &gh);
+                                w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, true, &gh, itemEpoch,
+                                                       false, it.launcherRepairTries);
                             else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                             else {
                                 gaveRan = true;
@@ -4004,13 +4171,27 @@ void armJob(void* user) {
                     if (warAmmoOn()) rc = armFiniteCapForItem(it, ammoRc);  // 0.5.13 re-review M1
                     const int st = workerWeaponState(it.h, ammoRc, it.gunHash);
                     int w;
-                    if (st == WW_ARMED) w = WPN_ARMED;
-                    else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
+                    if (st == WW_ARMED) {
+                        w = WPN_ARMED;
+                        if (it.launcherRepairTries > 0 && hasAmmoGet()) {
+                            // Only the tracked launcher read back in hand counts as confirmed; any other gun in hand
+                            // still ends the unarmed state (armed), it just does not log the launcher as confirmed.
+                            int32_t lTracked = 0, lHand = 0;
+                            const bool launcherInHand =
+                                g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &lTracked) == KEROSENE_OK &&
+                                g_api->ped_ammo_get(g_api->context, it.h, 0u, &lHand) == KEROSENE_OK;
+                            if (launcherInHand && ammoWarnDue(AMMO_WARN_LAUNCHER))
+                                logf(KEROSENE_LOG_INFO,
+                                     "armed: tracked launcher %08X confirmed in hand on a later read (%d re-equip(s))",
+                                     it.gunHash, it.launcherRepairTries);
+                        }
+                    } else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                     else if (st == WW_UNCONFIRMED)
-                        w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, true, &gh);
+                        w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, true, &gh, itemEpoch,
+                                               it.keepRounds, it.launcherRepairTries);
                     // 0.5.13 A: war tier; 0.5.13 gear-weapons: a fighter whose known gun is an ordinary T4 gun gets
                     // no launcher on this fallback give (unknown hash 0 keeps the full mix).
-                    else w = noWeaponFallback(it.h, it.type, "arm set", !it.giveTried, true, &gh, -1, !isOrdinaryT4Gun(it.gunHash));
+                    else w = noWeaponFallback(it.h, it.type, "arm set", !it.giveTried, true, &gh, -1, false);
                     // 0.5.13 re-review low: an upgrade recheck reports its kept / re-armed / dropped outcome only
                     // when final (kept = the same tracked gun confirmed in hand, re-armed = a new gun hash).
                     int outcome = 0;
@@ -4440,9 +4621,12 @@ void armJob(void* user) {
                     } else {
                         if (g_escalation && hasGiveWeapon()) {
                             gaveRan = true;
-                            // 0.5.13 gear-weapons: it.noLaunchers (ordinary T4 tracked gun) keeps the resupply draw off
-                            // launchers; a launcher carrier or unknown hash keeps the full mix.
-                            rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), nullptr, &gh, -1, !it.noLaunchers);
+                            // 0.5.13 gear-weapons: it.noLaunchers keeps the resupply draw off launchers when the UI
+                            // fiber refused the permit (carrier limit reached, or not a tier-4 resupply); a permit
+                            // (it.permit, noLaunchers false) lets this T4 draw keep the configured launcher share.
+                            // An escalation-off or non-give resupply below never draws a launcher.
+                            rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), nullptr, &gh, -1,
+                                                !it.noLaunchers, nullptr, T4SRC_RESUPPLY);
                         } else {
                             // 0.5.13-dev air seat guns: ped_arm_set is never used on a seated passenger; the
                             // verification below then uses the allowed seat give path only.
@@ -4457,8 +4641,10 @@ void armJob(void* user) {
                         w = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "resupply", false,
                                                 false, &gh, it.gunHash, itemEpoch);
                     }
+                    // the permit (if any) travels with the result so the UI fiber releases its count when it is
+                    // drained or dropped; a repair fallback inside ensureWorkerWeapon never draws a launcher.
                     postAmmoResult(it.h, ARM_RESUPPLY, rc, w, gh, 0, itemEpoch, gaveRan && w != WPN_UNKNOWN, 0, false,
-                                   it.seq);
+                                   it.seq, it.permit);
                 } else {
                     // 0.5.12: plain arm. Escalation + ped_give_weapon: tier loadout, verified (a gun that landed
                     // counts as armed; otherwise the T0 give loadout was already tried, so the short re-verify and
@@ -4586,7 +4772,8 @@ void armJob(void* user) {
                         const PrimaryPlan* planArg = planReady ? &plan : nullptr;
                         bool upGave = false;
                         uint32_t newHash = 0;
-                        const int32_t upRc = giveWeaponsFor(it.h, it.type, upTier, &upGave, &newHash, -1, true, planArg);
+                        const int32_t upRc = giveWeaponsFor(it.h, it.type, upTier, &upGave, &newHash, -1, true, planArg,
+                                                             T4SRC_UPGRADE);
                         const bool sameGun = newHash != 0 && newHash == it.gunHash;
                         // 0.5.13 lane 1 fix: "landed" and "in hand" are separate.
                         // Landed = primary give OK (not sidearm-only), budget set OK (upRc) and the tracker really
@@ -4718,7 +4905,8 @@ void armJob(void* user) {
                         // item was queued, so coalesced tier rises give the latest tier.
                         // 0.5.13 air combat: seated aircrew are capped at T2 (no launcher, MG or marksman).
                         const int giveTier = armItemTier(it, ctx->tier);
-                        rc = giveWeaponsFor(it.h, it.type, giveTier, &gave, &gh);
+                        rc = giveWeaponsFor(it.h, it.type, giveTier, &gave, &gh, -1, true, nullptr,
+                                            it.keepRounds ? T4SRC_UPGRADE : T4SRC_SPAWN);
                         gaveRan = true;
                         if (gave) {
                             w = WPN_ARMED;  // a gun landed
@@ -4734,7 +4922,8 @@ void armJob(void* user) {
                             else if (st == WW_UNCONFIRMED) {
                                 // 0.5.13 review H1: defer to the recheck, which re-equips or carries rounds over.
                                 w = deferWeaponRecheck(it.h, it.type, true, it.gunHash, itemEpoch, upgrade) ? WPN_RECHECK
-                                    : resolveUnconfirmed(it.h, it.type, "arm", it.gunHash, true, &gh);
+                                    : resolveUnconfirmed(it.h, it.type, "arm", it.gunHash, true, &gh, itemEpoch,
+                                                         upgrade, it.launcherRepairTries);
                             } else if (deferWeaponRecheck(it.h, it.type, true, it.gunHash, itemEpoch, upgrade)) {
                                 w = WPN_RECHECK;
                             } else w = noWeaponFallback(it.h, it.type, "arm", false, true, &gh);
@@ -11273,6 +11462,26 @@ bool launcherInHandNow(const Fighter& f) {
 // no churn and no role ends. After the grace the crew is released and the ex-gunners' roles end.
 constexpr double kAaCrewGraceS = 10.0;
 
+// 0.5.13 launcher frequency (C): anti-air only, never areEnemiesEx. During a police truce rival partner gangs are
+// neutral to each other (areEnemiesEx), so an AA crew could not take or keep a rival partner gang's aircraft. This
+// helper answers "may AA of `faction` treat aircraft `a` as a target": the ordinary areEnemiesEx rule first, then
+// (only while a police truce is active, between partner factions) an aircraft of another partner gang that is not
+// the same camp and not a faction allied to the player. The player's own aircraft (no partner plan faction) and
+// same-camp allies stay excluded. It changes no relation, side, truce state or ground order; only the three AA
+// target checks below use it.
+bool playerAlliedFaction(int faction) {
+    if (faction < 0 || faction >= g_planCount) return false;
+    return wantedAllyFaction(faction) || (g_role == 1 && faction == 0);  // wanted alliance, or Join faction A
+}
+bool aaAircraftHostile(int faction, const AircraftRun& a) {
+    if (areEnemiesEx(faction, false, a.faction, a.crewHoldout[0])) return true;
+    if (!g_truceActive || !g_warPoliceTruce) return false;
+    if (!isPartnerFaction(faction) || !isPartnerFaction(a.faction)) return false;
+    if (a.faction == faction || sameCamp(faction, a.faction)) return false;
+    if (playerAlliedFaction(a.faction)) return false;
+    return true;
+}
+
 void updateAntiAir() {
     // 0.5.13 M1: anti-air is inert when the war's Max tier snapshot is below 3 (no air wave can launch).
     if (!g_warActive || !g_aaGangs || !g_escalation || g_warEscMaxTier < 3 || !hasWorld(g_api)) {
@@ -11310,17 +11519,18 @@ void updateAntiAir() {
             ++k;
         }
         // Keep the current aircraft while it is alive, still hostile and within the keep radius; otherwise pick a
-        // new one. 0.5.13: hostile is the truce/holdout-aware rule (areEnemiesEx), so a truce that starts
-        // mid-engagement stops partner gangs from shooting each other's aircraft at once.
+        // new one. 0.5.13: hostile is the truce/holdout-aware rule (areEnemiesEx). 0.5.13 launcher frequency (C):
+        // during a police truce aaAircraftHostile also keeps/takes a rival partner gang's aircraft as hostile for
+        // anti-air only (same-camp, player-allied factions and the player's own aircraft stay excluded).
         const AircraftRun* air = nullptr;
         if (crew.airIndex >= 0)
             for (const AircraftRun& a : g_aircraft)
                 if (a.exists && a.index == crew.airIndex && dist3(a.pos, g_zoneCentre) <= kAaKeep &&
-                    areEnemiesEx(faction, false, a.faction, a.crewHoldout[0]))
+                    aaAircraftHostile(faction, a))
                     air = &a;
         if (!air)
             for (const AircraftRun& a : g_aircraft) {
-                if (!a.exists || !areEnemiesEx(faction, false, a.faction, a.crewHoldout[0])) continue;
+                if (!a.exists || !aaAircraftHostile(faction, a)) continue;
                 if (dist3(a.pos, g_zoneCentre) > kAaTrigger) continue;
                 air = &a;
                 break;
@@ -11329,11 +11539,12 @@ void updateAntiAir() {
         // aircraft still exists but is no longer hostile (truce, alliance), the crew is released at once - not a
         // failure (no launcherFails), and a truce ending lets crews form again - and the ex-gunners are re-tasked
         // now so their old ped_fight on that pilot is replaced (a new target, else the hold/normal retarget).
+        // 0.5.13 launcher frequency (C): "hostile" here is the same aaAircraftHostile helper, so a rival partner
+        // aircraft during a truce is not treated as ceased hostile and its crew stays on it.
         if (!air && crew.airIndex >= 0 && crew.gunnerCount > 0) {
             bool ceasedHostile = false;
             for (const AircraftRun& a : g_aircraft)
-                if (a.exists && a.index == crew.airIndex && !areEnemiesEx(faction, false, a.faction, a.crewHoldout[0]))
-                    ceasedHostile = true;
+                if (a.exists && a.index == crew.airIndex && !aaAircraftHostile(faction, a)) ceasedHostile = true;
             if (ceasedHostile) {
                 if (ammoWarnDue(AMMO_WARN_LAUNCHER))
                     logf(KEROSENE_LOG_INFO, "aa: faction %d crew released, air %d is no longer hostile", faction,
@@ -11440,6 +11651,7 @@ void updateAntiAir() {
                 delete arm;
             } else {
                 ++g_launcherAssigns;
+                if (g_truceActive) ++g_aaAssignsTruce;  // AA assignment made while the police truce runs
                 if (crew.gunnerCount > 0 && ammoWarnDue(AMMO_WARN_LAUNCHER))
                     logf(KEROSENE_LOG_INFO, "aa: faction %d assigns %d gunners vs air %d", faction, crew.gunnerCount,
                          air->index);
@@ -12028,6 +12240,12 @@ void startWar() {
     g_launcherEquipOrders = g_launcherResupplies = g_launcherDrySkips = g_launcherAssigns = 0;
     g_launcherRoleEnds = g_launcherArmFails = 0;
     g_resupplyQueued = g_resupplyFailed = g_resupplyDied = 0;
+    // 0.5.13 launcher frequency: per-war counters and permit reservations start clean (an in-flight token from
+    // the previous war sees the epoch bump below and never touches these counts).
+    g_launcherResupplyRefused = g_aaAssignsTruce = 0;
+    g_launcherRepairReplaced.store(0);
+    for (int i = 0; i < kMaxFactions; ++i) g_launcherPermits[i].store(0);
+    for (int i = 0; i < T4SRC_SOURCE_COUNT; ++i) g_t4LauncherBySource[i].store(0);
     invalidateTransportPlaces();  // discard any in-flight scan; rescan for the new zone on the first tick
     g_trPlacesScanAt = -1e9;
     // Pursuit history is per war: fresh cooldowns/episodes, no carry-over from the last fight.
@@ -12390,6 +12608,17 @@ void stopWar(const char* reason) {
     const int lDrySkips = g_launcherDrySkips, lAssigns = g_launcherAssigns;
     const int lRoleEnds = g_launcherRoleEnds, lArmFails = g_launcherArmFails;
     const int rQueued = g_resupplyQueued, rFailed = g_resupplyFailed, rDied = g_resupplyDied;
+    // 0.5.13 launcher frequency summary: configured share, launchers landed by source, limit refusals, AA
+    // assignments during a truce.
+    const int launcherFreqNow = clampInt(g_launcherFreqIdx.load(), 0, kLauncherFreqCount - 1);
+    const int launcherFreqPctNow = kLauncherFreqPct[launcherFreqNow];
+    const char* launcherFreqLabel = launcherFreqNow == 0 ? "Low" : (launcherFreqNow == 1 ? "Normal" : "High");
+    const int t4LauncherSpawn = g_t4LauncherBySource[T4SRC_SPAWN].load();
+    const int t4LauncherUpgrade = g_t4LauncherBySource[T4SRC_UPGRADE].load();
+    const int t4LauncherResupply = g_t4LauncherBySource[T4SRC_RESUPPLY].load();
+    const int lResupplyRefused = g_launcherResupplyRefused;
+    const int aaTruceAssignsN = g_aaAssignsTruce;
+    const int lRepairReplaced = g_launcherRepairReplaced.load();
     // 0.5.13 wanted alliance and hostile-to-player probe counters for the summary.
     const int allyOn = g_allyOnCount, allyOff = g_allyOffCount;
     const int hostileSeen = g_hostileDetected, hostileFixed = g_hostileCorrected, hostileHoldN = g_hostileHold;
@@ -12415,6 +12644,7 @@ void stopWar(const char* reason) {
     resetSpreadJobs();  // 0.5.13-dev perf spread: abandon every partial scan/order/configure job at once
     g_cancelSpawn = true;
     ++g_warEpoch;
+    for (int i = 0; i < kMaxFactions; ++i) g_launcherPermits[i].store(0);  // this war's permits are void now
     resetWaveReserve(g_warEpoch.load());  // 0.5.13 review M1: queued waves/relocates will drop on their epoch check
     // 0.5.13 gear accuracy: drop the tier-4 gang boost state at war stop (the next war starts clean). g_escTier
     // is deliberately left alone here (it is not this lane's state; startWar sets it afresh).
@@ -12618,6 +12848,11 @@ void stopWar(const char* reason) {
              "wanted backup: starts %d, active %.0f s, cops adopted %d, killed %d, released %d, buster orders %d",
              backupStarts, backupSeconds, backupAdopted, backupKilled, backupReleased, backupOrders);
     logf(KEROSENE_LOG_INFO, "aa gunners %d, aircraft downed %d", aaGunners, aaDowned);
+    logf(KEROSENE_LOG_INFO,
+         "launchers: frequency %s (%d%% configured share of the T4 draw), landed by source: spawn %d, upgrade %d, "
+         "resupply %d, resupply refusals (carrier limit) %d, replaced by a repair %d, AA assignments during truce %d",
+         launcherFreqLabel, launcherFreqPctNow, t4LauncherSpawn, t4LauncherUpgrade, t4LauncherResupply,
+         lResupplyRefused, lRepairReplaced, aaTruceAssignsN);
     logf(KEROSENE_LOG_INFO,
          "launchers: assignments %d, confirmed %d, aircraft orders %d, vehicle orders %d, foot orders %d, "
          "re-equip orders %d, launcher resupplies %d, dry skipped %d, role ends %d, arm fails %d",
@@ -16665,6 +16900,11 @@ void KEROSENE_CALL onWantedBackup(void*, int32_t value) { g_wantedBackup = value
 void KEROSENE_CALL onBackupRadius(void*, int32_t value) { g_backupRadiusIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onBusters(void*, int32_t value) { g_bustersIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
+// 0.5.13 launcher frequency: menu (UI fiber) writes the atomic; the worker's T4 pick and the UI resupply permit
+// decision read it on later draws. Independently stored and clamped on load like the other Escalation rows.
+void KEROSENE_CALL onLauncherFreq(void*, int32_t value) {
+    g_launcherFreqIdx.store(clampInt(value, 0, kLauncherFreqCount - 1));
+}
 // 0.5.5 finite ammo rows. 0.5.5 review (M2): the settings are frozen for a war (snapshot in startWar), so
 // changing Finite Ammo, Ammo per Fighter or When Empty mid-war takes effect next war; nothing in a running war
 // reads these live values.
@@ -16769,6 +17009,11 @@ const char* const kTrModeOptions[] = {"Auto", "Cars only", "Mixed"};
 // 0.5.5 finite ammo option lists (counts passed to add_list must match these sizes: 4 and 3).
 const char* const kAmmoBudgetOptions[] = {"60 rounds", "120 rounds", "240 rounds", "480 rounds"};
 const char* const kAmmoEmptyOptions[] = {"Melee", "Retreat", "Resupply at anchor"};
+const char* const kLauncherFreqOptions[] = {"Low (10%)", "Normal (20%)", "High (30%)"};
+constexpr int kLauncherFreqOptionCount =
+    int(sizeof(kLauncherFreqOptions) / sizeof(kLauncherFreqOptions[0]));
+static_assert(kLauncherFreqOptionCount == kLauncherFreqCount,
+              "launcher frequency menu options must match the percentage table");
 // 0.5.6 police truce option lists (counts passed to add_list must match these sizes: 5 and 4).
 const char* const kPoliceNeededOptions[] = {"1 police", "2 police", "4 police", "6 police", "8 police"};
 const char* const kTruceHoldoutOptions[] = {"0%", "10%", "25%", "40%"};
@@ -18876,8 +19121,15 @@ void buildMenus() {
                                 1, "%d", onEscStartTier, nullptr));
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Upgrade existing fighters",
                                    "Re-arm living fighters with the new tier's weapons when the tier rises. With "
-                                   "Finite Ammo on, fighters that still have their gun keep it.",
+                                   "Finite Ammo on, each upgraded fighter gets a new-tier gun and a fresh finite "
+                                   "budget; the old gun is given back only if the new loadout cannot be given.",
                                    g_escUpgrade, onEscUpgrade, nullptr));
+        saveItem(g_api->add_list(ctx, g_escMenu, "Launcher frequency",
+                                 "Share of the tier-4 primary draw that is a launcher: Low 10 %, Normal 20 % "
+                                 "(default), High 30 %. Ordinary guns keep their proportions. Applies to later "
+                                 "draws; police and allied factions use the same draw. High means more explosions.",
+                                 kLauncherFreqOptions, kLauncherFreqOptionCount, g_launcherFreqIdx.load(),
+                                 onLauncherFreq, nullptr));
         addHeader(ctx, g_escMenu, "Aircraft");
         if (hasAircraft()) {
             saveItem(g_api->add_toggle(ctx, g_escMenu, "Aircraft",
@@ -19093,6 +19345,10 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_sessionWeaponSummaryLogged = false;
     g_sessionLearnedSummaryLogged = false;
     for (int i = 0; i < T4K_KIND_COUNT; ++i) g_t4KindGiven[i].store(0);  // 0.5.13 gear-weapons: T4 mix counts
+    for (int i = 0; i < T4SRC_SOURCE_COUNT; ++i) g_t4LauncherBySource[i].store(0);  // launcher frequency: by-source counts
+    g_launcherResupplyRefused = g_aaAssignsTruce = 0;
+    g_launcherRepairReplaced.store(0);
+    for (int i = 0; i < kMaxFactions; ++i) g_launcherPermits[i].store(0);
     // 0.5.12: no-weapon fallback counters start at zero on a reload (rate stamps are steady-clock, session-wide).
     g_armNoWeaponSeen = 0;
     g_meleeFallbackGiven = 0;
@@ -19251,6 +19507,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
     for (int i = 0; i < kMaxFactions; ++i) g_factionGender[i] = clampInt(g_factionGender[i], 0, 2);
     if (g_recruitRadius != 0) g_recruitRadius = clampInt(g_recruitRadius, 50, 300);
     g_aaGangs = g_aaGangs ? 1 : 0;
+    // 0.5.13 launcher frequency: saved index clamped to Low (0) .. High (2); an absent/old save keeps the default
+    // Normal (1) from the initializer, an out-of-range saved value clamps to the nearest setting.
+    g_launcherFreqIdx.store(clampInt(g_launcherFreqIdx.load(), 0, kLauncherFreqCount - 1));
     g_trMode = clampInt(g_trMode, 0, 2);
     g_trBoatWaves = g_trBoatWaves ? 1 : 0;
     g_trDropWaves = g_trDropWaves ? 1 : 0;
@@ -19410,6 +19669,8 @@ void addonShutdown() {
     g_upgradeNextAt = 0.0;
     g_upgradeKept = 0;
     g_upgradeRearmed = 0;
+    for (int i = 0; i < kMaxFactions; ++i) g_launcherPermits[i].store(0);  // queued/result permits are dropped above
+    g_launcherRepairReplaced.store(0);
     resetWaveReserve(g_warEpoch.load());  // 0.5.13 review M1
     {
         std::lock_guard<std::mutex> lock(g_ammoResultMutex);
