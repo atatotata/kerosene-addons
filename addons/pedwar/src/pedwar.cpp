@@ -667,11 +667,18 @@ int ammoMeleeTries = 0;
     int launcherSavedRounds = -1;  // 0.5.13 review M2: tracked rounds of the gun held before the launcher role (-1 none)
     // 0.5.13 review B3: arm-queue seq of the launcher role (results with an older seq are provably stale).
     unsigned launcherRoleSeq = 0;
+    // 0.5.13-dev air leave round 3: converted rappel passenger still on the rope. While dropping no order pass
+    // reaches him (ammoWalkingBack and the ammo/AA gates below) and no weapon or ammo give is queued for him
+    // (armOrQueue is deferred to the clear); dropUntil = g_elapsed hard expiry. He is still polled, counted,
+    // targetable and cleaned up normally.
+    bool dropping = false;
+    double dropUntil = 0.0;
 };
 int launcherBudget();  // 0.5.13: launcher rounds (max(3, budget/12)); defined with the anti-air block
 
 std::vector<Fighter> g_fighters;
 void cleanupNow(std::vector<Fighter>& list);  // defined after the spawn jobs; relocatePass reclaims before it
+void freeSpawnSlot(const Fighter& f);  // 0.5.13-dev round 3: rappel despawn on aircraft removal
 void resetSpreadJobs();  // 0.5.13-dev perf spread: abandon every stepped scan/order/configure job (war stop/start)
 int carCrewPending();
 int airCrewPending();
@@ -1670,6 +1677,8 @@ constexpr float kAirApproachMaxS = 45.0;       // approach limit cap; + kAirLand
 constexpr double kAirRappelHoldRefreshS = 4.0; // re-issue LAND at the anchor while passengers use the ropes
 constexpr float kAirRappelGroundAlt = 2.5f;    // a passenger out of the aircraft this low counts as down
 constexpr double kAirRappelWaitS = 15.0;       // bounded hold: leave even if a passenger never gets down
+constexpr double kAirRappelResolveS = 3.0;     // after the hold limit: extra time to finish the last fresh reads
+constexpr double kAirDropIdleMaxS = 20.0;      // hard expiry of a dropping passenger's no-order/no-arm hold
 constexpr double kAirCombatRefreshS = 15.0; // 0.5.13 review 5: forced re-order of an unchanged target while in combat (staggered)
 constexpr double kAirOrderRefreshS = 4.0;  // 0.5.13 air combat: passenger re-order interval (ped_fight no longer restarts every tick)
 constexpr float kAirCloserSwap = 12.f;     // 0.5.13 air combat: swap a valid target early when the new one is this much closer
@@ -1770,7 +1779,10 @@ struct AircraftRun {
     bool landFinal = false;
     double landApproachLimit = 0.0;
     KeroHandle rappelPed[kAirCrewCap] = {};
-    bool rappelDone[kAirCrewCap] = {};
+    // 0.5.13-dev round 3: per converted passenger, 0 = on the ropes (pending), 1 = down/outside alive (cleared,
+    // armed, first order given), 2 = died or gone (flag cancelled), 3 = still aboard at hold timeout (despawned
+    // through the normal fighter removal path), 4 = unresolved at the bound (flag cancelled only, never touched).
+    unsigned char rappelResult[kAirCrewCap] = {};
     int rappelCount = 0, rappelCursor = 0;
 };
 enum { SEAT_GUN_NONE = 0, SEAT_GUN_TRIAL = 1, SEAT_GUN_DONE = 2 };
@@ -2942,7 +2954,7 @@ bool ammoFighterEligible(const Fighter& f) {
     // 0.5.13: AA gunners are no longer excluded: a dry launcher goes through When Empty like any other gun. Only
     // the mode the war runs in decides what happens then (Melee bat, Retreat, or Resupply at the anchor, which
     // gives the launcher back when the fighter still has the role).
-    if (!f.alive || f.despawned || f.animal || f.inVehicle) return false;
+    if (!f.alive || f.despawned || f.animal || f.inVehicle || f.dropping) return false;
     if (!f.ammoFinite) return false;
     // never got a finite budget (recruits only when adopted)
     if (f.faction < 0 || f.faction >= g_planCount) return false; // only real plan factions have an anchor
@@ -2950,7 +2962,7 @@ bool ammoFighterEligible(const Fighter& f) {
 }
 // 0.5.5: an empty fighter walking back to its anchor (retreat or resupply) is left out of retargeting and
 // the stalemate push/pursuit orders, which would otherwise turn it back into the fight.
-bool ammoWalkingBack(const Fighter& f) { return f.ammoEmptyAction >= 1; }
+bool ammoWalkingBack(const Fighter& f) { return f.ammoEmptyAction >= 1 || f.dropping; }  // round 3: dropping = no orders
 // 0.5.13: the empty-gun run back to the anchor. The host passes ped_go_to's speed straight through (the API takes
 // a speed, not a walk/run flag), so 4.0 m/s is the same pace catchUpPass already uses; whether the game actually
 // sprints at that speed needs an in-game check. The order is not re-issued on every ammo check (that would
@@ -3609,6 +3621,64 @@ void armOrQueue(KeroHandle ped, int type, bool aircrew = false) {
         return;
     }
     queueArm(ped, type, false, 0, aircrew);
+}
+
+// 0.5.13-dev air leave round 3: a passenger converted to a Fighter in rappelAircraftPassengers is flagged
+// dropping until he is off the rope. While dropping he is still polled, counted, targetable and cleaned up, but
+// every shared order gate (ammoWalkingBack, extended for dropping) and the ammo/AA gates below hold him: no
+// retarget/hold/stalemate/pursuit/catch-up/hostile-player/escalation/backup/manhunt order, no When Empty melee,
+// resupply or no-weapon repair, no buster arm, no AA pick (launcherCooldownUntil is held to dropUntil) and no
+// armOrQueue (deferred to the clear). cancel drops the hold without arming; clear queues his normal loadout and
+// his first fight order at once. The drop-pressure hold in updateAircraft clears each man when resolved; aircraft
+// removal, war stop, death and the dropUntil hard expiry clear the rest.
+void cancelFighterDropping(Fighter& f) {
+    if (!f.dropping) return;
+    if (f.launcherCooldownUntil == f.dropUntil) f.launcherCooldownUntil = 0.0;
+    f.dropping = false;
+    f.dropUntil = 0.0;
+}
+void cancelFighterDroppingByHandle(const KeroHandle& h) {
+    Fighter* fp = findFighterByHandle(h);
+    if (fp) cancelFighterDropping(*fp);
+}
+void clearFighterDropping(Fighter& f) {
+    if (!f.dropping) return;
+    const bool live = f.alive && !f.despawned && handleValid(f.h) && g_api && g_warActive;
+    cancelFighterDropping(f);
+    if (!live) return;
+    armOrQueue(f.h, f.type);
+    if (f.aaRole || f.animal || f.huntMode != 0 || f.recruit || f.allyAssist) return;
+    const KeroHandle target = chooseTarget(f, g_havePlayer);
+    if (!handleValid(target)) return;
+    f.orderedPlayer = sameHandle(target, g_player);
+    g_api->ped_fight(g_api->context, f.h, target);
+}
+void droppingExpiryPass() {
+    for (Fighter& f : g_fighters) {
+        if (!f.dropping) continue;
+        if (!f.alive || f.despawned) {
+            cancelFighterDropping(f);
+        } else if (g_elapsed >= f.dropUntil) {
+            clearFighterDropping(f);  // hard expiry (~kAirDropIdleMaxS): nobody stays idle forever
+        }
+    }
+}
+// Confirmed aboard a removed aircraft (or still aboard at the hold bound): despawn through the normal fighter
+// cleanup path. cleanupNow/cleanupJob despawns the handle and removes the blip on the worker, despawnBatch skips
+// already-despawned entries and corpse cleanup skips despawned ones, so the man is counted and removed once.
+void despawnRappelFighter(Fighter& f, const char* why) {
+    cancelFighterDropping(f);
+    if (f.despawned) return;
+    f.alive = false;
+    f.inCombat = false;
+    f.hp = 0.f;
+    std::vector<Fighter> one;
+    one.push_back(f);
+    cleanupNow(one);
+    f.despawned = true;  // freed its bookkeeping slot now; ownedPedCount hands it to g_cleanupPending
+    f.blip = 0;
+    freeSpawnSlot(f);
+    (void)why;
 }
 
 struct ArmJobCtx {
@@ -7459,9 +7529,11 @@ void rappelAircraftPassengers(AircraftRun& a) {
         // 0.5.13 ABI 1.17: a passenger leaving the aircraft becomes an ordinary fighter: vehicle combat is
         // turned off BEFORE his first ground order (LeaveVehicles stays at the game default for him again).
         // 0.5.13 seat guns: a seat gun candidate trial in flight is abandoned first (queued ahead of his ground
-        // loadout item, removing the temporary tracking only), then the seat state is cleared, so the rail
-        // below (configureFighter then armOrQueue(f.h, f.type)) gives the normal tracked ground loadout and the
-        // late check item can never touch it.
+        // loadout item, removing the temporary tracking only), then the seat state is cleared, so the clear in
+        // updateAircraft/AIR_RAPPEL (configureFighter already ran; clearFighterDropping queues armOrQueue(f.h,
+        // f.type)) gives the normal tracked ground loadout and the late check item can never touch it.
+        // 0.5.13-dev round 3: he is flagged dropping until he is off the rope: no order and no weapon or ammo give
+        // is issued to him while the hold below resolves him (armOrQueue is deferred to clearFighterDropping).
         seatGunAbandon(a, i);
         resetSeatGun(a, i);
         airSeatMark(a.crew[i], false);  // leaving the seat: normal capped, tracked Fighter again
@@ -7471,9 +7543,12 @@ void rappelAircraftPassengers(AircraftRun& a) {
         f.h = a.crew[i];
         if (a.rappelCount < kAirCrewCap) {  // 0.5.13-dev repair: read-only tracking for the AIR_RAPPEL hold (g_fighters owns him)
             a.rappelPed[a.rappelCount] = f.h;
-            a.rappelDone[a.rappelCount] = false;
+            a.rappelResult[a.rappelCount] = 0;
             ++a.rappelCount;
         }
+        f.dropping = true;
+        f.dropUntil = g_elapsed + kAirDropIdleMaxS;
+        f.launcherCooldownUntil = std::max(f.launcherCooldownUntil, f.dropUntil);  // keeps updateAntiAir from picking him while on the rope
         f.faction = a.faction;
         f.type = a.type;
         f.holdout = g_truceActive && g_warPoliceTruce && a.crewHoldout[i];  // 0.5.6: only a live truce keeps a crew holdout
@@ -7484,7 +7559,8 @@ void rappelAircraftPassengers(AircraftRun& a) {
         f.hp = float(info.health);
         f.pos = info.pos;
         configureFighter(f);
-        armOrQueue(f.h, f.type);
+        // round 3: armOrQueue(f.h, f.type) is deferred to clearFighterDropping (in the AIR_RAPPEL hold or on
+        // another exit) so the loadout is given once, on clearing, together with his first order.
         if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: armed with a finite budget
         g_fighters.push_back(f);
         a.crew[i] = KEROSENE_HANDLE_NONE;  // handed over: never despawned as aircraft crew again
@@ -7493,7 +7569,60 @@ void rappelAircraftPassengers(AircraftRun& a) {
     a.crewConverted = true;
 }
 
+// 0.5.13-dev round 3: one end-of-hold log line per aircraft (altitude at the end of the hold and how the
+// tracked passengers ended: down/outside alive, died or gone, still aboard and despawned, unresolved).
+void logRappelHoldEnd(const AircraftRun& a, const char* why) {
+    int down = 0, died = 0, aboard = 0, unknown = 0;
+    for (int k = 0; k < a.rappelCount && k < kAirCrewCap; ++k) {
+        if (a.rappelResult[k] == 1) ++down;
+        else if (a.rappelResult[k] == 2) ++died;
+        else if (a.rappelResult[k] == 3) ++aboard;
+        else if (a.rappelResult[k] != 0) ++unknown;
+    }
+    logf(KEROSENE_LOG_INFO,
+         "air %d: rappel hold ended (%s) at alt %.0f m: %d out alive, %d died, %d still aboard, %d unresolved", a.index,
+         why, double(a.altitude), down, died, aboard, unknown);
+}
+
+// Aircraft removed (lost, shot down, war stop, cleanup) while the hold still has unresolved passengers: a fresh
+// read decides each one. Confirmed aboard THIS vehicle -> normal despawn path (counted once); outside or dead ->
+// dropping flag cancelled/cleared (clear arms and orders only while the war still runs); unknown -> cancel only,
+// never touch a man not confirmed inside.
+void resolveRappelOnRemoval(AircraftRun& a, const char* why) {
+    for (int k = 0; k < a.rappelCount && k < kAirCrewCap; ++k) {
+        if (a.rappelResult[k] != 0) continue;
+        Fighter* fp = findFighterByHandle(a.rappelPed[k]);
+        if (!fp || !fp->alive || fp->despawned || !handleValid(fp->h)) {
+            a.rappelResult[k] = 2;
+            if (fp) cancelFighterDropping(*fp);
+            continue;
+        }
+        KeroPedInfoV1 rp{};
+        rp.size = sizeof rp;
+        if (hostPedInfo(fp->h, &rp) != KEROSENE_OK) {
+            a.rappelResult[k] = 4;
+            cancelFighterDropping(*fp);
+            continue;
+        }
+        if (!rp.alive) {
+            a.rappelResult[k] = 2;
+            cancelFighterDropping(*fp);
+            continue;
+        }
+        if (rp.in_vehicle && sameHandle(rp.vehicle, a.veh)) {
+            a.rappelResult[k] = 3;
+            despawnRappelFighter(*fp, why);
+        } else {
+            a.rappelResult[k] = 1;
+            clearFighterDropping(*fp);
+        }
+    }
+    logRappelHoldEnd(a, why);
+}
+
 void despawnAircraft(AircraftRun& a, int* blipsOut, bool lost) {
+    if (a.state == AIR_RAPPEL && a.rappelCount > 0 && g_api)
+        resolveRappelOnRemoval(a, lost ? "aircraft lost" : "aircraft removed");
     if (a.blip > 0) {
         if (hasBlips(g_api)) g_api->blip_remove(g_api->context, a.blip);
         a.blip = 0;
@@ -7933,60 +8062,102 @@ void updateAircraft(double dt) {
             }
         } else if (a.state == AIR_RAPPEL) {
             // 0.5.13-dev repair: hold at the anchor (re-issued LAND) while the converted passengers use the ropes.
-            // Wait until each tracked passenger is dead/gone/off the aircraft near the ground, one budgeted
-            // ped_info read per tick, bounded by kAirRappelWaitS; a failed read changes nothing (retry).
+            // Round 3: each tracked passenger is a Fighter flagged dropping (no orders, no weapon changes while on
+            // the rope). One budgeted ped_info read per tick, round robin: alive and out of the aircraft at
+            // kAirRappelGroundAlt or lower -> down, clear (arm + first order at once); dead/gone -> cancel; still
+            // aboard -> keep waiting; a failed read changes nothing (retry). At kAirRappelWaitS the hold times out
+            // and a kAirRappelResolveS phase resolves the rest with fresh reads: alive outside the aircraft -> down,
+            // still confirmed aboard a.veh -> despawned through the normal removal path (counted once). Unresolved
+            // at the final bound are only cancelled (never touch a man not confirmed inside). One end-of-hold log
+            // line per aircraft, then leave.
             if (a.taskTimer >= kAirRappelHoldRefreshS) airLandingTask(a);
+            const bool timedOut = a.stateTimer >= kAirRappelWaitS;
             bool allDone = true;
             for (int k = 0; k < a.rappelCount; ++k)
-                if (!a.rappelDone[k]) {
-                    allDone = false;
-                    break;
-                }
+                if (a.rappelResult[k] == 0) { allDone = false; break; }
             if (!allDone && g_pedInfoBudgetLeft > 0) {
                 for (int n = 0; n < a.rappelCount; ++n) {
                     const int k = (a.rappelCursor + n) % a.rappelCount;
-                    if (a.rappelDone[k]) continue;
+                    if (a.rappelResult[k] != 0) continue;
                     if (!handleValid(a.rappelPed[k])) {
-                        a.rappelDone[k] = true;
+                        a.rappelResult[k] = 2;
+                        cancelFighterDroppingByHandle(a.rappelPed[k]);
+                        a.rappelCursor = k + 1;
                         break;
                     }
                     if (!pedInfoBudgetTake()) break;
                     KeroPedInfoV1 rp{};
                     rp.size = sizeof rp;
                     if (hostPedInfo(a.rappelPed[k], &rp) != KEROSENE_OK) break;  // unknown: retry next read
+                    Fighter* fp = findFighterByHandle(a.rappelPed[k]);
                     if (!rp.alive) {
-                        a.rappelDone[k] = true;
+                        a.rappelResult[k] = 2;
+                        if (fp) cancelFighterDropping(*fp);
                         a.rappelCursor = k + 1;
                         break;
                     }
-                    if (!rp.in_vehicle) {
-                        const float gh = g_api->entity_height_above_ground(g_api->context, a.rappelPed[k]);
-                        if (gh >= 0.f && gh <= kAirRappelGroundAlt) {
-                            a.rappelDone[k] = true;
-                            a.rappelCursor = k + 1;
-                            break;
+                    const bool aboard = rp.in_vehicle && sameHandle(rp.vehicle, a.veh);
+                    bool down = false;
+                    if (!aboard) {
+                        if (timedOut) {
+                            down = true;  // resolving after the hold limit: out of the aircraft, stop waiting for ground
+                        } else if (!rp.in_vehicle) {
+                            const float gh = g_api->entity_height_above_ground(g_api->context, a.rappelPed[k]);
+                            down = gh >= 0.f && gh <= kAirRappelGroundAlt;
                         }
                     }
-                    a.rappelCursor = k + 1;  // rotate to the next passenger next tick
+                    if (down) {
+                        a.rappelResult[k] = 1;
+                        if (fp) clearFighterDropping(*fp);  // armed and given his first order at once
+                        a.rappelCursor = k + 1;
+                        break;
+                    }
+                    if (aboard && timedOut) {
+                        a.rappelResult[k] = 3;  // hold timed out with him still in this aircraft: normal despawn path
+                        if (fp) despawnRappelFighter(*fp, "rappel hold timeout, still aboard");
+                        a.rappelCursor = k + 1;
+                        break;
+                    }
+                    a.rappelCursor = k + 1;  // still on the rope: rotate to the next passenger next tick
                     break;
                 }
                 allDone = true;
                 for (int k = 0; k < a.rappelCount; ++k)
-                    if (!a.rappelDone[k]) {
-                        allDone = false;
-                        break;
-                    }
+                    if (a.rappelResult[k] == 0) { allDone = false; break; }
             }
-            if (allDone || a.stateTimer >= kAirRappelWaitS) {
-                if (!allDone) {
-                    int left = 0;
-                    for (int k = 0; k < a.rappelCount; ++k)
-                        if (!a.rappelDone[k]) ++left;
-                    logf(KEROSENE_LOG_INFO,
-                         "air %d: rappel hold timed out at %.0f m, %d passenger(s) not yet down", a.index,
-                         double(a.altitude), left);
+            const bool over = a.stateTimer >= kAirRappelWaitS + kAirRappelResolveS;
+            if (allDone || over) {
+                for (int k = 0; k < a.rappelCount && !allDone; ++k) {
+                    if (a.rappelResult[k] != 0) continue;
+                    // Bound spent (budget-starved): one last direct fresh read decides each man before leaving.
+                    // Confirmed aboard this aircraft -> normal despawn path; confirmed outside alive -> clear
+                    // (arm + first order while the war runs); anything unknown -> cancel only, never touch him.
+                    Fighter* fp = findFighterByHandle(a.rappelPed[k]);
+                    KeroPedInfoV1 rp{};
+                    rp.size = sizeof rp;
+                    if (!fp || !fp->alive || fp->despawned || !handleValid(fp->h)) {
+                        a.rappelResult[k] = 2;
+                        if (fp) cancelFighterDropping(*fp);
+                        continue;
+                    }
+                    if (hostPedInfo(fp->h, &rp) != KEROSENE_OK) {
+                        a.rappelResult[k] = 4;
+                        cancelFighterDropping(*fp);
+                        continue;
+                    }
+                    if (!rp.alive) {
+                        a.rappelResult[k] = 2;
+                        cancelFighterDropping(*fp);
+                    } else if (rp.in_vehicle && sameHandle(rp.vehicle, a.veh)) {
+                        a.rappelResult[k] = 3;
+                        despawnRappelFighter(*fp, "rappel hold timeout, still aboard");
+                    } else {
+                        a.rappelResult[k] = 1;
+                        clearFighterDropping(*fp);
+                    }
                 }
-                airStartLeaving(a, allDone ? "passengers down" : "rappel hold timeout");
+                logRappelHoldEnd(a, timedOut ? "timeout" : "passengers down");
+                airStartLeaving(a, timedOut ? "rappel hold timeout" : "passengers down");
             }
         } else if (a.state == AIR_CIRCLE) {
             if (a.taskTimer >= kAirTaskSeconds) airIssueCircle(a);
@@ -12694,6 +12865,7 @@ void pollFighter(Fighter& f) {
                 releaseRecruit(f, "lost", true);
             }
             f.alive = false;
+            cancelFighterDropping(f);  // round 3: died while on the rope: the hold clears him at once
             f.hp = 0.f;
             f.deadSince = f.allyAssist ? g_allyNow : g_elapsed;
             f.despawned = true;  // Kerosene prunes the gone handle; no later despawn of a possibly reused handle
@@ -12712,6 +12884,7 @@ void pollFighter(Fighter& f) {
     f.hp = float(info.health);
     if (f.alive && !info.alive) {
         f.alive = false;
+        cancelFighterDropping(f);  // round 3: died while on the rope: the hold clears him at once
         f.inCombat = false;
         f.hp = 0.f;
         f.deadSince = f.allyAssist ? g_allyNow : g_elapsed;
@@ -14919,7 +15092,7 @@ void backupOrderPass() {
     const float radius = float(g_warBackupRadius);
     for (Fighter& f : g_fighters) {
         if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop) continue;
-        if (f.allyAssist || !f.buster || f.busterArmed || !wantedAssistFaction(f.faction)) continue;
+        if (f.allyAssist || !f.buster || f.busterArmed || !wantedAssistFaction(f.faction) || f.dropping) continue;
         f.busterArmed = true;
         savePreLauncherRounds(f);  // 0.5.13 review M2: read the pre-launcher gun before the tracker is replaced
         g_busterArmQueued.push_back(f.h);
@@ -15608,6 +15781,7 @@ void tickWar(double dt) {
     {
         const long long t0 = qpcNow();
         updateAircraft(dt);
+        droppingExpiryPass();  // 0.5.13-dev round 3: hard ~20 s expiry for a dropping passenger's held orders/loadout
         tms.aircraft += qpcMs(t0, qpcNow());
     }
 
