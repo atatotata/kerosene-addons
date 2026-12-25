@@ -71,7 +71,7 @@ and safety caps are all menu settings and are saved between sessions.
   instead of falling to T0/bat; Aircraft and anti-air only run when the war's Max tier is 3+ (silent below,
   one war-start log); Police truce reserves ped slots for its police; Wanted backup works in any formation
   with a partner and does not adopt in Target role (unless the wanted alliance is active: then every partner gang
-  helps against wanted cops in Target and Join faction A too); tier upgrades do not refill finite ammo or re-arm fighters running back.
+  helps against wanted cops in Target and Join faction A too); tier upgrades swap a living fighter to the new tier gun with a fresh finite budget, keep the old gun and its remaining rounds if that give fails, and skip dry or melee fighters, launcher roles and fighters running back.
 - **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
   engage it (an Escalation toggle, on by default). Gunners keep their slot while alive and are ordered at the
   aircraft only while the launcher is in hand (up to 3 re-equip tries, then the role ends and the fighter returns to
@@ -364,9 +364,9 @@ Addons > Ped War
     Max tier                         highest tier reached, 1-4 (default 4); aircraft needs 3 or more, below
                                      that anti-air is inert
     Start tier                       tier the war starts at, 0-2 (default 0)
-    Upgrade existing fighters        re-arm living fighters when the tier rises; with Finite Ammo a fighter
-                                     whose tracked gun is still tracked keeps that old gun (holstered or not)
-                                     and is not counted as upgraded (default on)
+    Upgrade existing fighters        re-arm living fighters when the tier rises; with Finite Ammo each gets the
+                                     new tier gun equipped with a fresh budget, and keeps the old gun and its
+                                     remaining rounds if that give fails (default on)
     ---- Aircraft ----
     Aircraft                         send an air wave once the war reaches tier 3 (needs Escalation and Max
                                      tier 3+; default off; needs the air World API)
@@ -918,9 +918,28 @@ Police skew to rifles at T1-2 and gangs to SMGs/shotguns; at T4 about one fighte
 the rest a T3 heavy. If the running Kerosene has no `ped_give_weapon`, arming falls back to
 `ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms the living on each tier
 change through batched worker jobs (at most six peds per job, one job per tick, upgrade batches paced 3 at a time
-0.5 s apart) and logs how many were queued. With Finite Ammo on a fighter whose tracked gun is still tracked keeps
-that old gun (holstered or not) and is reported as kept, not upgraded; new spawns and no-weapon repairs get the new
-tier. The war summary reports `upgrades N, kept old gun K` from the worker results.
+0.5 s apart) and logs how many were queued. The pacing is unchanged.
+
+With Finite Ammo on (0.5.13-dev, build-validated only, not verified in game) a tier rise gives each living
+ordinary fighter the new tier's loadout through the normal give path, equipped, with a fresh finite budget tracked
+on the NEW primary's hash, and counts him as upgraded only when that give really landed (`ped_ammo_get(0)` then
+reads OK, i.e. the tracked new gun is the one in hand). If the give fails (or the equip cannot be confirmed) he
+keeps his old gun with exactly its remaining rounds and tracking and is counted as kept; a failed give never leaves
+him on a fresh budget. Not upgraded: anti-air and vehicle-buster launcher roles (`aaRole`, `buster`, a tracked
+launcher hash), aircraft launcher gunners and seated aircrew, fighters in a melee or When Empty state (When Empty
+mode already chosen, bat given or pending, melee fallback, marked unarmed, or walking back to the anchor), animals,
+truce police and wanted cops (deliberately left with their own guns), and allies (outside escalation). A fighter
+whose old gun is already dry or no longer tracked when the job reaches him is dropped without a give: When Empty
+and the repair pass own him, so an upgrade is never a free re-arm. Upgrade items still in flight for a fighter are
+not queued a second time on a later rise; the in-flight item gives the tier current at processing time, so the
+pacing stays six peds per job, one job per tick, upgrades 3 at a time 0.5 s apart and results from an earlier war
+are dropped.
+
+Known limits (the API cannot remove a weapon): after a landed upgrade the old gun stays in his inventory, untracked
+(Kerosene tracks one entry per ped and the new hash replaces the old one), and the game AI can select it again
+without the round cap - whether it does so in game, and how often, is unverified and unresolved. A failed upgrade
+may also leave the T0 sidearm it tried, or engine-collection weapons added by `ped_arm_set` on a total give
+failure, in the inventory untracked. The war summary reports `upgrades N, kept old gun K` from the worker results.
 
 Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
 
@@ -1025,13 +1044,24 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   fallback. The empty pass only queues this check for a finite fighter that has not reached the empty state yet
   (no When Empty action taken, no melee bat give pending or given): once per episode, then every 10 s while it
   stays marked unarmed (not counted again). When Empty Melee, Retreat and Resupply keep working exactly as
-  before. **Escalation upgrade + Finite Ammo (0.5.13-dev):** a tier rise is not a refill - the upgrade skips
-  fighters running back to their anchor (Retreat/Resupply), and a finite-ammo fighter whose tracked gun is still
-  tracked by `ped_ammo_get` keeps that old gun, holstered or not, and whatever rounds remain (no re-give, no
-  re-cap); it is counted as kept, not upgraded. New spawns and no-weapon repairs get the new tier. Upgrade re-arms
-  are queued per fighter at most once per tier rise (later rises coalesce into the same pending item, which
-  gives the tier current when the worker runs it), sent in small batches with a short gap between them as a
-  precaution against many weapon handouts at once, and new spawns, resupply and no-weapon repairs go first.
+  before. **Escalation upgrade + Finite Ammo (0.5.13-dev, build-validated only, not verified in game):** a tier
+  rise gives a living ordinary fighter the new tier loadout through the normal give path, equipped, with a fresh
+  budget tracked on the new primary's hash (the host tracker keeps one entry per ped, so that set replaces the old
+  gun's entry), and he is counted as upgraded only when that give really landed and the tracked new gun reads as
+  the weapon in hand. If the give fails he keeps his old gun with its remaining rounds and tracking and is counted
+  as kept: the worker re-sets the old hash at exactly the old count (if that set is refused, it caps whatever is in
+  hand at the old count instead) and re-equips the old gun, so a failed give never leaves him untracked, unarmed or
+  on a fresh budget. Skipped: launcher roles (anti-air, vehicle buster, tracked launcher), aircraft launcher
+  gunners and seated aircrew, fighters in When Empty or melee states (mode already chosen, bat given/pending,
+  melee fallback, marked unarmed, walking back to the anchor), animals, truce police, wanted cops and allies; and
+  at job time a fighter whose old gun is dry or no longer tracked is dropped without a give (When Empty/repairs own
+  him). New spawns and no-weapon repairs get the new tier. Upgrade re-arms are queued per fighter at most once per
+  tier rise (later rises coalesce or, for an upgrade already in flight, are picked up by that item through the
+  tier current at processing time), sent in small batches with a short gap between them as a precaution against
+  many weapon handouts at once, and new spawns, resupply and no-weapon repairs go first. The old gun stays in the
+  inventory (the API cannot remove a weapon) and is untracked after a landed upgrade; the game AI switching back
+  to it could bypass the finite round cap - unresolved and unverified in game. A failed upgrade can also leave the
+  T0 sidearm it tried (or weapons from `ped_arm_set` on a total give failure) in the inventory untracked.
   **No-weapon repairs (0.5.13-dev):** a fighter that reads as empty-handed is given the loadout for the war's
   current tier (with Escalation off and Finite Ammo, the Heavy-equivalent T3 give loadout); the bat stays the
   last resort. The gun hash Ped War gave each finite-ammo fighter is remembered. `ped_ammo_get(ped, hash)`
@@ -1444,9 +1474,10 @@ Limitations: the launcher and frag hashes are whatever Kerosene accepts - a reje
 buster falls back to the Heavy loadout; "in a vehicle" comes from `ped_info().in_vehicle`, so a cop who is still
 targeted while climbing out or getting in can be shot at on foot; busters and orders only act on peds the mod
 already tracks (cops adopted before the backup ends); a buster that died or vanished before its arm job ran is
-skipped, and the escalation re-arm can replace a buster's launcher with the tier loadout later in the war (the
-stale-loadout guard keeps a confirmed launcher `gunHash`, but a re-give of the tier loadout replaces the tracked
-gun in Kerosene, so the launcher role ends and the fighter is no longer ordered onto vehicles); the launcher
+skipped, and escalation upgrades no longer replace a buster's launcher with the tier loadout later in the war (the
+upgrade queue skips anti-air/vehicle-buster launcher roles, a tracked launcher hash and wanted cops; the
+stale-loadout guard keeps a confirmed launcher `gunHash`, and a role that ends through the normal ARM_RESTORE path
+gives the tier loadout carrying the saved rounds); the launcher
 priority targets a ped inside the vehicle, so rocket hits on vehicles are up to the game; eligibility only
 checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the all-star coverage (wanted
 stars, law wanted score, red heat stars) relies on what `wanted_state_get` reports and is not verified in-game yet -
@@ -1491,9 +1522,12 @@ matters:
   `aircraft skipped: needs Escalation max tier 3+ (...)` once. The Aircraft and Anti-air menu tooltips say so.
 - **Escalation off + Finite Ammo**: arms with the Heavy-equivalent give loadout instead of the Heavy
   collection; see [Finite ammo](#finite-ammo).
-- **Escalation upgrade + Finite Ammo**: tier upgrades do not refill tracked guns and skip fighters walking back
-  to their anchor; see [Finite ammo](#finite-ammo). Upgrade re-arms are paced (small batches with a short gap)
-  as a precaution against handing out many weapons at once after a big tier jump.
+- **Escalation upgrade + Finite Ammo**: a tier rise swaps a living ordinary fighter to the new tier gun with a fresh
+  budget, and keeps the old gun with its remaining rounds and tracking as kept when that give fails; launcher
+  roles, aircrew, dry or melee/When Empty fighters, animals, truce/wanted police, allies and fighters walking back
+  to their anchor are skipped; see [Finite ammo](#finite-ammo). The old gun stays in the inventory untracked (the
+  API cannot remove a weapon) and the AI switching back to it is unresolved. Upgrade re-arms are paced (small
+  batches with a short gap) as a precaution against handing out many weapons at once after a big tier jump.
 - **No-weapon repairs keep the tier (0.5.13-dev)**: when a fighter reads as empty-handed, the repair gives the
   war's current tier loadout (T3 Heavy-equivalent when Escalation is off with Finite Ammo and `ped_give_weapon`),
   never a silent drop to T0; the bat stays the last resort. Known rounds are kept per gun, so a repair does not
@@ -1560,7 +1594,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Escalation (0.3.0): `pedwar: escalation tier N (weapons X, vehicles Y)` on each tier change, plus
   `pedwar: escalation upgrade: queued N fighters for tier T (re-arming N at a time, 0.5 s apart; new spawns,
   resupply and no-weapon repairs go first)` when existing fighters are upgraded (0.5.13-dev: paced, coalesced).
-  The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun; unconfirmed
+  The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun (0.5.13-dev: a
+  failed or skipped upgrade; a landed upgrade counts in `upgrades U`); the worker logs (rate limited, 10 s)
+  `escalation upgrade: type T fighter took new gun H at loadout (fresh N-round budget tracked by hash; old gun O
+  stays in the inventory untracked)` and `escalation upgrade: type T fighter kept old gun O with N round(s) after
+  the new tier give failed ... rc R`; unconfirmed
   tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it (confirmed in hand; the give hands
   back one round outside the tracker)` (rate limited) or `tracked gun H could not be re-equipped; repairing to
   the <loadout> give loadout with R round(s) kept`; exhausting a fighter's repair budget logs once
