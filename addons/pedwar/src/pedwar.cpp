@@ -1259,21 +1259,62 @@ int g_movingPairCursor = 0;
 int g_movingCarStyle[kSideCount] = {};
 
 // ---- escalation state (0.3.0) -------------------------------------------------------------------
-// 32-bit joaat weapon hashes, one primary list per tier (T4 is the explosive list) plus a T0 sidearm pool.
+// 32-bit joaat weapon hashes, one primary list per tier T0-T3 plus a T0 sidearm pool.
 // 0.5.4: the 12/16 field run blacklisted eight of these after three gives each. Kerosene's give task
 // finished (status 5) but HAS_PED_GOT_WEAPON stayed false, so ped_give_weapon returned KEROSENE_ERROR.
 // The replacements are from Kerosene's own in-game-checked Loadout presets (src/weapons.cpp):
 // 9B877501 Vom Feuer VF5 (SMG), 2E40179C Girardi AZ1200 (shotgun), 5DD5E66D Kozlov KZ-59,
 // D1882243 AdB M350 (MG), F6F083A9 Fairview FF-50 and ACBF3E81 Hillinger M306 (marksman).
-const uint32_t kTierWeapons[5][5] = {
+// 0.5.13 gear-weapons: T4 no longer has a row here. It uses the weighted kT4Guns mix below (the old row's first
+// entry was D1882243, an LMG, so pickWeaponIndex returned it for every T4 primary and nobody ever got a launcher).
+const uint32_t kTierWeapons[4][5] = {
     {0x7F0243FEu, 0x5875B5DCu, 0xED6E6008u, 0xB6617F6Eu, 0u},
     {0x9B877501u, 0x9B877501u, 0x2E40179Cu, 0x2E40179Cu, 0u},
     {0xA13BCF8Eu, 0x298D4E30u, 0x88996B66u, 0xD25BA34Bu, 0u},
     {0x5DD5E66Du, 0xD1882243u, 0xF6F083A9u, 0xACBF3E81u, 0xD1882243u},
-    {0xD1882243u, 0x1FEF3CBDu, 0xBC1A27DBu, 0xC24E18BFu, 0x517AB3F0u},
 };
-const int kTierWeaponCount[5] = {4, 4, 4, 5, 5};
+const int kTierWeaponCount[4] = {4, 4, 4, 5};
 const char* const kTierNames[5] = {"T0", "T1", "T2", "T3", "T4"};
+
+// 0.5.13 gear-weapons: T4 weighted primary mix (ordinary fighters of every faction, law included, share this
+// code). Named weights, total 100: assault rifles 60 % (KZ-59 45, Duke 556 15), LMG 20 %, marksman/heavy sniper
+// 15 % (M306 10, FF-50 5), launchers 10 % (H-AT 5, the existing AA fallback 5). Blacklisted entries and entries
+// that already failed a give in this call are skipped and their weight is redistributed over the rest.
+constexpr int kT4WeightAssaultKz59 = 45;
+constexpr int kT4WeightAssaultDuke556 = 15;
+constexpr int kT4WeightLmgM350 = 20;
+constexpr int kT4WeightMarksmanM306 = 10;
+constexpr int kT4WeightSniperFf50 = 5;
+constexpr int kT4WeightLauncherHat = 5;
+constexpr int kT4WeightLauncherFallback = 5;
+enum T4GunKind { T4K_ASSAULT_RIFLE = 0, T4K_LMG, T4K_MARKSMAN, T4K_LAUNCHER, T4K_KIND_COUNT };
+struct T4Gun {
+    uint32_t hash;
+    int weight;
+    T4GunKind kind;
+    const char* name;
+};
+// Frag (C24E18BF) and Molotov (517AB3F0) are deliberately NOT in this primary mix: the equipped primary has to be
+// a firearm the ped fights with; a throwable given as the primary would leave the fighter holding a throwable, and
+// nothing in the code shows a ped fighting with a throwable as its primary (the buster path gives frags unequipped
+// beside a launcher). BC1A27DB is the existing launcher fallback from kAaLaunchers; it is NOT in the item
+// catalogue (src/weapons_catalog.inc) - only the game's locale names it (GLR40) - so it is kept as the rare
+// fallback candidate the AA role already uses.
+const T4Gun kT4Guns[] = {
+    {0x5DD5E66Du, kT4WeightAssaultKz59, T4K_ASSAULT_RIFLE, "Kozlov KZ-59"},
+    {0x298D4E30u, kT4WeightAssaultDuke556, T4K_ASSAULT_RIFLE, "Duke 556"},
+    {0xD1882243u, kT4WeightLmgM350, T4K_LMG, "AdB M350"},
+    {0xACBF3E81u, kT4WeightMarksmanM306, T4K_MARKSMAN, "Hillinger M306"},
+    {0xF6F083A9u, kT4WeightSniperFf50, T4K_MARKSMAN, "Fairview FF-50"},
+    {0x1FEF3CBDu, kT4WeightLauncherHat, T4K_LAUNCHER, "Hauners H-AT"},
+    {0xBC1A27DBu, kT4WeightLauncherFallback, T4K_LAUNCHER, "launcher fallback (not in the catalogue)"},
+};
+constexpr int kT4GunCount = int(sizeof(kT4Guns) / sizeof(kT4Guns[0]));
+// Bounded gives per call for the T4 primary: a failed give falls back to another usable gun (weighted again over
+// the rest) before the sidearm / ped_arm_set fallback is left to run.
+constexpr int kT4GiveAttemptsMax = 4;
+// Per-war landed T4 primary counts by weapon kind (worker writes, summary reads).
+std::atomic<int> g_t4KindGiven[T4K_KIND_COUNT] = {};
 
 std::atomic<int> g_escTier{-1};
 // current weapons/vehicles tier, -1 before the first tick
@@ -2065,7 +2106,8 @@ int weaponTierFor(int type, int tier) {
     return type == FT_LAW ? 2 : 1;
 }
 
-// Worker fiber: a T0 sidearm plus the tier primary (T4: one in four gets an explosive, the rest a T3 heavy).
+// Worker fiber: a T0 sidearm plus the tier primary (T0-T3: first usable hash of the tier list; T4: weighted mix
+// from kT4Guns, see pickT4Weighted).
 // 0.4.1: gives are counted per hash; three failures blacklist that hash and the ped falls back to ped_arm_set.
 // 0.5.4: only KEROSENE_OK is a success. The old 3/5 "still running"/"done" constants were Kerosene's internal
 // give-item task states (ViceHook.log "give item HASH: frame 0/1 status 3/5"), not ped_give_weapon returns:
@@ -2126,6 +2168,30 @@ int pickWeaponIndex(uint32_t const* list, int count) {
     return -1;
 }
 
+// 0.5.13 gear-weapons: weighted T4 primary pick. Skips hashes already tried in this call (triedMask bit = kT4Guns
+// index) and blacklisted hashes; their weight goes to the remaining entries (a weighted draw over the usable
+// total). allowLaunchers false (a repair / restore carrying rounds over) drops the launcher entries as well, so a
+// rifleman is never repaired into a launcher carrier. Returns the kT4Guns index, or -1 when nothing is usable.
+int pickT4Weighted(uint32_t triedMask, bool allowLaunchers) {
+    int total = 0;
+    for (int i = 0; i < kT4GunCount; ++i) {
+        if (triedMask & (1u << i)) continue;
+        if (!allowLaunchers && kT4Guns[i].kind == T4K_LAUNCHER) continue;
+        if (kT4Guns[i].weight <= 0 || weaponHashBlacklisted(kT4Guns[i].hash)) continue;
+        total += kT4Guns[i].weight;
+    }
+    if (total <= 0) return -1;
+    int roll = int(rnd() % unsigned(total));
+    for (int i = 0; i < kT4GunCount; ++i) {
+        if (triedMask & (1u << i)) continue;
+        if (!allowLaunchers && kT4Guns[i].kind == T4K_LAUNCHER) continue;
+        if (kT4Guns[i].weight <= 0 || weaponHashBlacklisted(kT4Guns[i].hash)) continue;
+        if (roll < kT4Guns[i].weight) return i;
+        roll -= kT4Guns[i].weight;
+    }
+    return -1;
+}
+
 // Returns the ped_ammo_set result when a finite budget was applied, else KEROSENE_OK (or KEROSENE_ERROR without
 // ped_give_weapon). Resupply uses the result to decide whether the attempt worked. 0.5.12: `gaveOut` (optional)
 // reports whether any ped_give_weapon give actually landed (false = everything failed and ped_arm_set ran).
@@ -2139,7 +2205,8 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
     if (gunHashOut) *gunHashOut = 0;
     if (!hasGiveWeapon()) return KEROSENE_ERROR;
     // 0.5.5 finite ammo: this war's snapshot budget replaces the game's big gives (300, explosives 10). Tier-scale:
-    // T0-T2: budget; T3: budget; T4 explosive: budget/12 (min 3) so launchers are precious, not the budget.
+    // T0-T3: budget; T4 primary: ammoBudget() for an ordinary gun (LMG included) and launcherBudget() (a twelfth,
+    // min 3) for a launcher, decided by the weapon chosen (finite off: 300 / 10 as before).
     // 0.5.13 review 1: seated aircraft passengers stay uncapped: normal non-finite give amounts (300 / 60) on
     // every give path (initial give, deferred recheck, repair); postAmmoResult also untracks them.
     const bool finite = warAmmoOn() && !isAircrewPed(ped);
@@ -2154,25 +2221,47 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
     int primarySlot = -1;
     int primaryTier = 0;
     int ammo = finite ? ammoBudget() : 300;
-    if (tier >= 4 && (rnd() % 4u) == 0) {
-        primarySlot = pickWeaponIndex(kTierWeapons[4], kTierWeaponCount[4]);
-        primaryTier = 4;
-        ammo = finite ? std::max(3, ammoBudget() / 12) : 10;
-    } else {
-        primaryTier = tier >= 4 ? 3 : weaponTierFor(type, tier);
-        primarySlot = pickWeaponIndex(kTierWeapons[primaryTier], kTierWeaponCount[primaryTier]);
-    }
     bool primaryOk = false;
-    if (primarySlot >= 0) {
-        primary = kTierWeapons[primaryTier][primarySlot];
-        primaryOk = weaponGiveAttempt(ped, primary, ammo, 1, kTierNames[primaryTier], primarySlot);
-        any = primaryOk || any;
+    if (tier >= 4) {
+        // 0.5.13 gear-weapons: T4 weighted mix (kT4Guns). A repair / restore that carries rounds over (carry >= 0,
+        // finite only) picks among the non-launcher guns: it must not turn a rifleman into a launcher carrier; its
+        // cap is still min(chosen budget, carry), so no fresh budget is handed out. Each give counts its own
+        // hash result; a failed give is followed by another weighted pick among the remaining usable guns, at
+        // most kT4GiveAttemptsMax gives per call, before the sidearm / ped_arm_set fallback runs.
+        const bool allowLaunchers = carry < 0;
+        uint32_t tried = 0;
+        for (int attempt = 0; attempt < kT4GiveAttemptsMax; ++attempt) {
+            const int idx = pickT4Weighted(tried, allowLaunchers);
+            if (idx < 0) break;
+            tried |= (1u << idx);
+            const T4Gun& g = kT4Guns[idx];
+            const bool launcher = g.kind == T4K_LAUNCHER;
+            const int giveAmmo = finite ? (launcher ? launcherBudget() : ammoBudget()) : (launcher ? 10 : 300);
+            if (weaponGiveAttempt(ped, g.hash, giveAmmo, 1, "T4", idx)) {
+                primary = g.hash;
+                primarySlot = idx;
+                primaryTier = 4;
+                ammo = giveAmmo;
+                primaryOk = true;
+                g_t4KindGiven[int(g.kind)].fetch_add(1);
+                break;
+            }
+        }
+    } else {
+        primaryTier = weaponTierFor(type, tier);
+        primarySlot = pickWeaponIndex(kTierWeapons[primaryTier], kTierWeaponCount[primaryTier]);
+        if (primarySlot >= 0) {
+            primary = kTierWeapons[primaryTier][primarySlot];
+            primaryOk = weaponGiveAttempt(ped, primary, ammo, 1, kTierNames[primaryTier], primarySlot);
+        }
     }
+    any = primaryOk || any;
     if (gaveOut) *gaveOut = any;
     if (any && finite) {
-        // Cap the gun that landed, by hash (0.5.13 A): the primary when it landed (explosives keep their small
-        // cap), else the sidearm with its own small budget. Tracking by hash does not depend on a gun being in
-        // hand at this instant, so ped_ammo_get(gunHash) can still read the remaining rounds while it is holstered.
+        // Cap the gun that landed, by hash (0.5.13 A): the primary when it landed (a T4 launcher keeps its small
+        // launcherBudget() cap, every other gun the full budget or the carried count), else the sidearm with its
+        // own small budget. Tracking by hash does not depend on a gun being in hand at this instant, so
+        // ped_ammo_get(gunHash) can still read the remaining rounds while it is holstered.
         if (primaryOk) {
             if (gunHashOut) *gunHashOut = primary;
             return applyFiniteAmmo(ped, carry >= 0 ? std::min<int32_t>(ammo, carry) : ammo, primary);
@@ -9933,6 +10022,7 @@ void startWar() {
     g_escUpgrades = 0;
     g_weaponOk = 0;
     g_weaponFailed = 0;
+    for (int i = 0; i < T4K_KIND_COUNT; ++i) g_t4KindGiven[i].store(0);  // 0.5.13 gear-weapons: per-war T4 mix counts
     g_armNoWeaponSeen = 0;  // 0.5.12: no-weapon arm checks, melee fallback gives, failed fallback gives
     g_meleeFallbackGiven = 0;
     g_meleeFallbackFailed = 0;
@@ -10421,6 +10511,17 @@ void stopWar(const char* reason) {
         // gun under Finite Ammo are reported separately as "kept".
         logf(KEROSENE_LOG_INFO, "escalation: max tier %d, upgrades %d, kept old gun %d, weapon gives %d ok/%d failed",
              maxTier, upgrades, g_upgradeKept.load(), weaponOk, weaponFailed);
+        // 0.5.13 gear-weapons: per-war T4 primary mix actually landed, by weapon kind (one line per war, not per
+        // fighter). Assault rifles / LMG / marksman+sniper / launchers.
+        const int t4Assault = g_t4KindGiven[T4K_ASSAULT_RIFLE].load();
+        const int t4Lmg = g_t4KindGiven[T4K_LMG].load();
+        const int t4Marksman = g_t4KindGiven[T4K_MARKSMAN].load();
+        const int t4Launcher = g_t4KindGiven[T4K_LAUNCHER].load();
+        if (t4Assault + t4Lmg + t4Marksman + t4Launcher > 0)
+            logf(KEROSENE_LOG_INFO,
+                 "escalation: T4 primary mix given: %d primary(s) landed: assault rifle %d, LMG %d, "
+                 "marksman/sniper %d, launcher %d",
+                 t4Assault + t4Lmg + t4Marksman + t4Launcher, t4Assault, t4Lmg, t4Marksman, t4Launcher);
     }
     // 0.5.5: finite-ammo end summary (per-war snapshot), independent of the escalation line above.
     if (g_warFiniteAmmo)
@@ -15944,6 +16045,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     }
     g_sessionWeaponSummaryLogged = false;
     g_sessionLearnedSummaryLogged = false;
+    for (int i = 0; i < T4K_KIND_COUNT; ++i) g_t4KindGiven[i].store(0);  // 0.5.13 gear-weapons: T4 mix counts
     // 0.5.12: no-weapon fallback counters start at zero on a reload (rate stamps are steady-clock, session-wide).
     g_armNoWeaponSeen = 0;
     g_meleeFallbackGiven = 0;
