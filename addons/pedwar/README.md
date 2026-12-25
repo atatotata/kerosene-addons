@@ -84,14 +84,17 @@ and safety caps are all menu settings and are saved between sessions.
   gangs hold fire while a share of each gang keeps fighting. See [Police truce](#police-truce).
 - **Moving war (0.5.7-dev, off by default)** - in Follow-player mode, driving fast makes rival cars and crews clash
   on the road ahead while foot, car and transport waves pause. See [Moving war](#moving-war).
-- **Indoors (0.5.13-dev, needs a Kerosene host with World API fork minor 20; unverified in game)** - a war started while
-  you are inside a building (any floor, any war setting, including Follow and moving wars, waves and relocate passes)
-  places its fighters on your own floor in the building; each spawn still keeps its distance from you and from the
-  previous spawns, so a small room fits fewer fighters and later waves or relocate passes top up when there is room.
-  `Call local allies` also works indoors: it asks the host never to fall back to street-level points
-  (`KEROSENE_SPAWN_NO_STREET_FALLBACK`), so allies appear on your floor or the call reports "no safe spawn point" when
-  there is no room. Car waves, boats and aircraft crews are not indoor spawns: cars keep to roads and vehicle nodes,
-  boats to water and aircraft to air spawns. On an older host the flag is ignored and things work as before.
+- **Indoors (0.5.13-dev, needs a Kerosene host with World API fork minor 20; unverified in game)** - when you are
+  under a roof, a ped war's foot spawns ask the host for indoor floor points: your floor in the building, then points
+  nearer you with the clear distance relaxed from `avoid_player` to 5 m and then 3 m, then, for wars only, confirmed
+  street-level points outside within 60 m. This path is used by faction, formation and faction-count choices, radius
+  from smallest to largest, Follow and moving wars, waves, relocate passes, animals and reserve, and `Spawn near
+  cover` is scored on the indoor candidates too. A small room fits fewer fighters: when 24 do not fit, fewer are
+  placed in that batch and later waves or relocate passes top up when there is room (no stacking, no endless retry).
+  `Call local allies` asks the host not to use the street fallback (`KEROSENE_SPAWN_NO_STREET_FALLBACK`), so allies
+  are placed on your floor or the call reports "no safe spawn point" when nothing indoors has room. Car waves, boats
+  and aircraft crews are not indoor spawns: cars keep to roads and vehicle nodes, boats to water and aircraft to air
+  spawns. On an older host the flag is ignored and things work as before.
 - **Wanted backup and vehicle busters (0.5.8-dev, off by default; any partner since 0.5.13-dev)** - in any war with at least one partner faction, police that come for
   you while wanted are adopted as backup targets; your partner gangs turn launchers on their cars. See
   [Wanted backup](#wanted-backup).
