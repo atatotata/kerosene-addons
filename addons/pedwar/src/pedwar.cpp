@@ -372,7 +372,8 @@ const char* g_localPool[kMaxFactions][kLocalPoolMax];
 const char* const kAnimalModels[] = {"crm_coyote_m_00", "crm_bobcat_florida_m_00",
                                      "crm_boar_wild_m_00", "crm_bear_blackamerican_m_00"};
 
-// Vehicle wave models by faction type. tierCarTable() picks the tier's list; names come from Kerosene's
+// Vehicle wave models by faction type. tierCarTable() picks the tier's list; pickCarWaveModel() picks the
+// car-wave list (tierCarTable plus the 0.5.13 T4 gang armoured table and its fallback); names come from Kerosene's
 // vehicles.txt catalogue and are hashed with the same 64-bit model key as the ped models (law lowline =
 // 0xE72C86983FEF4C16).
 enum FactionType { FT_GANG = 0, FT_LAW = 1, FT_LOCAL = 2, FT_ANIMAL = 3 };
@@ -648,9 +649,11 @@ std::atomic<unsigned> g_spawnSerial{0};
 std::atomic<unsigned> g_spawnQuerySerial{0};
 int g_stackedSpawns = 0;
 // Female-only lane: models whose spawn_ped_placed failed twice this session are never tried again. The memo
-// survives war restarts (like the weapon-hash blacklist) and is cleared on addon reload (addonInit).
+// survives war restarts (like the weapon-hash blacklist) and is cleared on addon reload (addonInit). Since
+// 0.5.13-dev gear lane it also remembers tier 4 gang armoured vehicle / aircraft model names that failed to
+// spawn; the name is copied so a worker context's modelName can be recorded safely.
 struct ModelFail {
-    const char* name = nullptr;
+    char name[64] = {};
     int fails = 0;
 };
 constexpr int kModelFailMax = 32;
@@ -1604,6 +1607,9 @@ struct AirSpawnCtx {
     int type = FT_GANG;
     uint64_t model = 0;
     char modelName[32] = {};
+    // 0.5.13-dev gear lane: previous gang model tried once if `model` fails to load or spawn (0 = no fallback).
+    uint64_t fallbackModel = 0;
+    char fallbackName[32] = {};
     KeroVec3 at{};
     float heading = 0.f;
     float spawnDist = 0.f;
@@ -4490,7 +4496,7 @@ bool modelBlacklisted(const char* name) {
     if (!name) return false;
     std::lock_guard<std::mutex> lock(g_modelFailMutex);
     for (int i = 0; i < g_modelFailUsed; ++i)
-        if (g_modelFails[i].name && std::strcmp(g_modelFails[i].name, name) == 0) return g_modelFails[i].fails >= 2;
+        if (g_modelFails[i].name[0] && std::strcmp(g_modelFails[i].name, name) == 0) return g_modelFails[i].fails >= 2;
     return false;
 }
 
@@ -4502,13 +4508,13 @@ void noteModelBlacklisted(const char* name) {
     std::lock_guard<std::mutex> lock(g_modelFailMutex);
     int entry = -1;
     for (int i = 0; i < g_modelFailUsed; ++i)
-        if (g_modelFails[i].name && std::strcmp(g_modelFails[i].name, name) == 0) entry = i;
+        if (g_modelFails[i].name[0] && std::strcmp(g_modelFails[i].name, name) == 0) entry = i;
     bool newlyBlacklisted = false;
     if (entry >= 0) {
         if (g_modelFails[entry].fails < 2) ++g_modelFails[entry].fails;
         newlyBlacklisted = g_modelFails[entry].fails >= 2;
     } else if (g_modelFailUsed < kModelFailMax) {
-        g_modelFails[g_modelFailUsed].name = name;
+        std::snprintf(g_modelFails[g_modelFailUsed].name, sizeof g_modelFails[g_modelFailUsed].name, "%s", name);
         g_modelFails[g_modelFailUsed].fails = 1;
         ++g_modelFailUsed;
     }
@@ -5372,10 +5378,20 @@ const char* const kPoliceCarsT3[] = {"patriot", "brigade", "stockade"};
 const char* const kGangCarsT0[] = {"emperor", "primo", "stanier"};
 const char* const kGangCarsT1[] = {"buccaneer", "tulip", "dominator"};
 const char* const kGangCarsT2[] = {"burrito", "rumpo"};
+// 0.5.13-dev gear lane: tier 4 gang car waves (parked car waves and the transport fallback only; moving war stays on
+// kGangCarsT2). Plain Emergency & Military models, no police catalogue key (carModelKey falls through to modelKey for
+// FT_GANG). The rhino is not given to gangs; the plain riot is titled "Police Riot" in vehicles.txt, so it stays in
+// the police table. Armour, armament and seat counts are assumed from the model names/game knowledge, not read from
+// the game data.
+const char* const kGangArmouredCarsT4[] = {"apc", "brigade", "stockade"};
 const char* const kLocalCarsT0[] = {"minivan"};
 const char* const kLocalCarsT1[] = {"baller2"};
 const char* const kPoliceAirModels[] = {"polmav", "policebuzzard"};
 const char* const kGangAirModels[] = {"maverick"};
+// 0.5.13-dev gear lane: tier 4 gang aircraft in Circle & shoot only (plain Emergency & Military model, no police
+// catalogue key; assumed armed and assumed 4 seats for the 3-person crew). Land & rappel keeps maverick, which is
+// also the one-retry fallback when the armed model fails to spawn.
+const char* const kGangArmedAirT4[] = {"valkyrie"};
 
 // A faction's current tier list, falling back to a lower tier when the tier has no list of its own.
 const char* const* tierCarTable(int type, int tier, int* count) {
@@ -5395,6 +5411,57 @@ const char* const* tierCarTable(int type, int tier, int* count) {
     if (tier == 1) { *count = int(sizeof kGangCarsT1 / sizeof kGangCarsT1[0]); return kGangCarsT1; }
     *count = int(sizeof kGangCarsT0 / sizeof kGangCarsT0[0]);
     return kGangCarsT0;
+}
+
+// 0.5.13-dev gear lane: the previous gang model for a tier 4 armoured pick, taken from the old T2 table so the
+// fallback is the model gangs drove before tier 4.
+const char* pickGangT2Model(int seedIdx) {
+    const int n = int(sizeof kGangCarsT2 / sizeof kGangCarsT2[0]);
+    return kGangCarsT2[unsigned(seedIdx) % unsigned(n)];
+}
+// Tier 4 gang armoured pick: rotates kGangArmouredCarsT4, skips models already blacklisted this session by the
+// shared model-fail memo, and sets *fallbackOut to the previous gang model for the worker's one-retry fallback.
+// When every armoured model is blacklisted the T2 model is returned directly (fallbackOut equals the result, so
+// there is no second retry). Increments the faction's car style counter once per call.
+const char* pickGangArmouredCar(int side, const char** fallbackOut) {
+    const int n = int(sizeof kGangArmouredCarsT4 / sizeof kGangArmouredCarsT4[0]);
+    const int start = int(unsigned(g_carStyle[side % kSideCount]++) % unsigned(n));
+    const char* prev = pickGangT2Model(start);
+    if (fallbackOut) *fallbackOut = prev;
+    for (int k = 0; k < n; ++k) {
+        const char* cand = kGangArmouredCarsT4[(start + k) % n];
+        if (!modelBlacklisted(cand)) return cand;
+    }
+    return prev;
+}
+// Car-wave model pick shared by updateCarWaves and postTransportFallback: tier 4 gang waves use the armoured table
+// (with the previous gang model as fallback), all other factions and tiers use tierCarTable unchanged. Moving-war
+// skirmishes keep calling tierCarTable directly, so they stay on the T2 gang cars.
+const char* pickCarWaveModel(int type, int tier, int side, const char** fallbackOut) {
+    if (fallbackOut) *fallbackOut = nullptr;
+    if (type == FT_GANG && tier >= 4) return pickGangArmouredCar(side, fallbackOut);
+    int count = 0;
+    const char* const* table = tierCarTable(type, tier, &count);
+    return (table && count > 0) ? table[g_carStyle[side % kSideCount]++ % count] : "lowline";
+}
+
+// 0.5.13-dev repair: conservative per-model crew cap for the tier 4 gang armoured cars. ASSUMPTION, not data: the
+// game data has no seat counts; the Stockade is assumed 2 seats while apc/brigade are left at kCarCrewCap (4).
+// Applied at reserve time in updateCarWaves and postTransportFallback, before g_carReserve is taken, so reserve and
+// release still match; a T2 fallback car keeps the same (smaller) crew number.
+int gangArmouredCarCrewCap(const char* name) {
+    if (name && !std::strcmp(name, "stockade")) return 2;
+    return kCarCrewCap;
+}
+int carWaveCrew(int type, int tier, const char* name) {
+    int crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
+    if (type == FT_GANG && tier >= 4 && name)
+        for (const char* m : kGangArmouredCarsT4)
+            if (!std::strcmp(m, name)) {
+                crew = std::min(crew, gangArmouredCarCrewCap(name));
+                break;
+            }
+    return crew;
 }
 
 int factionTier() { return std::max(0, g_escTier.load()); }
@@ -5652,6 +5719,9 @@ struct CarSpawnCtx {
     int crew = 2;
     uint64_t model = 0;
     char modelName[32] = {};
+    // 0.5.13-dev gear lane: previous gang model tried once if `model` fails to load or spawn (0 = no fallback).
+    uint64_t fallbackModel = 0;
+    char fallbackName[32] = {};
     KeroVec3 centre{};
     KeroVec3 anchor{};
     float sector = 0.f;
@@ -5721,8 +5791,35 @@ void carSpawnJob(void* user) {
     }
     KeroHandle veh{};
     KeroHandle peds[kCarCrewCap]{};
-    const int32_t made = spawnGenderedCarCrew(ctx->faction, ctx->type, ctx->model, pos, heading, ctx->crew, &veh, peds,
-                                              kCarCrewCap);
+    int32_t made = spawnGenderedCarCrew(ctx->faction, ctx->type, ctx->model, pos, heading, ctx->crew, &veh, peds,
+                                        kCarCrewCap);
+    // 0.5.13-dev gear lane: a tier 4 gang armoured model that failed to load or spawn (the same BAD_ARG/ERROR and no
+    // vehicle test the crew-model fallback uses) is remembered in the session model-fail memo and the wave retries
+    // once with the previous gang model. Reserve and job counts are not touched here: abandon() or the drained
+    // result releases them exactly once on whichever path ends the job.
+    if ((made < 0 || !handleValid(veh)) && ctx->fallbackModel != 0 && ctx->fallbackModel != ctx->model &&
+        crewModelFailureRetryable(made, &veh)) {
+        if (stale()) {
+            // 0.5.13-dev repair: the model call can take up to 5 s and the war may have stopped meanwhile; a stale
+            // job must not spawn a second vehicle. Release exactly once through abandon().
+            for (int i = 0; i < kCarCrewCap; ++i)
+                if (handleValid(peds[i])) g_api->despawn(g_api->context, peds[i]);
+            if (handleValid(veh)) g_api->despawn(g_api->context, veh);
+            abandon();
+            return;
+        }
+        noteModelBlacklisted(ctx->modelName);
+        logf(KEROSENE_LOG_WARNING, "car: %s could not be spawned (%d); falling back to %s", ctx->modelName, int(made),
+             ctx->fallbackName);
+        ctx->model = ctx->fallbackModel;
+        std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", ctx->fallbackName);
+        ctx->fallbackModel = 0;  // one retry only
+        ctx->fallbackName[0] = '\0';
+        veh = KeroHandle{};
+        for (int i = 0; i < kCarCrewCap; ++i) peds[i] = KeroHandle{};
+        made = spawnGenderedCarCrew(ctx->faction, ctx->type, ctx->model, pos, heading, ctx->crew, &veh, peds,
+                                    kCarCrewCap);
+    }
     if (made < 0 || !handleValid(veh)) {
         if (made == KEROSENE_LIMIT) {
             if (!g_carLimitHit.exchange(true)) {
@@ -5964,6 +6061,20 @@ void drainCars() {
         attachCarBlip(c);
         logf(KEROSENE_LOG_INFO, "car %d (%s, faction %d, crew %d) spawned on road node %.0f m from zone",
              c.index, c.model, c.faction, c.crewCount, double(c.spawnDist));
+        {
+            // 0.5.13-dev repair: evidence of how many spawned crew are really in the vehicle (one ped_info per crew
+            // member, once per drained car; the host does not check the seat result, so "crew N" only means created).
+            int seated = 0;
+            for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i) {
+                if (!handleValid(c.crew[i])) continue;
+                KeroPedInfoV1 pi{};
+                pi.size = sizeof pi;
+                if (g_api->ped_info(g_api->context, c.crew[i], &pi) == KEROSENE_OK && pi.in_vehicle &&
+                    sameHandle(pi.vehicle, c.veh))
+                    ++seated;
+            }
+            logf(KEROSENE_LOG_INFO, "car %d (%s): %d of %d crew seated", c.index, c.model, seated, c.crewCount);
+        }
         g_cars.push_back(c);
     }
     for (CarStageResult& s : stages) {
@@ -6356,14 +6467,41 @@ void airSpawnJob(void* user) {
         g_airReserve.fetch_sub(kAirCrewWanted);
         delete ctx;
     };
-    if (g_cancelSpawn || epoch != g_warEpoch.load()) {
+    const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
+    if (stale()) {
         finish();
         return;
     }
     KeroHandle veh{};
     KeroHandle peds[kAirCrewCap]{};
-    const int32_t made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, kAirCrewWanted,
-                                              &veh, peds, kAirCrewCap);
+    int32_t made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, kAirCrewWanted,
+                                        &veh, peds, kAirCrewCap);
+    // 0.5.13-dev gear lane: a tier 4 gang armed helicopter that failed to load or spawn is remembered in the session
+    // model-fail memo and the wave retries once with the previous gang model (maverick). finish() still releases the
+    // job and kAirCrewWanted reserve exactly once on whichever path ends the job.
+    if ((made < 0 || !handleValid(veh)) && ctx->fallbackModel != 0 && ctx->fallbackModel != ctx->model &&
+        crewModelFailureRetryable(made, &veh)) {
+        if (stale()) {
+            // 0.5.13-dev repair: the model call can take up to 5 s and the war may have stopped meanwhile; a stale
+            // job must not spawn a second aircraft. Release exactly once through finish().
+            for (int i = 0; i < kAirCrewCap; ++i)
+                if (handleValid(peds[i])) g_api->despawn(g_api->context, peds[i]);
+            if (handleValid(veh)) g_api->despawn(g_api->context, veh);
+            finish();
+            return;
+        }
+        noteModelBlacklisted(ctx->modelName);
+        logf(KEROSENE_LOG_WARNING, "air: %s could not be spawned (%d); falling back to %s", ctx->modelName, int(made),
+             ctx->fallbackName);
+        ctx->model = ctx->fallbackModel;
+        std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", ctx->fallbackName);
+        ctx->fallbackModel = 0;  // one retry only
+        ctx->fallbackName[0] = '\0';
+        veh = KeroHandle{};
+        for (int i = 0; i < kAirCrewCap; ++i) peds[i] = KeroHandle{};
+        made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, kAirCrewWanted, &veh,
+                                    peds, kAirCrewCap);
+    }
     if (made < 0 || !handleValid(veh)) {
         logf(KEROSENE_LOG_WARNING, "air: spawn failed (%d)", int(made));
         if (handleValid(veh)) g_api->despawn(g_api->context, veh);
@@ -6837,6 +6975,20 @@ void drainAircraft() {
         ++g_airSent;
         logf(KEROSENE_LOG_INFO, "air %d (%s, faction %d) spawned at %.0f m, alt %.0f m", a.index, a.model,
              a.faction, double(a.spawnDist), double(a.altitude));
+        {
+            // 0.5.13-dev repair: evidence of how many spawned crew are really in the aircraft (one ped_info per
+            // crew member, once per drained aircraft; an unseated passenger starts at the spawn altitude).
+            int seated = 0;
+            for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
+                if (!handleValid(a.crew[i])) continue;
+                KeroPedInfoV1 pi{};
+                pi.size = sizeof pi;
+                if (g_api->ped_info(g_api->context, a.crew[i], &pi) == KEROSENE_OK && pi.in_vehicle &&
+                    sameHandle(pi.vehicle, a.veh))
+                    ++seated;
+            }
+            logf(KEROSENE_LOG_INFO, "air %d (%s): %d of %d crew seated", a.index, a.model, seated, a.crewCount);
+        }
         g_aircraft.push_back(a);
     }
 }
@@ -7715,17 +7867,19 @@ void postTransportFallback(int faction) {
         cars = std::min(cars, room / std::max(1, g_crewPerCar));
         if (cars > 0 && vehRoom) {
             const int type = (faction < g_planCount) ? g_plans[faction].type : FT_GANG;
-            int tableCount = 0;
-            const char* const* table = tierCarTable(type, tier, &tableCount);
-            const char* name = (table && tableCount > 0) ? table[g_carStyle[faction % kSideCount]++ % tableCount]
-                                                         : "lowline";
+            const char* fallback = nullptr;
+            const char* name = pickCarWaveModel(type, tier, faction, &fallback);
             CarSpawnCtx* ctx = new CarSpawnCtx;
             ctx->epoch = g_warEpoch.load();
             ctx->faction = faction;
             ctx->type = type;
-            ctx->crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
+            ctx->crew = carWaveCrew(type, tier, name);
             ctx->model = carModelKey(type, name);
             std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+            if (fallback && std::strcmp(fallback, name) != 0) {
+                ctx->fallbackModel = carModelKey(type, fallback);
+                std::snprintf(ctx->fallbackName, sizeof ctx->fallbackName, "%s", fallback);
+            }
             ctx->centre = g_zoneCentre;
             ctx->anchor = g_anchor[faction];
             ctx->sector = g_sectorAngle[faction];
@@ -9135,21 +9289,24 @@ void updateCarWaves(double dt) {
         const bool police = g_policeCars && g_plans[faction].type == FT_LAW && i == 0;
         const int side = police ? policeFaction() : faction;
         const int type = police ? FT_LAW : g_plans[faction].type;
-        int tableCount = 0;
-        const char* const* table = tierCarTable(type, tier, &tableCount);
-        const int pick = tableCount > 0 ? (g_carStyle[side]++ % tableCount) : 0;
-        const char* name = tableCount > 0 ? table[pick] : "lowline";
+        const char* fallback = nullptr;
+        const char* name = pickCarWaveModel(type, tier, side, &fallback);
         if (type == FT_LAW && tier >= 4 && !g_rhinoSent) {
             name = "rhino";  // one armoured rhino per war, police T4 only
+            fallback = nullptr;
             g_rhinoSent = true;
         }
         CarSpawnCtx* ctx = new CarSpawnCtx;
         ctx->epoch = g_warEpoch.load();
         ctx->faction = side;
         ctx->type = type;
-        ctx->crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
+        ctx->crew = carWaveCrew(type, tier, name);
         ctx->model = carModelKey(type, name);
         std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+        if (fallback && std::strcmp(fallback, name) != 0) {
+            ctx->fallbackModel = carModelKey(type, fallback);
+            std::snprintf(ctx->fallbackName, sizeof ctx->fallbackName, "%s", fallback);
+        }
         const int sectorFaction = (side >= 0 && side < g_planCount) ? side : faction;
         ctx->centre = g_zoneCentre;
         ctx->anchor = (side >= 0 && side < g_planCount) ? g_anchor[side] : g_anchor[faction];
@@ -9216,10 +9373,29 @@ void updateAirWaves(double dt) {
     }
     const int airType = g_plans[faction].type;
     const bool law = airType == FT_LAW;
-    const char* const* models = law ? kPoliceAirModels : kGangAirModels;
-    const int modelCount =
-        law ? int(sizeof kPoliceAirModels / sizeof kPoliceAirModels[0]) : int(sizeof kGangAirModels / sizeof kGangAirModels[0]);
-    const char* name = models[g_airSent % std::max(1, modelCount)];
+    const char* name = nullptr;
+    const char* fallback = nullptr;
+    if (law) {
+        name = kPoliceAirModels[g_airSent % int(sizeof kPoliceAirModels / sizeof kPoliceAirModels[0])];
+    } else if (airType == FT_GANG && tier >= 4 && g_escAirMode == 0) {
+        // 0.5.13-dev gear lane: tier 4 gang Circle & shoot uses the armed helicopter list (valkyrie), skipping models
+        // blacklisted this session; maverick stays the one-retry fallback and is used directly when every armed model
+        // is blacklisted. Land & rappel (mode 1) keeps kGangAirModels below.
+        const int n = int(sizeof kGangArmedAirT4 / sizeof kGangArmedAirT4[0]);
+        const int start = int(unsigned(g_airSent) % unsigned(n));
+        fallback = kGangAirModels[0];
+        for (int k = 0; k < n; ++k) {
+            const char* cand = kGangArmedAirT4[(start + k) % n];
+            if (!modelBlacklisted(cand)) {
+                name = cand;
+                break;
+            }
+        }
+        if (!name) name = fallback;
+    } else {
+        name = kGangAirModels[g_airSent % int(sizeof kGangAirModels / sizeof kGangAirModels[0])];
+    }
+    if (!name) name = kGangAirModels[0];
 
     AirSpawnCtx* ctx = new AirSpawnCtx;
     ctx->epoch = g_warEpoch.load();
@@ -9227,6 +9403,10 @@ void updateAirWaves(double dt) {
     ctx->type = airType;
     ctx->model = modelKey(name);
     std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+    if (fallback && std::strcmp(fallback, name) != 0) {
+        ctx->fallbackModel = modelKey(fallback);
+        std::snprintf(ctx->fallbackName, sizeof ctx->fallbackName, "%s", fallback);
+    }
     const float angle = (faction >= 0 && faction < kMaxFactions) ? g_sectorAngle[faction] : rndAngle();
     const float dist = kAirSpawnMin + float(rnd() % 101u);  // 150-250 m
     ctx->at.x = g_zoneCentre.x + std::cos(angle) * dist;

@@ -987,14 +987,45 @@ worker results.
 
 Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
 
-- **Gangs** — T0 emperor/primo/stanier, T1 buccaneer/tulip/dominator, T2+ burrito/rumpo
+- **Gangs** — T0 emperor/primo/stanier, T1 buccaneer/tulip/dominator, T2-3 burrito/rumpo; car waves at T4
+  (and the transport fallback) draw from the armoured table `apc`/`brigade`/`stockade` instead (see below).
+  Moving-war skirmishes stay on burrito/rumpo.
 - **Police** — T0 lowline/stanierg2, T1 buffalo6/granger, T2 riot/apc, T3 patriot/brigade/stockade; one rhino
   at most per war, T4 only
 - **Locals** — T0 minivan, T1+ baller2
 
+**Armoured tier 4 gangs (0.5.13-dev, build-validated only, not verified in game).** Tier 4 gang car waves (and the
+transport fallback) use `apc`, `brigade`, `stockade`: plain Emergency & Military names hashed with `modelKey`
+(`carModelKey` only special-cases lowline/stanierg2/buffalo6/granger, so police and gang `apc` use the same plain
+key, not the Police APC catalogue variant). The data has no armour, armament or seat fields, so these are
+assumptions from the names, not proven: armoured; seats 4/4/2. The Stockade's assumed 2 seats cap its gang T4 crew
+to 2 *before* the crew reserve is taken (a fallback T2 car keeps that smaller crew). `riot` is titled "Police
+Riot" in the data and stays in the police table; no `rhino` tank is given to gangs by default. On a BAD_ARG/ERROR
+spawn failure with no vehicle, a non-stale worker retries once with the previous gang model (burrito/rumpo) and
+logs `car: <model> could not be spawned (rc); falling back to <model>`; the model is stored in the session
+model-fail memo (second failure blacklists it for the session). A job that went stale during the model load does
+not retry. After a car or aircraft is drained, one `ped_info` check per crew member logs the seated count once per
+vehicle (`car 12 (stockade): 2 of 2 crew seated`, `air 3 (valkyrie): 3 of 3 crew seated`) because the host creates
+every requested crew ped without checking the seats. Archived logs: plain-named `apc`, `riot` and `rhino` each
+spawned once in police car waves with "crew 4" reported (the reported count, not proof that four were seated); no
+archived log has a `brigade`, `stockade` or `valkyrie` spawn; `policebuzzard` failed with rc 2 every time it was
+tried. An unseated car-crew ped is armed at drain and becomes a Fighter when the car unloads; an unseated
+helicopter passenger falls from the spawn altitude. Moving-war skirmishes stay on T2 burrito/rumpo (spawned 8-20 m
+from the player's car, never driven, unloaded within seconds).
+
 **Aircraft** (default **off**, needs `spawn_air_crew`, `air_task`, `ped_rappel` and
 `entity_height_above_ground`) sends a helicopter instead of a car on every other car wave once the tier is 3
-for police or 4 for gangs. At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
+for police or 4 for gangs. Police use polmav/policebuzzard; gangs use maverick, except at T4 in **Circle &
+shoot** where they use `valkyrie` (plain Emergency & Military model, assumed armed and assumed 4 seats for the
+3-person crew; not proven by the data; buzzard is not used because it is assumed 2 seats) with maverick as the
+fallback, including a one-retry worker fallback (`air: <model> could not be spawned (rc); falling back to
+maverick`) with the same session model-fail memo and the same stale job check before the retry. The drained
+aircraft logs `air <n> (<model>): <seated> of <crew> crew seated` once; an unseated passenger would start at the
+spawn altitude and fall.
+**Land & rappel** keeps maverick (rappelling from an armed model's gunner seats is unverified). Nothing in the
+addon makes a pilot or passenger fire a helicopter's mounted weapons; passengers only get combat orders, seat
+combat and launchers as described below (and whether those actually fire from a seat is unverified in game).
+At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
 crew against the ped cap. A crew is a pilot and two gunners spawned 150-250 m out at 70 m altitude in the
 faction's sector. **Circle & shoot** orbits the nearest enemy centroid at 50 m radius and 40 m altitude,
 re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** lands
