@@ -1060,14 +1060,13 @@ not retry. After a car or aircraft is drained, one `ped_info` check per crew mem
 vehicle (`car 12 (stockade): 2 of 2 crew seated`, `air 3 (valkyrie): 3 of 3 crew seated`) because the host creates
 every requested crew ped without checking the seats. Archived logs: plain-named `apc`, `riot` and `rhino` each
 spawned once in police car waves with "crew 4" reported (the reported count, not proof that four were seated); no
-archived log has a `brigade`, `stockade` or `valkyrie` spawn; `policebuzzard` failed with rc 2 every time it was
-tried. An unseated car-crew ped is armed at drain and becomes a Fighter when the car unloads; an unseated
-helicopter passenger falls from the spawn altitude. Moving-war skirmishes stay on T2 burrito/rumpo (spawned 8-20 m
+archived log has a `brigade`, `stockade` or `valkyrie` spawn. An unseated car-crew ped is armed at drain and
+becomes a Fighter when the car unloads; an unseated helicopter passenger falls from the spawn altitude. Moving-war skirmishes stay on T2 burrito/rumpo (spawned 8-20 m
 from the player's car, never driven, unloaded within seconds).
 
 **Aircraft** (default **off**, needs `spawn_air_crew`, `air_task`, `ped_rappel` and
 `entity_height_above_ground`) sends a helicopter instead of a car on every other car wave once the tier is 3
-for police or 4 for gangs. Police use polmav/policebuzzard; gangs use maverick, except at T4 in **Circle &
+for police or 4 for gangs. Police use polmav; gangs use maverick, except at T4 in **Circle &
 shoot** where they use `valkyrie` (plain Emergency & Military model, assumed armed and assumed 4 seats for the
 3-person crew; not proven by the data; buzzard is not used because it is assumed 2 seats) with maverick as the
 fallback, including a one-retry worker fallback (`air: <model> could not be spawned (rc); falling back to

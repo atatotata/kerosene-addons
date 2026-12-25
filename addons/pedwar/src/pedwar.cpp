@@ -5613,7 +5613,9 @@ const char* const kGangCarsT2[] = {"burrito", "rumpo"};
 const char* const kGangArmouredCarsT4[] = {"apc", "brigade", "stockade"};
 const char* const kLocalCarsT0[] = {"minivan"};
 const char* const kLocalCarsT1[] = {"baller2"};
-const char* const kPoliceAirModels[] = {"polmav", "policebuzzard"};
+// "policebuzzard" is not a model in this game (the host refused every spawn). The catalogue's Police Buzzard is the
+// plain buzzard key plus a police preset, which the addon API cannot apply, so police fly the polmav only.
+const char* const kPoliceAirModels[] = {"polmav"};
 const char* const kGangAirModels[] = {"maverick"};
 // 0.5.13-dev gear lane: tier 4 gang aircraft in Circle & shoot only (plain Emergency & Military model, no police
 // catalogue key; assumed armed and assumed 4 seats for the 3-person crew). Land & rappel keeps maverick, which is
