@@ -1651,7 +1651,8 @@ KeroVec3 factionAnchor(int faction, const KeroVec3& centre) {
 // (still its own side; nearest is 4 m from the centre) where the player's floor - and so the host's roof/interior
 // check - is most likely to accept ground. Step 0 is the normal anchor; alternatives never move outward. With the
 // unchanged spawn ring (at most 0.5 x radius) the farthest query centre stays inside 0.7 x radius of the zone centre.
-// UI fiber only: reads g_sectorAngle and g_radius snapshots taken at war start.
+// UI fiber only (startWar, updateWaves, relocatePass): reads g_sectorAngle and g_radius snapshots taken at war
+// start. Worker jobs log the distances stored in their ctx at post time and never call this.
 float anchorDistanceForStep(int step) {
     if (step <= 0) return anchorDistance();
     const float r = float(g_radius);
@@ -3731,22 +3732,26 @@ void logf(int level, const char* fmt, ...) {
 }
 
 // 0.5.13 spawn balance: corner notes raised from the worker fiber (notify is a UI-fiber call). A job queues the
-// text; tickWar drains the queue on the UI fiber and calls note(). Capped and cleared at war start, so a stale job
-// (stale check before queueing) or a stopped war cannot pile messages up.
+// text with its war epoch; tickWar drains the queue on the UI fiber and calls note() only for notes of the current
+// war, so a stale job (war stopped or restarted) can never raise a note, even one queued after startWar cleared the
+// list. Capped, and cleared at war start.
 std::mutex g_noticeMutex;
-std::vector<std::string> g_pendingNotices;
-void queueNotice(const char* text) {
+std::vector<std::pair<unsigned, std::string>> g_pendingNotices;
+void queueNotice(unsigned epoch, const char* text) {
     if (!text || !*text) return;
     std::lock_guard<std::mutex> lock(g_noticeMutex);
-    if (g_pendingNotices.size() < 8) g_pendingNotices.emplace_back(text);
+    if (g_pendingNotices.size() < 8) g_pendingNotices.emplace_back(epoch, text);
 }
 void flushPendingNotices() {
-    std::vector<std::string> out;
+    std::vector<std::pair<unsigned, std::string>> out;
     {
         std::lock_guard<std::mutex> lock(g_noticeMutex);
         out.swap(g_pendingNotices);
     }
-    for (const std::string& s : out) note(s.c_str());
+    const unsigned epoch = g_warEpoch.load();
+    if (!g_warActive) return;
+    for (const auto& p : out)
+        if (p.first == epoch) note(p.second.c_str());
 }
 
 // Kerosene enforces a per-addon cap on owned world peds. World API 1.9 adds world_ped_limit(), which returns the
@@ -4595,6 +4600,7 @@ struct StartCtx {
     KeroVec3 centre;
     KeroVec3 anchors[kMaxFactions];
     KeroVec3 altAnchors[kMaxFactions][kAnchorSteps];  // [faction][step]; step 0 is anchors[faction]
+    float anchorDist[kAnchorSteps];  // distance from the zone centre per anchor step, snapshotted at post time
     SpawnSide sides[kMaxFactions];  // 0.5.13 review 1: early side per faction, snapshotted at post time
     float minRadius;
     float maxRadius;
@@ -4603,6 +4609,7 @@ struct StartCtx {
 // 0.5.13 spawn balance: when a side finishes the deployment well short (under half its planned peds), say so once in
 // a corner note instead of only in the log. The worker cannot call notify(); the text is queued for tickWar.
 void reportDeployShortfall(const StartCtx& ctx) {
+    if (g_cancelSpawn || ctx.epoch != g_warEpoch.load()) return;  // stale deployment: no log and no note
     char body[320];
     size_t used = 0;
     body[0] = 0;
@@ -4621,7 +4628,7 @@ void reportDeployShortfall(const StartCtx& ctx) {
     logf(KEROSENE_LOG_WARNING, "spawn: deployed short: %s", body);
     char msg[384];
     std::snprintf(msg, sizeof msg, "Ped War: side deployed short: %s.", body);
-    queueNotice(msg);
+    queueNotice(ctx.epoch, msg);
 }
 
 void startJob(void* user) {
@@ -4677,7 +4684,7 @@ void startJob(void* user) {
                     logf(KEROSENE_LOG_INFO,
                          "spawn: no safe place near faction %d anchor; trying anchor %d of %d on its side "
                          "(%.1f m from zone centre)",
-                         fi, step + 2, kAnchorSteps, double(anchorDistanceForStep(step + 1)));
+                         fi, step + 2, kAnchorSteps, double(ctx->anchorDist[step + 1]));
                 }
                 continue;
             }
@@ -4775,6 +4782,7 @@ struct WaveCtx {
     KeroVec3 centre;   // one zone snapshot per wave, shared by the spawn anchors and the log
     KeroVec3 anchors[kMaxFactions];
     KeroVec3 anchorsByStep[kAnchorSteps];  // 0.5.13 spawn balance: [0] is anchor, then the alternatives on this side
+    float anchorDist[kAnchorSteps];  // 0.5.13 review: distance per step, snapshotted at post time for the job's log
     int anchorStep = 0;  // 0.5.13 spawn balance: anchor ladder step this wave is using
     unsigned epoch;
     SpawnSide side;  // 0.5.13 review 1: side snapshot taken on the UI fiber when this wave was posted
@@ -4822,7 +4830,7 @@ void waveJob(void* user) {
                 logf(KEROSENE_LOG_INFO,
                      "spawn: no safe place near faction %d anchor; trying anchor %d of %d on its side "
                      "(%.1f m from zone centre)",
-                     ctx->faction, ctx->anchorStep + 1, kAnchorSteps, double(anchorDistanceForStep(ctx->anchorStep)));
+                     ctx->faction, ctx->anchorStep + 1, kAnchorSteps, double(ctx->anchorDist[ctx->anchorStep]));
             }
             continue;
         }
@@ -4975,6 +4983,7 @@ void relocatePass() {
         ctx->side = spawnSideFor(faction);
         for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
         for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorsByStep[s] = anchorsByStep[s];
+        for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorDist[s] = anchorDistanceForStep(s);
         ctx->epoch = g_warEpoch.load();
         ctx->reserve = count;
         ctx->relocate = true;
@@ -10050,6 +10059,7 @@ void startWar() {
     for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = g_anchor[i];
     for (int i = 0; i < kMaxFactions; ++i)
         for (int s = 0; s < kAnchorSteps; ++s) ctx->altAnchors[i][s] = factionAnchorAt(i, ctx->centre, s);
+    for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorDist[s] = anchorDistanceForStep(s);
     for (int i = 0; i < kMaxFactions; ++i) ctx->sides[i] = spawnSideFor(i);
     ctx->minRadius = g_spawnMin;
     ctx->maxRadius = g_spawnMax;
@@ -11609,34 +11619,7 @@ void updateWaves(double dt) {
     // Car, air, transport and moving-war crews still seated hold ped slots too (0.5.2, 0.5.7).
     const int roomTotal = spawnRoom(g_effectiveCap);  // 0.5.13 review M1: shared formula (owned already counted)
 
-    // Skip an anchor whose recent wave met no safe spawn point (kWaveAnchorCooldownS); if every faction is waiting,
-    // skip this interval and try again next time. The faction with the fewest fighters alive goes first, so a side
-    // that fell short gets the first reinforcement.
-    int faction = -1;
-    int fewest = 0;
-    const double now = g_elapsed;
-    for (int i = 0; i < g_planCount; ++i) {
-        if (now < g_waveAnchorCooldownUntil[i].load()) continue;
-        const int n = factionAlive(i);
-        if (faction < 0 || n < fewest) {
-            faction = i;
-            fewest = n;
-        }
-    }
-
     int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
-    bool catchUp = false;
-    if (count <= 0 && faction >= 0 && roomTotal > 0 && roomWave <= 0) {
-        // 0.5.13 spawn balance: fair-share catch-up. When the other side(s) have filled Max alive in the zone while
-        // this side is still below its share of it (floor(Max alive / factions)), a bounded wave still goes to the
-        // short side. It never exceeds that share, the wave size, the ped cap (spawnRoom) or the in-flight reserves.
-        const int fairShare = g_effectiveMaxAlive / std::max(1, g_planCount);
-        const int deficit = fairShare - fewest;
-        if (deficit > 0) {
-            count = std::min(g_waveSize, std::min(deficit, roomTotal));
-            catchUp = count > 0;
-        }
-    }
     if (count <= 0) {
         if (!g_waveSkipLogged || g_elapsed - g_slotLogTimer >= 30.0) {
             g_waveSkipLogged = true;
@@ -11648,13 +11631,22 @@ void updateWaves(double dt) {
         }
         return;
     }
+
+    // Skip an anchor whose recent wave met no safe spawn point (kWaveAnchorCooldownS); if every faction is waiting,
+    // skip this interval and try again next time. The faction with the fewest fighters alive goes first, so a side
+    // that fell short gets the first reinforcement. Waves never exceed Max alive, Max total, the ped cap or reserves.
+    int faction = -1;
+    int fewest = 0;
+    const double now = g_elapsed;
+    for (int i = 0; i < g_planCount; ++i) {
+        if (now < g_waveAnchorCooldownUntil[i].load()) continue;
+        const int n = factionAlive(i);
+        if (faction < 0 || n < fewest) {
+            faction = i;
+            fewest = n;
+        }
+    }
     if (faction < 0) return;
-    if (catchUp)
-        logf(KEROSENE_LOG_INFO,
-             "wave: fair-share catch-up for faction %d (%d alive, its share %d of max alive %d); sending %d while "
-             "alive %d/%d",
-             faction, fewest, g_effectiveMaxAlive / std::max(1, g_planCount), g_effectiveMaxAlive, count, alive,
-             g_effectiveMaxAlive);
 
     KeroVec3 centre = g_zoneCentre;
     if (g_zoneMode == 1 && g_api->player_pos(g_api->context, &centre) != KEROSENE_OK) centre = g_zoneCentre;
@@ -11674,6 +11666,7 @@ void updateWaves(double dt) {
     ctx->side = spawnSideFor(faction);
     for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
     for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorsByStep[s] = anchorsByStep[s];
+    for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorDist[s] = anchorDistanceForStep(s);
     ctx->epoch = g_warEpoch.load();
     ctx->reserve = count;
     addWaveReserve(ctx->epoch, count);  // 0.5.13 review M1: in flight until committed (or released below)
