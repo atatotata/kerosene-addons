@@ -1580,6 +1580,13 @@ struct ArmItem {
     int seatStage = 0;
     int32_t seatFirstRc = -1;
     double expiresAt = 0.0;
+    // 0.5.13-dev air seat guns: post-verdict in-hand check item (ARM_SEAT_VERIFY): seat, aircraft index in this
+    // war, retry count of the current loss episode and the steady time of the "held yes" verdict (elapsed log).
+    int seat = -1;
+    int airIndex = 0;
+    int seatRetries = 0;
+    double seatVerdictAt = 0.0;
+    KeroHandle seatVehicle{};  // aircraft vehicle handle of the seat check (log matching)
 };
 // 0.5.13 launcher roles: ARM_LAUNCHER_EQUIP = put the already tracked launcher back in hand (worker:
 // ped_give_weapon(hash, ammo 0, equip) only, never a ped_ammo_set, so no round is refilled);
@@ -1600,7 +1607,9 @@ enum {
     ARM_SEAT_ABANDON = 10,
     // 0.5.13 lane 1 fix: ARM_EQUIP_CHECK = one bounded delayed (~1 s) confirm for an upgrade that already LANDED
     // (keepRounds false; at most one ammo-0 re-equip of gunHash, never a ped_ammo_set or a loadout give).
-    ARM_EQUIP_CHECK = 11
+    ARM_EQUIP_CHECK = 11,
+    // 0.5.13-dev air seat guns: post-verdict slow in-hand check of the chosen seat gun (ARM_SEAT_VERIFY).
+    ARM_SEAT_VERIFY = 12
 };
 // 0.5.12: what an arm step found the ped holding (AmmoJobResult.weapon / armSpawnedFighter result).
 enum {
@@ -1667,6 +1676,16 @@ constexpr SeatGunCandidate kSeatGunCandidates[] = {
     {0x298D4E30u, "Duke 556", 2},
 };
 constexpr int kSeatGunCandidateCount = int(sizeof(kSeatGunCandidates) / sizeof(kSeatGunCandidates[0]));
+// 0.5.13-dev air seat guns: the ONLY primaries a seated aircraft passenger may be handed (direct gives only):
+// the three trial candidates, then the normal seat gun VF5 SMG. Never a shotgun (T1's 2E40179C Girardi fallback
+// when VF5 was blacklisted), never a launcher, and never a ped_arm_set collection (contents not controlled).
+constexpr uint32_t kSeatGunNormalHash = 0x9B877501u;  // Vom Feuer VF5 (SMG)
+constexpr uint32_t kSeatGunAllowed[] = {0xD1882243u, 0x5DD5E66Du, 0x298D4E30u, 0x9B877501u};
+bool seatGunAllowedHash(uint32_t h) {
+    for (uint32_t x : kSeatGunAllowed)
+        if (x == h) return true;
+    return false;
+}
 // Trial timing (steady clock): the first in-hand read happens kSeatGunSettleS after the candidate give (the game
 // needs time to put a gun in a seated passenger's hand; a read in the first seconds after spawn proves nothing).
 // If that read is not "held" the candidate is re-equipped once (ammo-0 give) and read again kSeatGunReequipReadS
@@ -1681,6 +1700,19 @@ constexpr double kSeatGunTimeoutS = 25.0;
 // after the read (restoreGameAmmo: ped_ammo_set without FINITE only drops the tracker entry, no inventory or game
 // ammo change), so seated aircrew end on normal, uncapped game ammo as before.
 constexpr int32_t kSeatGunTrialRounds = 100000;
+// 0.5.13-dev air seat guns: after "held yes" the chosen gun is re-checked about every kSeatGunCheckS per passenger
+// (staggered per seat), worker fiber: temporary FINITE-only tracking of the chosen hash, one weapon-0 read, then
+// untracked in the same item (weapon-0 ped_ammo_get only answers for a tracked gun). A lost gun is re-equipped
+// (same hash, ammo-0 give) at most kSeatGunReequipMax times per loss episode with back-off; then observe only
+// until a check sees it held again.
+constexpr double kSeatGunCheckS = 5.0;
+constexpr double kSeatGunHeldStaggerS = 0.4;
+constexpr int kSeatGunReequipMax = 3;
+constexpr double kSeatGunBackoffS[kSeatGunReequipMax] = {2.0, 4.0, 8.0};
+constexpr int32_t kSeatGunVerifyRounds = kSeatGunTrialRounds;
+// 0.5.13-dev air seat audit: one delayed re-read of every crew seat after spawn (the drain-time read is immediate
+// and can be too early); a passenger still outside the aircraft then is despawned and removed from crewCount.
+constexpr double kAirSeatAuditS = 2.0;
 
 struct AircraftRun {
     int index = 0;
@@ -1724,6 +1756,17 @@ struct AircraftRun {
     int crewCursor = 1;
     bool crewArmed[kAirCrewCap] = {};
     bool crewInCombat[kAirCrewCap] = {};
+    // 0.5.13-dev air seat guns: chosen gun after "held yes", its held-verdict time and the slow in-hand re-check.
+    uint32_t seatGunChosen[kAirCrewCap] = {};
+    double seatGunHeldAt[kAirCrewCap] = {};
+    double seatGunNextCheck[kAirCrewCap] = {};
+    bool seatGunBusy[kAirCrewCap] = {};     // a check item is queued / in flight for this seat
+    int seatGunRetries[kAirCrewCap] = {};   // re-equip attempts already spent in this loss episode
+    bool seatGunHeldNow[kAirCrewCap] = {};  // last check saw the chosen gun in hand
+    // 0.5.13-dev air seat audit: delayed re-read of every seat after spawn (the drain-time count is immediate).
+    bool seatAuditPending = true;
+    double seatAuditAt = 0.0;
+    int seatAuditNext = 0;
 };
 enum { SEAT_GUN_NONE = 0, SEAT_GUN_TRIAL = 1, SEAT_GUN_DONE = 2 };
 
@@ -2118,7 +2161,12 @@ bool ammoWarnDue(int reason) {
 // with empty hands): callers re-give first (resupply / melee paths) instead of relying on this set.
 // 0.5.13 (A): weapon may name the gun hash just given (Kerosene tracks it by hash whether or not it is in hand);
 // 0 stays "the weapon in hand now" and keeps the old BAD_ARG-on-empty-hands behaviour.
+bool isAircrewPed(const KeroHandle& h);  // seated aircraft passenger registry (defined with the seat helpers)
+// 0.5.13-dev air seat guns: a seated aircraft passenger is never given a finite cap or any ped_ammo_set by the
+// ordinary arm paths (his temporary trial / check tracking is set and removed directly by the seat items).
+// applyFiniteAmmo is also called from repair/resupply/restore branches, so it is guarded here.
 int32_t applyFiniteAmmo(KeroHandle ped, int total, uint32_t weapon = 0) {
+    if (isAircrewPed(ped)) return KEROSENE_UNSUPPORTED;
     if (!(g_warFiniteAmmo || (g_allyAssistActive && g_allyFinite)) || !handleValid(ped)) return KEROSENE_ERROR;
     if (!hasAmmoSet()) {
         logAmmoUnavailableOnce();
@@ -2241,6 +2289,29 @@ void postSeatGunResult(const KeroHandle& h, uint32_t hash, int verdict, int32_t 
     g_seatGunResults.push_back(SeatGunResult{h, hash, verdict, readRc, read1Rc, read2Rc, reequipRc, giveRc, trackRc,
                                              trial, epoch ? epoch : g_warEpoch.load()});
 }
+// 0.5.13-dev air seat guns: worker -> UI result of one post-verdict in-hand check (ARM_SEAT_VERIFY).
+// verdict: SEAT_CHECK_LOST (not in hand; reequipRc says whether a re-equip was tried and its rc), SEAT_CHECK_HELD
+// (in hand: before any re-equip, or confirmed after one in this check), SEAT_CHECK_GONE (passenger dead/gone).
+enum { SEAT_CHECK_LOST = 0, SEAT_CHECK_HELD = 1, SEAT_CHECK_GONE = 2, SEAT_CHECK_UNKNOWN = 3 };
+struct SeatGunCheckResult {
+    KeroHandle h{};
+    uint32_t hash = 0;
+    int seat = 0;
+    int airIndex = 0;
+    int verdict = SEAT_CHECK_LOST;
+    int32_t readRc = -1;     // ped_ammo_get(ped, 0) rc of the deciding read
+    int32_t reequipRc = -1;  // ammo-0 re-equip give rc in this check; -1 = not attempted
+    int retries = 0;         // loss-episode re-equip attempts made including this one (3 = budget spent)
+    unsigned epoch = 0;
+};
+std::vector<SeatGunCheckResult> g_seatGunCheckResults;
+std::mutex g_seatGunCheckMutex;
+void postSeatGunCheckResult(const SeatGunCheckResult& r) {
+    std::lock_guard<std::mutex> lock(g_seatGunCheckMutex);
+    SeatGunCheckResult c = r;
+    if (!c.epoch) c.epoch = g_warEpoch.load();
+    g_seatGunCheckResults.push_back(c);
+}
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
                     int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
                     uint32_t launcherHash = 0, bool launcherOk = false, unsigned seq = 0) {
@@ -2292,6 +2363,9 @@ int weaponTierFor(int type, int tier) {
 // the vendored API returns KEROSENE_OK only once HAS_PED_GOT_WEAPON is true, otherwise KEROSENE_ERROR.
 bool weaponGiveAttempt(KeroHandle ped, uint32_t hash, int ammo, int equip, const char* table = "?", int slot = -1) {
     if (!hasGiveWeapon()) return false;
+    // 0.5.13-dev air seat guns: defence in depth: a seated aircraft passenger never receives any hash outside
+    // the allowed seat list through the table give path (T1 shotgun, sidearm, launcher, T4 mix).
+    if (isAircrewPed(ped) && !seatGunAllowedHash(hash)) return false;
     const int32_t rc = g_api->ped_give_weapon(g_api->context, ped, hash, ammo, equip);
     std::lock_guard<std::mutex> lock(g_weaponMutex);
     if (rc == KEROSENE_OK) {
@@ -2460,6 +2534,27 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
                         int32_t carryRounds = -1, bool allowLaunchers = true, const PrimaryPlan* plan = nullptr) {
     if (gunHashOut) *gunHashOut = 0;
     if (!hasGiveWeapon()) return KEROSENE_ERROR;
+    // 0.5.13-dev air seat guns: a seated aircraft passenger is only ever handed an ALLOWED seat gun by direct give,
+    // in the seat list order M350, KZ-59, Duke 556, then the VF5 SMG: never the tier tables (T1 would fall to the
+    // Girardi shotgun 2E40179C when VF5 is blacklisted), never a sidearm, never a launcher, never the ped_arm_set
+    // collection (contents not controlled) and no finite cap (seated passengers keep uncapped game ammo).
+    // Seat gun trials use their own direct candidate give, not this function.
+    if (isAircrewPed(ped)) {
+        bool any = false;
+        uint32_t got = 0;
+        for (uint32_t h : kSeatGunAllowed) {
+            const int32_t grc = g_api->ped_give_weapon(g_api->context, ped, h, 300, 1);
+            if (grc == KEROSENE_OK) {
+                any = true;
+                got = h;
+                break;
+            }
+            if (grc == KEROSENE_BAD_HANDLE) break;  // dead / gone: no other hash lands either
+        }
+        if (gaveOut) *gaveOut = any;
+        if (gunHashOut) *gunHashOut = got;
+        return any ? KEROSENE_OK : KEROSENE_ERROR;
+    }
     // 0.5.5 finite ammo: this war's snapshot budget replaces the game's big gives (300, explosives 10). Tier-scale:
     // T0-T3: budget; T4 primary: ammoBudget() for an ordinary gun (LMG included) and launcherBudget() (a twelfth,
     // min 3) for a launcher, decided by the weapon chosen (finite off: 300 / 10 as before).
@@ -2648,6 +2743,7 @@ int32_t giveMeleeFallback(KeroHandle ped) {
 // Kerosene's pedammo tracker, so the tracked count (and the finite cap) stay exactly as they were.
 int32_t reequipTrackedGun(KeroHandle ped, uint32_t gunHash) {
     if (!g_api || !gunHash || !hasGiveWeapon()) return KEROSENE_UNSUPPORTED;
+    if (isAircrewPed(ped) && !seatGunAllowedHash(gunHash)) return KEROSENE_BAD_ARG;  // seated: allowed seat guns only
     return g_api->ped_give_weapon(g_api->context, ped, gunHash, 0, 1);
 }
 
@@ -2695,6 +2791,14 @@ int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bo
                      int32_t carryRounds = -1, bool allowLaunchers = true) {
     if (countSeen) g_armNoWeaponSeen.fetch_add(1);
     const int giveTier = isAircrewPed(ped) ? std::min(fallbackGiveTier(), 2) : fallbackGiveTier();  // review 3: T2 cap for seated aircrew
+    if (isAircrewPed(ped)) {
+        // 0.5.13-dev air seat guns: seated passengers only get the allowed seat guns (giveWeaponsFor takes the
+        // aircrew branch), never the melee bat and never ped_arm_set.
+        if (!hasGiveWeapon() || !tryGive) return WPN_UNKNOWN;
+        bool gave = false;
+        giveWeaponsFor(ped, type, giveTier, &gave, gunHashOut, -1, false);
+        return gave ? WPN_ARMED : WPN_UNKNOWN;
+    }
     if (ammoWarnDue(AMMO_WARN_NOWEAPON)) {
         if (!hasGiveWeapon())
             logf(KEROSENE_LOG_INFO, "armed: no weapon in hand after %s; no ped_give_weapon to fall back on, normal fight orders stay", why);
@@ -2799,6 +2903,15 @@ int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why
 // Worker fiber: the engine loadout (ped_arm_set index), the finite cap when the war runs finite, then verify.
 int armEngineLoadout(KeroHandle ped, int type, int setIdx, const char* why, uint32_t* gunHashOut = nullptr) {
     if (!g_api) return WPN_UNKNOWN;
+    if (isAircrewPed(ped)) {
+        // 0.5.13-dev air seat guns: ped_arm_set never for a seated passenger; the allowed seat give is the only path.
+        bool gave = false;
+        uint32_t gh = 0;
+        giveWeaponsFor(ped, type, 0, &gave, &gh);
+        if (!gave) return WPN_UNKNOWN;
+        if (gunHashOut) *gunHashOut = gh;
+        return WPN_ARMED;
+    }
     g_api->ped_arm_set(g_api->context, ped, setIdx);
     const int32_t ammoRc = warAmmoOn() ? applyFiniteAmmo(ped, ammoBudget()) : KEROSENE_UNSUPPORTED;
     return ensureWorkerWeapon(ped, type, ammoRc, why, true, true, gunHashOut);
@@ -2814,6 +2927,16 @@ int armEngineLoadout(KeroHandle ped, int type, int setIdx, const char* why, uint
 // weapon in hand, the short re-verify and finally the melee bat (the T0 give loadout is not tried again).
 int armHeavyGive(KeroHandle ped, int type, const char* why, uint32_t* gunHashOut = nullptr) {
     if (!g_api) return WPN_UNKNOWN;
+    if (isAircrewPed(ped)) {
+        // 0.5.13-dev air seat guns: seated passengers never reach the Heavy set / ped_arm_set fallback or the bat;
+        // only the allowed seat gun give path (giveWeaponsFor aircrew branch).
+        bool gave = false;
+        uint32_t gh = 0;
+        giveWeaponsFor(ped, type, kHeavyEquivTier, &gave, &gh);
+        if (!gave) return WPN_UNKNOWN;
+        if (gunHashOut) *gunHashOut = gh;
+        return WPN_ARMED;
+    }
     bool gave = false;
     uint32_t gh = 0;
     const int32_t rc = giveWeaponsFor(ped, type, kHeavyEquivTier, &gave, &gh);
@@ -3539,6 +3662,13 @@ void armOrQueue(KeroHandle ped, int type, bool aircrew = false) {
         queueArm(ped, type, false, 0, true);
         return;
     }
+    // 0.5.13-dev air seat guns: a seated aircraft passenger (registry) never takes ped_arm_set here, nor a
+    // finite-only item; with ped_give_weapon it takes the seated give path (allowed seat gun only), without it
+    // no allowed seat gun can be handed and nothing is done.
+    if (isAircrewPed(ped)) {
+        if (hasGiveWeapon()) queueArm(ped, type, false, 0, true);
+        return;
+    }
     if (!g_escalation) {
         // 0.5.13 (H1): escalation off with Finite Ammo and ped_give_weapon: the worker gives the Heavy-equivalent
         // loadout and caps it (armHeavyGive); ped_arm_set is only its fallback when every give fails, so the UI
@@ -3636,6 +3766,12 @@ void armJob(void* user) {
             continue;
         }
         uint32_t gh = 0;  // 0.5.13 (A): primary hash a give loadout lands in this item (reported to the UI)
+        const bool seatedAircrew = isAircrewPed(it.h);
+        // 0.5.13-dev air seat guns: a seated aircraft passenger never takes a melee/launcher/restore item or a
+        // launcher resupply: skip any stale one without touching the ped (no bat, sidearm, launcher, tracking).
+        if (seatedAircrew && (it.kind == ARM_MELEE || it.kind == ARM_LAUNCHER_EQUIP || it.kind == ARM_LAUNCHER_ARM ||
+                              it.kind == ARM_RESTORE || (it.kind == ARM_RESUPPLY && it.launcherHash)))
+            continue;
         // 0.5.13 (D): tier-rise upgrade items are re-armed only for living, taskable peds; a dead/gone one is
         // dropped here without spending a give on it (and its in-flight mark is released).
         if (upgradeItem) {
@@ -3928,6 +4064,106 @@ void armJob(void* user) {
                     int32_t tracked = 0;
                     if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked) == KEROSENE_OK)
                         restoreGameAmmo(it.h);
+                } else if (it.kind == ARM_SEAT_VERIFY) {
+                    // 0.5.13-dev air seat guns: post-verdict in-hand check of the chosen seat gun. A seated
+                    // passenger's gun is untracked (uncapped game ammo) and ped_ammo_get(ped, 0) only answers for
+                    // a tracked gun, so the chosen hash is temporarily tracked FINITE-only at kSeatGunVerifyRounds
+                    // (can never reach 0: no strip, no cap), read once on weapon 0, and untracked again in the
+                    // same item (no wait between: no tracking survives the item; rappel, landing, death, despawn
+                    // and war stop also clear the seat state / skip this item). Not in hand: log once per loss
+                    // episode and re-equip that same hash (ammo-0 give), bounded to kSeatGunReequipMax attempts
+                    // per episode; the UI schedules retries with back-off.
+                    if (!isAircrewPed(it.h)) continue;  // left the seat before the check ran: no touch
+                    if (!it.gunHash || !seatGunAllowedHash(it.gunHash) || !hasAmmoGet() || !hasAmmoSet()) continue;
+                    KeroPedInfoV1 spi{};
+                    spi.size = sizeof spi;
+                    const bool live = hostPedInfo(it.h, &spi) == KEROSENE_OK && spi.alive != 0;
+                    SeatGunCheckResult res;
+                    res.h = it.h;
+                    res.hash = it.gunHash;
+                    res.seat = it.seat;
+                    res.airIndex = it.airIndex;
+                    res.epoch = itemEpoch;
+                    if (!live) {
+                        res.verdict = SEAT_CHECK_GONE;
+                        postSeatGunCheckResult(res);
+                        continue;
+                    }
+                    // Track the chosen hash only, read weapon 0, untrack. Returns the read rc; trackRcOut = the
+                    // ped_ammo_set rc (a refused temporary track is UNKNOWN, never reported as a loss).
+                    const auto seatRead = [&](int32_t* trackRcOut) -> int32_t {
+                        *trackRcOut = g_api->ped_ammo_set(g_api->context, it.h, it.gunHash, kSeatGunVerifyRounds,
+                                                          uint32_t(KEROSENE_AMMO_FINITE));
+                        if (*trackRcOut != KEROSENE_OK) return *trackRcOut;
+                        int32_t total = 0;
+                        const int32_t rrc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
+                        // A dead/gone ped has no tracking left to remove (Kerosene drops it); skip the untrack
+                        // warning for that case, untrack for every other answer.
+                        if (rrc != KEROSENE_BAD_HANDLE) restoreGameAmmo(it.h);
+                        return rrc;
+                    };
+                    int32_t trackRc = KEROSENE_ERROR;
+                    int32_t readRc = seatRead(&trackRc);
+                    if (trackRc != KEROSENE_OK) {
+                        res.verdict = SEAT_CHECK_UNKNOWN;
+                        res.readRc = trackRc;
+                        res.retries = it.seatRetries;
+                        postSeatGunCheckResult(res);
+                        continue;
+                    }
+                    bool held = readRc == KEROSENE_OK;
+                    int32_t reequipRc = -1;
+                    int retries = it.seatRetries;
+                    if (!held) {
+                        if (retries == 0) {
+                            const double now = steadyNowSeconds();
+                            logf(KEROSENE_LOG_WARNING,
+                                 "air %d: seat %d seat gun %08X not in hand %.1f s after held yes (ped "
+                                 "%016llX%016llX, vehicle %016llX%016llX, read rc %d)",
+                                 it.airIndex, it.seat, unsigned(it.gunHash),
+                                 std::max(0.0, now - it.seatVerdictAt), (unsigned long long)it.h.a,
+                                 (unsigned long long)it.h.b, (unsigned long long)it.seatVehicle.a,
+                                 (unsigned long long)it.seatVehicle.b, int(readRc));
+                        }
+                        if (retries < kSeatGunReequipMax) {
+                            reequipRc = reequipTrackedGun(it.h, it.gunHash);
+                            ++retries;
+                            int32_t trackRc2 = KEROSENE_ERROR;
+                            readRc = seatRead(&trackRc2);
+                            held = trackRc2 == KEROSENE_OK && readRc == KEROSENE_OK;
+                            logf(held ? KEROSENE_LOG_INFO : KEROSENE_LOG_WARNING,
+                                 "air %d: seat %d seat gun %08X re-equip %d/%d rc %d: %s (ped %016llX%016llX, "
+                                 "vehicle %016llX%016llX, read rc %d)",
+                                 it.airIndex, it.seat, unsigned(it.gunHash), retries, int(kSeatGunReequipMax),
+                                 int(reequipRc), held ? "in hand again" : "still not in hand",
+                                 (unsigned long long)it.h.a, (unsigned long long)it.h.b,
+                                 (unsigned long long)it.seatVehicle.a, (unsigned long long)it.seatVehicle.b,
+                                 int(readRc));
+                        } else if (retries == kSeatGunReequipMax) {
+                            logf(KEROSENE_LOG_WARNING,
+                                 "air %d: seat %d seat gun %08X still not in hand after %d re-equip attempt(s); "
+                                 "checks continue without re-equipping until it is held again (ped "
+                                 "%016llX%016llX, vehicle %016llX%016llX, read rc %d)",
+                                 it.airIndex, it.seat, unsigned(it.gunHash), int(kSeatGunReequipMax),
+                                 (unsigned long long)it.h.a, (unsigned long long)it.h.b,
+                                 (unsigned long long)it.seatVehicle.a, (unsigned long long)it.seatVehicle.b,
+                                 int(readRc));
+                            ++retries;  // kSeatGunReequipMax + 1 = exhausted, observe only
+                        }
+                    } else if (it.seatRetries > 0) {
+                        logf(KEROSENE_LOG_INFO,
+                             "air %d: seat %d seat gun %08X held again after %d re-equip attempt(s) (ped "
+                             "%016llX%016llX, vehicle %016llX%016llX)",
+                             it.airIndex, it.seat, unsigned(it.gunHash),
+                             int(std::min(it.seatRetries, kSeatGunReequipMax)),
+                             (unsigned long long)it.h.a, (unsigned long long)it.h.b,
+                             (unsigned long long)it.seatVehicle.a, (unsigned long long)it.seatVehicle.b);
+                    }
+                    res.verdict = held ? SEAT_CHECK_HELD : SEAT_CHECK_LOST;
+                    res.readRc = readRc;
+                    res.reequipRc = reequipRc;
+                    res.retries = held ? 0 : std::min(retries, kSeatGunReequipMax + 1);
+                    postSeatGunCheckResult(res);
                 } else if (it.kind == ARM_RESTORE) {
                     // 0.5.13 review B4/M2: normal current-tier loadout after a launcher role ended. carryRounds is
                     // the restored round count (the saved pre-launcher rifle count, else the launcher rounds left,
@@ -4024,7 +4260,10 @@ void armJob(void* user) {
                             // launchers; a launcher carrier or unknown hash keeps the full mix.
                             rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), nullptr, &gh, -1, !it.noLaunchers);
                         } else {
-                            g_api->ped_arm_set(g_api->context, it.h, g_escalation ? armSetForTier(ctx->tier) : 2);
+                            // 0.5.13-dev air seat guns: ped_arm_set is never used on a seated passenger; the
+                            // verification below then uses the allowed seat give path only.
+                            if (!seatedAircrew)
+                                g_api->ped_arm_set(g_api->context, it.h, g_escalation ? armSetForTier(ctx->tier) : 2);
                             if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());
                         }
                         // 0.5.12: a resupply that left no gun in hand gets the same verification as any arm step.
@@ -4300,6 +4539,10 @@ void armJob(void* user) {
                         if (gave) {
                             w = WPN_ARMED;  // a gun landed
                             giveLanded = gh != 0 && gh != upSideHashN;
+                        } else if (seatedAircrew) {
+                            // 0.5.13-dev air seat guns: the allowed seat give failed; no ped_arm_set, bat,
+                            // tier repair or deferred recheck (the post-verdict seat check owns retries).
+                            w = WPN_UNKNOWN;
                         } else {
                             const int st = workerWeaponState(it.h, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, it.gunHash);
                             if (st == WW_ARMED) w = WPN_ARMED;
@@ -7420,6 +7663,14 @@ void resetSeatGun(AircraftRun& a, int c) {
     a.seatGunHash[c] = 0;
     a.seatGunDeadline[c] = 0.0;
     a.seatGunTrial[c] = 0;
+    // 0.5.13-dev air seat guns: the post-verdict check state goes with the seat (rappel, landing, death,
+    // despawn, war stop): no check is scheduled and any item already queued skips an unmarked passenger.
+    a.seatGunChosen[c] = 0;
+    a.seatGunHeldAt[c] = 0.0;
+    a.seatGunNextCheck[c] = 0.0;
+    a.seatGunBusy[c] = false;
+    a.seatGunRetries[c] = 0;
+    a.seatGunHeldNow[c] = false;
 }
 // A passenger's trial has to be abandoned while its tracking may still be in the tracker: either the walk
 // timeout fired (the passenger is still seated; the abandon item is queued ahead of the fallback give) or he is
@@ -7548,6 +7799,15 @@ void applySeatGunResults() {
                     if (cand >= 0) ++g_seatGunHeld[cand];
                     a.seatGunPhase[c] = SEAT_GUN_DONE;  // keep this gun; the worker already untracked it
                     a.seatGunHash[c] = 0;
+                    // 0.5.13-dev air seat guns: remember the chosen gun and start its slow in-hand re-check
+                    // (~5 s, staggered per seat). The passenger stays untracked (uncapped game ammo).
+                    a.seatGunChosen[c] = r.hash;
+                    a.seatGunHeldAt[c] = steadyNowSeconds();
+                    a.seatGunNextCheck[c] =
+                        a.seatGunHeldAt[c] + kSeatGunCheckS + kSeatGunHeldStaggerS * double(c);
+                    a.seatGunBusy[c] = false;
+                    a.seatGunRetries[c] = 0;
+                    a.seatGunHeldNow[c] = true;
                 } else if (!seatGunPassengerAlive(a.crew[c])) {
                     // dead/gone mid-trial: clear the seat, never queue a gun for a dead handle
                     a.seatGunPhase[c] = SEAT_GUN_DONE;
@@ -7589,6 +7849,110 @@ void applySeatGunResults() {
     }
 }
 
+// 0.5.13-dev air seat audit: remove crew slot c (passenger seats only) and clear the last slot. crewCount
+// shrinks by exactly one and later seats shift down so the passenger seats stay contiguous (pilot at 0).
+void removeCrewSeat(AircraftRun& a, int c) {
+    if (c < 1 || c >= a.crewCount || c >= kAirCrewCap) return;
+    for (int i = c; i + 1 < a.crewCount && i + 1 < kAirCrewCap; ++i) {
+        const int j = i + 1;
+        a.crew[i] = a.crew[j];
+        a.crewHoldout[i] = a.crewHoldout[j];
+        a.crewTarget[i] = a.crewTarget[j];
+        a.crewOrderAt[i] = a.crewOrderAt[j];
+        a.crewLastOrderAt[i] = a.crewLastOrderAt[j];
+        a.crewSeatCombat[i] = a.crewSeatCombat[j];
+        a.crewTargetDist[i] = a.crewTargetDist[j];
+        a.crewArmed[i] = a.crewArmed[j];
+        a.crewInCombat[i] = a.crewInCombat[j];
+        a.seatGunPhase[i] = a.seatGunPhase[j];
+        a.seatGunHash[i] = a.seatGunHash[j];
+        a.seatGunDeadline[i] = a.seatGunDeadline[j];
+        a.seatGunTrial[i] = a.seatGunTrial[j];
+        a.seatGunChosen[i] = a.seatGunChosen[j];
+        a.seatGunHeldAt[i] = a.seatGunHeldAt[j];
+        a.seatGunNextCheck[i] = a.seatGunNextCheck[j];
+        a.seatGunBusy[i] = a.seatGunBusy[j];
+        a.seatGunRetries[i] = a.seatGunRetries[j];
+        a.seatGunHeldNow[i] = a.seatGunHeldNow[j];
+    }
+    --a.crewCount;
+    const int z = a.crewCount;
+    if (z >= 0 && z < kAirCrewCap) {
+        a.crew[z] = KeroHandle{};
+        a.crewHoldout[z] = false;
+        a.crewTarget[z] = KeroHandle{};
+        a.crewOrderAt[z] = 0.0;
+        a.crewLastOrderAt[z] = 0.0;
+        a.crewSeatCombat[z] = false;
+        a.crewTargetDist[z] = 1e9f;
+        a.crewArmed[z] = false;
+        a.crewInCombat[z] = false;
+        a.seatGunPhase[z] = SEAT_GUN_NONE;
+        a.seatGunHash[z] = 0;
+        a.seatGunDeadline[z] = 0.0;
+        a.seatGunTrial[z] = 0;
+        a.seatGunChosen[z] = 0;
+        a.seatGunHeldAt[z] = 0.0;
+        a.seatGunNextCheck[z] = 0.0;
+        a.seatGunBusy[z] = false;
+        a.seatGunRetries[z] = 0;
+        a.seatGunHeldNow[z] = false;
+    }
+}
+// 0.5.13-dev air seat guns: apply the worker's post-verdict in-hand check results. Matched to the passenger by
+// aircraft, handle and chosen hash (not by seat number, so a seat shifted by the delayed seat audit still
+// matches); a stale result (war changed, cancelled, passenger gone / rappeled) is dropped. HELD resets the loss
+// episode and schedules the next ~5 s check; LOST keeps the bounded re-equip budget state and schedules the next
+// retry with back-off (2/4/8 s, then observe every ~5 s); GONE stops the checks for a dead/gone passenger;
+// UNKNOWN (temporary tracking refused) retries at the normal rate.
+void applySeatGunCheckResults() {
+    std::vector<SeatGunCheckResult> results;
+    {
+        std::lock_guard<std::mutex> lock(g_seatGunCheckMutex);
+        if (g_seatGunCheckResults.empty()) return;
+        results.swap(g_seatGunCheckResults);
+    }
+    const unsigned epoch = g_warEpoch.load();
+    const double now = steadyNowSeconds();
+    for (const SeatGunCheckResult& r : results) {
+        if (r.epoch != epoch || g_cancelSpawn || !g_warActive) continue;
+        for (AircraftRun& a : g_aircraft) {
+            if (a.index != r.airIndex) continue;
+            int sc = -1;
+            for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c)
+                if (sameHandle(a.crew[c], r.h) && a.seatGunChosen[c] == r.hash) {
+                    sc = c;
+                    break;
+                }
+            if (sc < 0) break;
+            a.seatGunBusy[sc] = false;
+            const double stagger = kSeatGunHeldStaggerS * double(sc);
+            if (r.verdict == SEAT_CHECK_HELD) {
+                a.seatGunRetries[sc] = 0;
+                a.seatGunHeldNow[sc] = true;
+                a.seatGunNextCheck[sc] = now + kSeatGunCheckS + stagger;
+            } else if (r.verdict == SEAT_CHECK_LOST) {
+                a.seatGunHeldNow[sc] = false;
+                a.seatGunRetries[sc] = std::min(r.retries, kSeatGunReequipMax + 1);
+                double delayS = kSeatGunCheckS + stagger;
+                if (r.retries >= 1 && r.retries <= kSeatGunReequipMax)
+                    delayS = kSeatGunBackoffS[r.retries - 1];  // retry after 2, 4, 8 s (3 attempts)
+                a.seatGunNextCheck[sc] = now + delayS;
+            } else if (r.verdict == SEAT_CHECK_GONE) {
+                logf(KEROSENE_LOG_INFO, "air %d: seat %d seat gun %08X check stopped: passenger dead/gone",
+                     a.index, sc, unsigned(r.hash));
+                a.seatGunChosen[sc] = 0;
+                a.seatGunHeldNow[sc] = false;
+                a.seatGunRetries[sc] = 0;
+                a.seatGunNextCheck[sc] = 0.0;
+            } else {
+                a.seatGunNextCheck[sc] = now + kSeatGunCheckS + stagger;
+            }
+            break;
+        }
+    }
+}
+
 void drainAircraft() {
     std::vector<AirSpawnResult> spawned;
     {
@@ -7614,6 +7978,7 @@ void drainAircraft() {
         for (int i = 0; i < kAirCrewCap; ++i) a.crew[i] = r.crew[i];
         a.crewCount = r.crewCount;
         a.state = AIR_FLY;
+        a.seatAuditAt = steadyNowSeconds() + kAirSeatAuditS;
         a.spawnDist = r.spawnDist;
         a.altitude = r.altitude;
         a.dist = r.spawnDist;
@@ -7662,6 +8027,8 @@ void drainAircraft() {
 void updateAircraft(double dt) {
     // 0.5.13 seat guns: worker in-hand verdicts for the passenger seat gun trials, before the order pass.
     applySeatGunResults();
+    // 0.5.13-dev air seat guns: results of the post-verdict in-hand checks.
+    applySeatGunCheckResults();
     int watchUsed = 0;  // aircraft driver checks drawn from the shared budget this tick (P0, cap 2)
     int crewReads = 0;  // aircraft crew reads drawn from the shared budget this tick (P3, cap 1; staggers aircraft)
     for (size_t i = 0; i < g_aircraft.size();) {
@@ -7849,7 +8216,10 @@ void updateAircraft(double dt) {
                 int armed = 0, inCombat = 0;
                 for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
                     if (!handleValid(a.crew[c])) continue;
-                    if (a.crewArmed[c]) ++armed;
+                    // 0.5.13-dev: IS_PED_ARMED(ped, 2) (host PEDFLAG_ARMED) reads false for seated passengers
+                    // that really held their gun (the cached flag is refreshed: IN_COMBAT from the same read is
+                    // set), so "armed" also trusts a chosen seat gun whose latest check saw it in hand.
+                    if (a.crewArmed[c] || (a.seatGunChosen[c] && a.seatGunHeldNow[c])) ++armed;
                     if (a.crewInCombat[c]) ++inCombat;
                 }
                 const KeroHandle t0 = a.crewCount > 1 ? a.crewTarget[1] : KeroHandle{};
@@ -7877,6 +8247,77 @@ void updateAircraft(double dt) {
                      a.index, c, unsigned(a.seatGunHash[c]), kSeatGunTimeoutS);
                 seatGunAbandon(a, c);
                 seatGunQueueFallback(a, c, "trial deadline passed");
+            }
+        }
+        // 0.5.13-dev air seat audit: one delayed (~2 s) re-read of every crew seat, drawn from the shared budget.
+        // The drain-time "N of M crew seated" is an immediate read and can be too early; a passenger still read
+        // outside this aircraft here is despawned and removed from crewCount (exact crew accounting), a pilot is
+        // left to the normal watch. No crew count is reduced on the drain-time number alone.
+        if (a.seatAuditPending && !a.crewConverted && steadyNowSeconds() >= a.seatAuditAt) {
+            const double auditAfterS = steadyNowSeconds() - (a.seatAuditAt - kAirSeatAuditS);
+            while (a.seatAuditNext < a.crewCount && a.seatAuditNext < kAirCrewCap) {
+                if (g_pedInfoBudgetLeft <= 0 || !pedInfoBudgetTake()) break;  // resume next tick
+                const int c = a.seatAuditNext;
+                if (!handleValid(a.crew[c])) {
+                    if (c >= 1) {
+                        logf(KEROSENE_LOG_INFO,
+                             "air %d (%s): seat %d crew handle gone at seat check; removed, crew %d -> %d",
+                             a.index, a.model, c, a.crewCount, a.crewCount - 1);
+                        removeCrewSeat(a, c);
+                        continue;
+                    }
+                    ++a.seatAuditNext;
+                    continue;
+                }
+                KeroPedInfoV1 api{};
+                api.size = sizeof api;
+                const int32_t infoRc = hostPedInfo(a.crew[c], &api);
+                const bool readOk = infoRc == KEROSENE_OK;
+                const bool seated = readOk && api.alive && api.in_vehicle && sameHandle(api.vehicle, a.veh);
+                if (readOk && !seated && c >= 1) {
+                    logf(KEROSENE_LOG_WARNING,
+                         "air %d (%s): seat %d passenger still outside the aircraft %.1f s after spawn (alive "
+                         "%d, ped %016llX%016llX, vehicle %016llX%016llX); despawned, crew %d -> %d",
+                         a.index, a.model, c, auditAfterS, api.alive ? 1 : 0,
+                         (unsigned long long)a.crew[c].a, (unsigned long long)a.crew[c].b,
+                         (unsigned long long)a.veh.a, (unsigned long long)a.veh.b, a.crewCount, a.crewCount - 1);
+                    seatGunAbandon(a, c);
+                    resetSeatGun(a, c);
+                    airSeatMark(a.crew[c], false);
+                    if (g_api) g_api->despawn(g_api->context, a.crew[c]);
+                    removeCrewSeat(a, c);
+                    continue;  // a later seat shifted into c
+                }
+                ++a.seatAuditNext;
+            }
+            if (a.seatAuditNext >= a.crewCount) {
+                logf(KEROSENE_LOG_INFO,
+                     "air %d (%s): delayed seat check %.1f s after spawn: %d crew remain", a.index, a.model,
+                     auditAfterS, a.crewCount);
+                a.seatAuditPending = false;
+            }
+        }
+        // 0.5.13-dev air seat guns: schedule the slow in-hand re-check of each chosen seat gun (~every 5 s per
+        // passenger, staggered per seat, worker fiber; a seat has at most one check queued).
+        if (!a.crewConverted) {
+            const double chkNow = steadyNowSeconds();
+            for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
+                if (!a.seatGunChosen[c] || a.seatGunBusy[c] || !handleValid(a.crew[c])) continue;
+                if (chkNow < a.seatGunNextCheck[c]) continue;
+                ArmItem chk;
+                chk.h = a.crew[c];
+                chk.type = a.type;
+                chk.kind = ARM_SEAT_VERIFY;
+                chk.gunHash = a.seatGunChosen[c];
+                chk.seat = c;
+                chk.airIndex = a.index;
+                chk.seatRetries = a.seatGunRetries[c];
+                chk.seatVerdictAt = a.seatGunHeldAt[c];
+                chk.seatVehicle = a.veh;
+                chk.epoch = g_warEpoch.load();
+                if (!pushArmItem(chk)) continue;  // queue full: retry next tick
+                a.seatGunBusy[c] = true;
+                a.seatGunNextCheck[c] = chkNow + kSeatGunCheckS + kSeatGunHeldStaggerS * double(c);
             }
         }
         ++i;
