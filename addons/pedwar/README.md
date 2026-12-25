@@ -438,7 +438,8 @@ Addons > Ped War
     ---- Settings ----
     Ally assist                      on/off (default off; see "Ally assist")
     Auto-offer                       on/off (default off); corner note when ambient law keeps you surrounded
-    Ally number                      3 allies | 5 allies | 7 allies (default 5 allies)
+    Ally number                      3 allies | 5 allies | 7 allies | 10 allies | 15 allies | 20 allies (default 5
+                                     allies; staged in small groups, large calls unverified in game)
     Keep allies in the search circle on/off (default off; needs Kerosene ABI 1.18 heat_area_get; spawning
                                      only; circle reading is a hypothesis, unverified in game)
 
@@ -740,8 +741,10 @@ enforcement. The aim is assistance for the player character, not a police factio
   quadrants, mean distance 8-60 m, none closer than 4 m, and at most a quarter of the first 6 checked already
   report `ped_targets_player` (pre-engagement); still true in the scan 4 s later. A passing convoy is unlikely
   to cover 3 quadrants steadily; this is still a heuristic (see Limits).
-- **Allies**: 3 / 5 / 7 (default 5) from the plan's gang model pools (first non-law plan; `buildPlans()` runs
-  first when no war has built them). Staged 1+1+1 / 2+2+1 / 2+2+3 every 1.5 s, spawned at 16 m from the player on
+- **Allies**: 3 / 5 / 7 / 10 / 15 / 20 (default 5; the 10/15/20 options are unverified in game) from the plan's gang model pools (first non-law plan; `buildPlans()` runs
+  first when no war has built them). Staged 1+1+1 / 2+2+1 / 2+2+3 / 2+2+2+2+2 / 3+3+3+2+2+2 / 3+3+3+3+2+2+2+2 (first
+  group at once, then one group of at most 3 every 1.5 s, so the last group lands at 3.0 / 3.0 / 3.0 / 6.0 / 7.5 / 10.5 s
+  before worker job time; 20 allies is never one large burst), spawned at 16 m from the player on
   the side away from the law centroid (lateral +-5 m) through the existing placement spawn, arm queue, combat
   preset, accuracy, blip and finite-ammo path; no launchers in this first version. Finite ammo follows the
   war's snapshot during a war, or the Finite Ammo setting as an ally snapshot standalone (no When Empty pass
@@ -750,7 +753,16 @@ enforcement. The aim is assistance for the player character, not a police factio
   they hold their round count and stay at zero when dry. Before every stage the spawn uses the shared room formula
   `spawnRoom(cap)` (cap minus owned, pending, cleanup, pending crews, reservists, truce/wanted reserves) minus peds
   already asked of in-flight ally jobs; the stage count is clamped to that room, a stage with no room is skipped, and
-  the shortfall (room or host LIMIT) is added to `short` in the end summary.
+  the shortfall (room or host LIMIT) is added to `short` in the end summary. During a war the cap used is the war's
+  effective cap (the smaller of Max total peds and Kerosene's Max World Peds, default 40 / 48), so war plus 20 allies
+  never exceed it; the truce and wanted-cop reserves are subtracted from the same room, so allies cannot take their
+  slots. If the room is smaller than the chosen number, what fits spawns, a corner note says so once per encounter
+  ("Ped War: room for only A of B allies this stage (ped cap C); spawning what fits.") and the log warns once; a stage
+  with no room posts no job and leaves no reservation. Blips: the host cap is 64 per addon and 40 war peds + 20 allies
+  is 60, so the default fits; with Max total peds raised far above 44 a missing blip is skipped, the ped still spawns.
+  Large calls (10/15/20) trim the Info breadcrumbs to the before-spawn and before-arming lines per ally plus one
+  adoption summary per batch (armed/melee/unarmed counts), because 5 lines x 20 allies would exceed the default 40
+  log lines per 10 s (about 50 lines for a full 20 call).
 - **Own side**: `pedwar_ally` created lazily with `side_create`; player relation `KEROSENE_REL_COMPANION` with the
   player's direction NEUTRAL through `player_side_relation_ex` when present (fallback `player_side_relation`, two
   way); `HATE` to the police pseudo side and every law war-faction side, NEUTRAL to gangs, locals and holdouts.
@@ -771,10 +783,13 @@ enforcement. The aim is assistance for the player character, not a police factio
   backup episode starting, or the feature being switched off. Clean up removes ally blips, untracks finite ammo
   and despawns the allies in one worker job (direct fallback if the job cannot be queued), resets the ally side
   relations and logs `ally assist: ended (...)`. Summary counters: calls, spawned, short, law seen, engaged.
-  With a host returning `KEROSENE_NOT_FOUND` (no safe spawn point), the model is not blacklisted: a later stage
-  keeps allies already spawned and logs the shortfall once; if no ally has been spawned in the encounter yet the
+  With a host returning `KEROSENE_NOT_FOUND` (no safe spawn point), the model is not blacklisted: the allies
+  already spawned are kept and the shortfall is logged once; if no ally has been spawned in the encounter yet the
   encounter ends without the 30 s cooldown and notes "Ped War: no safe place to spawn allies here. Move outside or
   to open ground and try again." (allies that spawned earlier and died keep the normal ending and in-flight stages).
+  Large calls retry a partial NOT_FOUND in a bounded way: the peds missing from that stage are queued as at most
+  two extra stages (groups of at most 3) at the same 1.5 s cadence; a retry result that still fails is counted as
+  short once and stops when the two retry stages are used, so 5 spawned of 20 is not silently the end of the call.
   Older hosts never return it: their spawn paths are as before, while ally spawns still emit the Info breadcrumbs
   and read `ped_info` before arming. Initial deployment tries the factions round-robin, one attempt per turn in
   each 3-ped job, so a blocked anchor on one side cannot spend the whole batch while the other side waits; when a
@@ -794,10 +809,13 @@ enforcement. The aim is assistance for the player character, not a police factio
   the same alternative anchors and log how many reclaimed fighters were lost (not restored) when they fail. Last
   standing waits until no deployment/wave/relocate reserve is in flight and says when the other side could not be
   deployed.
-- **Logs**: `ally assist: called ...`, `ally: active ...` every 5 s while running, `ally: offer ...`,
+- **Logs**: `ally assist: called ...` (with the stage plan, e.g. `stages 3+3+3+3+2+2+2+2, every 1.5 s`), `ally: active ...` every 5 s while running, `ally: offer ...`,
   `ally assist: ended (...)`; per-ally breadcrumbs `ally spawn: gen G idx I: ...` (spawn call, result and actual
   position with height difference from the player, arm verdict/gun hash, adoption) are Info lines on the ally path
-  only; telemetry is unchanged when the feature is off.
+  only. Large calls (10/15/20) keep the before-spawn and before-arming lines per ally (the arming line carries the
+  position and spawn rc), drop the separate ok / armed-verdict / per-ally adopted lines and log one adoption summary
+  per batch (`adopted N (idx A-B), configured C/N, gun G, melee M, unarmed U`) plus a line when a partial NOT_FOUND
+  is retried; telemetry is unchanged when the feature is off.
 
 - **Standalone and clocks**: with no war running the pass polls allies every 0.5 s and runs corpse cleanup itself, and the ally encounter uses its own monotonic clock (not `g_elapsed`, which a war start resets). A war start ends an active encounter first (Stop War too, before its idle early return). Auto-offer refreshes the player handle standalone. An encounter also ends when every stage finished, nothing is in flight and no ally is alive (clear note if nothing could spawn). Ally blips use the companion/teal style. In-flight ally peds count against `spawnRoom` for every spawn.
 
@@ -814,6 +832,13 @@ enforcement. The aim is assistance for the player character, not a police factio
 
 ### Limits (unverified in game)
 
+- Large ally calls (10 / 15 / 20) are unverified in game. They share the ped cap with a war and draw from the same
+  per-addon owned-ped limit (Kerosene Max World Peds, default 48; Max total peds default 40, both configurable up to
+  512) through `spawnRoom`, so 20 allies need at least 20 free slots against that cap and war reserves; the default
+  cap of 40 fits 20 allies standalone and fits them beside a war only as far as the war leaves room. The host blip
+  limit is 64 per addon (40 + 20 = 60 at the default), so above 44 war peds an ally can spawn without a blip. The
+  trimmed breadcrumbs still write two lines per ally, so a full 20 call is about 50 log lines in 10 s (fits the
+  default 40 per 10 s only partly; raise addon_log_lines or expect some summary lines to be cut).
 - The API exposes no interior/outdoor, aiming or weapon-drawn signal: "surrounded" is inferred from distance,
   ring coverage and `ped_targets_player` only; an indoor or rooftop standoff is seen the same as an outdoor ring,
   and false offers or misses are possible.

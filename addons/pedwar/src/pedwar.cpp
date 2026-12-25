@@ -5076,6 +5076,7 @@ struct SpawnSide {
     int holdoutPct = 0;    // truce holdout percentage at post time (0 = never roll)
     unsigned allyGen = 0;  // 0 = war spawn (needs !g_cancelSpawn); else the ally generation (needs that gen alive)
     int allyIndex = -1;    // ally stage attempt index for the bounded spawn breadcrumbs (-1 = war spawn)
+    bool allyCompact = false;  // 0.5.13 large calls (10/15/20 allies): only the before-spawn and before-arming lines
     KeroVec3 playerPos{};  // UI-side player snapshot for the ally breadcrumb height difference
 };
 SpawnSide spawnSideFor(int faction) {
@@ -5153,7 +5154,7 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         KeroPedInfoV1 info{};
         info.size = sizeof info;
         const KeroVec3 spawnedAt = (g_api->ped_info(g_api->context, h, &info) == KEROSENE_OK) ? info.pos : q.centre;
-        if (allyTrace)
+        if (allyTrace && !ss.allyCompact)
             logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s ok rc %d at %.1f %.1f %.1f, dz %.1f m from player",
                  ss.allyGen, ss.allyIndex, name, int(rc), double(spawnedAt.x), double(spawnedAt.y), double(spawnedAt.z),
                  double(spawnedAt.z - ss.playerPos.z));
@@ -5170,9 +5171,19 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         // WPN_ARMED leave both flags false: normal fight orders.
         int armStatus = WPN_NOT_CHECKED;
         uint32_t armGun = 0;
-        if (allyTrace) logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s arming", ss.allyGen, ss.allyIndex, name);
+        if (allyTrace) {
+            // 0.5.13 large calls: the before-arming line carries the actual position and spawn rc so the "ok" line
+            // is not needed (still keeps the crash point right before armSpawnedFighter).
+            if (ss.allyCompact)
+                logf(KEROSENE_LOG_INFO,
+                     "ally spawn: gen %u idx %d: %s arming at %.1f %.1f %.1f, dz %.1f m from player (spawn rc %d)",
+                     ss.allyGen, ss.allyIndex, name, double(spawnedAt.x), double(spawnedAt.y), double(spawnedAt.z),
+                     double(spawnedAt.z - ss.playerPos.z), int(rc));
+            else
+                logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s arming", ss.allyGen, ss.allyIndex, name);
+        }
         if (plan.type != FT_ANIMAL) armStatus = armSpawnedFighter(h, plan.type, &armGun);
-        if (allyTrace)
+        if (allyTrace && !ss.allyCompact)
             logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s armed verdict %d gun %08X", ss.allyGen, ss.allyIndex,
                  name, armStatus, unsigned(armGun));
         Fighter f{};
@@ -14882,9 +14893,52 @@ constexpr float kAllyCircleMinDist = 6.f;   // shortest fallback distance from t
 int g_allyAutoOffer = 0;
 // default off
 int g_allyCountIdx = 1;
-// 3 / 5 / 7, default 5
-const int kAllyCountOptions[3] = {3, 5, 7};  // mirrored in kAllyCountNames
-const char* const kAllyCountNames[] = {"3 allies", "5 allies", "7 allies"};
+// 3 / 5 / 7 / 10 / 15 / 20, default index 1 = 5 allies. The large options are appended after the original three so
+// saved index values keep their meaning.
+constexpr int kAllyCountOptions[6] = {3, 5, 7, 10, 15, 20};  // mirrored in kAllyCountNames
+constexpr int kAllyCountOptionCount = int(sizeof(kAllyCountOptions) / sizeof(kAllyCountOptions[0]));
+const char* const kAllyCountNames[] = {"3 allies", "5 allies", "7 allies", "10 allies", "15 allies", "20 allies"};
+static_assert(sizeof(kAllyCountNames) / sizeof(kAllyCountNames[0]) == kAllyCountOptionCount,
+              "kAllyCountNames must mirror kAllyCountOptions");
+// 0.5.13 large calls: staged spawn plan per kAllyCountOptions row. Small groups of at most 3 peds every
+// kAllyStageGapS seconds, first group immediately, so no stage is one large burst. The 3/5/7 rows are the original
+// stages (1+1+1, 2+2+1, 2+2+3 every 1.5 s). 10: 5 groups of 2 (last at 6.0 s); 15: 3+3+3+2+2+2 (last at 7.5 s);
+// 20: 3+3+3+3+2+2+2+2 (last at 10.5 s).
+constexpr int kAllyMaxStages = 8;       // planned stages of the largest option (20 allies)
+constexpr int kAllyRetryStages = 2;     // bounded extra stages for peds missing after a partial NOT_FOUND
+constexpr int kAllyStageArray = kAllyMaxStages + kAllyRetryStages;
+constexpr int kAllyStageMaxGroup = 3;   // most peds one spawn job asks for
+constexpr double kAllyStageGapS = 1.5;  // gap between spawn stages
+constexpr int kAllyVerboseMax = 7;      // calls above this (10/15/20) use the trimmed breadcrumb set
+struct AllyStagePlan {
+    int stages;
+    int sizes[kAllyMaxStages];
+};
+constexpr AllyStagePlan kAllyStagePlans[kAllyCountOptionCount] = {
+    {3, {1, 1, 1, 0, 0, 0, 0, 0}},  // 3 allies: t = 0, 1.5, 3.0 s
+    {3, {2, 2, 1, 0, 0, 0, 0, 0}},  // 5 allies: t = 0, 1.5, 3.0 s
+    {3, {2, 2, 3, 0, 0, 0, 0, 0}},  // 7 allies: t = 0, 1.5, 3.0 s
+    {5, {2, 2, 2, 2, 2, 0, 0, 0}},  // 10 allies: t = 0 .. 6.0 s
+    {6, {3, 3, 3, 2, 2, 2, 0, 0}},  // 15 allies: t = 0 .. 7.5 s
+    {8, {3, 3, 3, 3, 2, 2, 2, 2}},  // 20 allies: t = 0 .. 10.5 s
+};
+constexpr int allyStageSum(const AllyStagePlan& p) {
+    int s = 0;
+    for (int i = 0; i < p.stages && i < kAllyMaxStages; ++i) s += p.sizes[i];
+    return s;
+}
+constexpr bool allyStageTablesOk() {
+    for (int i = 0; i < kAllyCountOptionCount; ++i) {
+        if (kAllyStagePlans[i].stages < 1 || kAllyStagePlans[i].stages > kAllyMaxStages) return false;
+        if (allyStageSum(kAllyStagePlans[i]) != kAllyCountOptions[i]) return false;
+        for (int j = 0; j < kAllyMaxStages; ++j) {
+            if (kAllyStagePlans[i].sizes[j] < 0 || kAllyStagePlans[i].sizes[j] > kAllyStageMaxGroup) return false;
+            if (j >= kAllyStagePlans[i].stages && kAllyStagePlans[i].sizes[j] != 0) return false;
+        }
+    }
+    return true;
+}
+static_assert(allyStageTablesOk(), "ally stage plans must sum to the ally count options, groups <= 3, no trailing stages");
 constexpr float kAllyAssistRadius = 70.f;
 constexpr float kAllySpawnDist = 16.f;
 constexpr float kAllyEndDist = 90.f;
@@ -14937,8 +14991,10 @@ bool g_allyActive = false;
 uint32_t g_allySide = 0;
 int g_allyPlanIdx = 0;
 int g_allyPlanned = 0;
-int g_allyStages[3] = {2, 2, 1};
+int g_allyStages[kAllyStageArray] = {};
+int g_allyStageTotal = 0;  // stages queued for this encounter (plan + bounded retry stages), <= kAllyStageArray
 int g_allyStage = 0;
+int g_allyRetryStagesLeft = 0;  // bounded retry stages left for peds missing after a partial NOT_FOUND
 double g_allyStartAt = 0.0, g_allyStageTimer = 0.0, g_allyScanTimer = 0.0, g_allyRetargetTimer = 0.0;
 double g_allyNoTargetSince = 0.0, g_allyVehSec = 0.0, g_allyCooldownUntil = 0.0;
 KeroVec3 g_allyStartPos{};
@@ -14951,7 +15007,7 @@ int g_allySpawnInCircle = 0, g_allySpawnOutCircle = 0;  // per encounter: actual
 bool g_allyOffered = false;
 int g_allyOffers = 0;
 
-int allySelectedCount() { return kAllyCountOptions[clampInt(g_allyCountIdx, 0, 2)]; }
+int allySelectedCount() { return kAllyCountOptions[clampInt(g_allyCountIdx, 0, kAllyCountOptionCount - 1)]; }
 bool hasOwnSideApi() { return g_api && KEROSENE_API_HAS(g_api, side_create) && g_api->side_create != nullptr; }
 void writeAllyPlayerRelation(int level, bool pairNeutral) {
     if (!g_allySide || !g_api) return;
@@ -15298,12 +15354,17 @@ float allyLawCentroidDist2D(float x, float y) {
     return std::sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
 }
 void allySpawnStage(const KeroVec3& pp) {
-    if (g_allyStage >= 3 || !g_api) return;
+    if (g_allyStage >= g_allyStageTotal || g_allyStage >= kAllyStageArray || !g_api) return;
     const int want = g_allyStages[g_allyStage++];
     if (want <= 0) return;
     // 0.5.13 review M2: shared room formula (cap minus owned/pending/cleanup/reserves), also minus ally peds
     // already asked of in-flight jobs. Spawn what fits; a shortfall is accumulated for the summary.
-    const int hostCap = std::min(g_maxTotal > 0 ? g_maxTotal : worldPedLimit(), worldPedLimit());
+    // 0.5.13 large calls: during a war the cap is the war's effective cap (min of Max total and the host limit) so
+    // allies and the war together never sit above it; standalone it is the current Max total / host limit.
+    const int limit = worldPedLimit();
+    const int baseCap = (g_warActive && g_effectiveCap > 0) ? g_effectiveCap
+                        : (g_maxTotal > 0 ? g_maxTotal : limit);
+    const int hostCap = std::min(baseCap, limit);
     const int room = spawnRoom(hostCap);  // review 10: includes g_allyInFlight in the shared formula
     const int cnt = std::min(want, std::max(0, room));
     if (cnt < want) {
@@ -15312,6 +15373,12 @@ void allySpawnStage(const KeroVec3& pp) {
             g_allyRoomWarned = true;
             logf(KEROSENE_LOG_WARNING, "ally: stage wants %d, room only %d (owned %d, cap %d); spawning %d, %d short",
                  want, std::max(0, room), ownedPedCount(), hostCap, cnt, want - cnt);
+            // 0.5.13 large calls: tell the player once per encounter that the ped cap / reserves leave less room.
+            char msg[192];
+            std::snprintf(msg, sizeof msg,
+                          "Ped War: room for only %d of %d allies this stage (ped cap %d); spawning what fits.", cnt,
+                          want, hostCap);
+            note(msg);
         }
         if (cnt <= 0) return;
     }
@@ -15447,6 +15514,7 @@ void allySpawnStage(const KeroVec3& pp) {
     c->ss.holdout = 0;
     c->ss.holdoutPct = 0;
     c->ss.allyGen = g_allyGen.load();  // review 6: early side allowed on the worker when no war is cancel-flagged
+    c->ss.allyCompact = g_allyPlanned > kAllyVerboseMax;  // 0.5.13 large calls: trimmed breadcrumbs
     c->ss.playerPos = pp;  // UI-side player snapshot for the ally spawn breadcrumb height difference
     c->count = cnt;
     g_allyInFlight.fetch_add(cnt);
@@ -15506,6 +15574,8 @@ void endAllyAssist(const char* why, bool cooldown) {
     g_allyTargets.clear();
     g_activeScan.reset();
     g_allyStage = 0;
+    g_allyStageTotal = 0;
+    g_allyRetryStagesLeft = 0;
     g_allyOfferHold = 0.0;
     g_allyOfferOkAt = 0.0;
     if (cooldown) g_allyCooldownUntil = g_allyNow + kAllyCooldownS;
@@ -15541,7 +15611,8 @@ void allyDrainSpawnResults(bool adopt) {
     for (AllySpawnResult& r : got) {
         const int fif = g_allyInFlight.fetch_sub(r.asked);
         if (fif < r.asked) g_allyInFlight.store(0);
-        if (r.asked > int(r.fs.size())) g_allyShort += r.asked - int(r.fs.size());  // host LIMIT / failed spawns
+        const int missing = r.asked - int(r.fs.size());
+        if (missing > 0) g_allyShort += missing;  // host LIMIT / failed spawns / no-safe cut
         const bool live = adopt && g_allyActive && r.gen == g_allyGen.load();
         if (!live) {
             std::vector<KeroHandle> hs;
@@ -15570,10 +15641,38 @@ void allyDrainSpawnResults(bool adopt) {
                 logLine(KEROSENE_LOG_WARNING,
                         "ally: no safe spawn point for the remaining allies; keeping those already spawned");
             }
+            // 0.5.13 large calls: a partial NOT_FOUND must not silently drop the rest of a large call. Keep the
+            // allies already spawned and queue the missing peds of this stage as bounded retry stages (groups of at
+            // most kAllyStageMaxGroup, fired at the normal stage gap). Their shortfall leaves `short` now; the retry
+            // result adds back only what still fails, so nothing is counted twice. g_allyStageTotal never grows past
+            // kAllyStageArray and at most kAllyRetryStages retry stages are ever appended per encounter.
+            if (missing > 0) {
+                int todo = missing;
+                int queued = 0;
+                while (todo > 0 && g_allyRetryStagesLeft > 0 && g_allyStageTotal < kAllyStageArray) {
+                    const int grp = std::min(todo, kAllyStageMaxGroup);
+                    g_allyStages[g_allyStageTotal++] = grp;
+                    --g_allyRetryStagesLeft;
+                    todo -= grp;
+                    ++queued;
+                    g_allyShort = std::max(0, g_allyShort - grp);
+                }
+                if (queued > 0)
+                    logf(KEROSENE_LOG_INFO,
+                         "ally: partial no-safe at stage %d (asked %d, spawned %d, missing %d): retrying %d in %d later stage(s), %d left short",
+                         g_allyStage, r.asked, int(r.fs.size()), missing, missing - todo, queued, todo);
+                else
+                    logf(KEROSENE_LOG_INFO,
+                         "ally: partial no-safe at stage %d (asked %d, spawned %d, missing %d): retry stages used up, %d short",
+                         g_allyStage, r.asked, int(r.fs.size()), missing, todo);
+            }
         }
     }
 }
 void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid, float acx, float acy, float ar) {
+    const bool compact = g_allyPlanned > kAllyVerboseMax;  // 0.5.13 large calls: one summary line per batch
+    int adopted = 0, configured = 0, gunArmed = 0, melee = 0, unarmed = 0, idxFirst = -1, idxLast = -1;
+    KeroVec3 firstPos{};
     for (Fighter& nf : got) {
         if (!handleValid(nf.h)) continue;
         nf.allyAssist = true;
@@ -15603,11 +15702,37 @@ void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid, float acx, f
         if (g_allyFinite && !g_warFiniteAmmo && hasAmmoGet() && hasAmmoSet()) {
             if (applyFiniteAmmo(f.h, ammoBudget(), 0) == KEROSENE_OK) f.ammoFinite = true;
         }
-        logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: adopted at %.1f %.1f %.1f, configured %d",
-             g_allyGen.load(), f.allyIdx, double(f.pos.x), double(f.pos.y), double(f.pos.z), int(f.configured));
+        if (!compact)
+            logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: adopted at %.1f %.1f %.1f, configured %d",
+                 g_allyGen.load(), f.allyIdx, double(f.pos.x), double(f.pos.y), double(f.pos.z), int(f.configured));
         ++g_allySpawned;
+        ++adopted;
+        if (f.configured) ++configured;
+        if (f.meleeFallback) ++melee;
+        if (f.unarmed) ++unarmed;
+        if (f.gunHash != 0) ++gunArmed;
+        if (idxFirst < 0) { idxFirst = f.allyIdx; firstPos = f.pos; }
+        idxLast = f.allyIdx;
     }
+    if (compact && adopted > 0)
+        logf(KEROSENE_LOG_INFO,
+             "ally spawn: gen %u: adopted %d (idx %d-%d) at %.1f %.1f %.1f, configured %d/%d, gun %d, melee %d, unarmed %d",
+             g_allyGen.load(), adopted, idxFirst, idxLast, double(firstPos.x), double(firstPos.y), double(firstPos.z),
+             configured, adopted, gunArmed, melee, unarmed);
     allyRetargetAll();
+}
+void allyStagesText(char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    size_t n = 0;
+    int shown = 0;
+    for (int i = 0; i < g_allyStageTotal && i < kAllyStageArray; ++i) {
+        if (g_allyStages[i] <= 0) continue;
+        const int w = std::snprintf(out + n, cap - n, "%s%d", shown ? "+" : "", g_allyStages[i]);
+        if (w <= 0 || size_t(w) >= cap - n) break;
+        n += size_t(w);
+        ++shown;
+    }
 }
 void startAllyAssist(const char* how) {
     if (!g_api || !g_live) return;
@@ -15641,9 +15766,19 @@ void startAllyAssist(const char* how) {
     g_allyFinite = hasAmmoSet() && hasAmmoGet() && (g_warFiniteAmmo || (g_finiteAmmo != 0));
     g_allyBudgetIdx = g_warFiniteAmmo ? g_warAmmoBudgetIdx : clampInt(g_ammoBudgetIdx, 0, 3);
     g_allyPlanned = allySelectedCount();
-    if (g_allyPlanned <= 3) { g_allyStages[0] = 1; g_allyStages[1] = 1; g_allyStages[2] = 1; }
-    else if (g_allyPlanned <= 5) { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 1; }
-    else { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 3; }
+    // 0.5.13 large calls: stage table per option (see kAllyStagePlans). Retry stages for a partial NOT_FOUND are
+    // appended to the same array later, bounded by kAllyRetryStages and kAllyStageArray.
+    {
+        const AllyStagePlan& plan = kAllyStagePlans[clampInt(g_allyCountIdx, 0, kAllyCountOptionCount - 1)];
+        int stageTotal = 0;
+        for (int i = 0; i < kAllyStageArray; ++i) g_allyStages[i] = 0;
+        for (int i = 0; i < plan.stages && i < kAllyMaxStages; ++i) {
+            g_allyStages[i] = plan.sizes[i];
+            if (plan.sizes[i] > 0) ++stageTotal;
+        }
+        g_allyStageTotal = stageTotal;
+        g_allyRetryStagesLeft = kAllyRetryStages;
+    }
     ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
     g_allyNoSafeNoted = false;
@@ -15674,10 +15809,12 @@ void startAllyAssist(const char* how) {
     applyAllyRelations();
     allyScanLaw(pp, g_allyTargets);
     g_allyLawSeen = std::max(g_allyLawSeen, int(g_allyTargets.size()));
+    char stages[64];
+    allyStagesText(stages, sizeof stages);
     logf(KEROSENE_LOG_INFO,
-         "ally assist: called (%s): faction plan %d, up to %d allies (%d+%d+%d stages), %d law peds within %.0f m, finite %s (budget %d)",
-         how ? how : "call", g_allyPlanIdx, g_allyPlanned, g_allyStages[0], g_allyStages[1], g_allyStages[2],
-         int(g_allyTargets.size()), double(kAllyAssistRadius), (g_allyFinite && hasAmmoSet()) ? "on" : "off",
+         "ally assist: called (%s): faction plan %d, up to %d allies (stages %s, every %.1f s), %d law peds within %.0f m, finite %s (budget %d)",
+         how ? how : "call", g_allyPlanIdx, g_allyPlanned, stages, kAllyStageGapS, int(g_allyTargets.size()),
+         double(kAllyAssistRadius), (g_allyFinite && hasAmmoSet()) ? "on" : "off",
          (g_allyFinite && hasAmmoSet()) ? ammoBudget() : 0);
     allySpawnStage(pp);  // first stage immediately
 }
@@ -15767,9 +15904,9 @@ void allyAssistPass(double dt, IdleTickMs* ms) {
     if (g_truceActive) { endAllyAssist("police truce started"); return; }
     if (g_warActive && g_warWantedBackup && g_backupEpisode) { endAllyAssist("wanted backup started"); return; }
     // Staged spawn.
-    if (g_allyStage < 3) {
+    if (g_allyStage < g_allyStageTotal) {
         g_allyStageTimer += dt;
-        if (g_allyStageTimer >= 1.5) {
+        if (g_allyStageTimer >= kAllyStageGapS) {
             g_allyStageTimer = 0.0;
             allySpawnStage(pp);
         }
@@ -15798,7 +15935,7 @@ void allyAssistPass(double dt, IdleTickMs* ms) {
         if (!(g_manhunt && g_allyActive)) allyRetargetAll();  // 0.5.13 manhunt: hunters are ordered by manhuntPass
     }
     // 0.5.13 review 4: every stage done, nothing in flight and no living ally -> end (clear note if none spawned).
-    if (g_allyStage >= 3 && g_allyInFlight.load() <= 0 && allyAliveCount() == 0) {
+    if (g_allyStage >= g_allyStageTotal && g_allyInFlight.load() <= 0 && allyAliveCount() == 0) {
         if (g_allySpawned <= 0) {
             logLine(KEROSENE_LOG_WARNING, "ally assist: no allies could be spawned (room or spawn failure); ending.");
             note("Ped War: no room or the spawn failed - no allies came.");
@@ -15824,7 +15961,7 @@ void KEROSENE_CALL onAllyEnable(void*, int32_t value) {
 }
 void KEROSENE_CALL onAllyHeatCircle(void*, int32_t value) { g_allyHeatCircle = value ? 1 : 0; }
 void KEROSENE_CALL onAllyAutoOffer(void*, int32_t value) { g_allyAutoOffer = value ? 1 : 0; }
-void KEROSENE_CALL onAllyCount(void*, int32_t value) { g_allyCountIdx = clampInt(value, 0, 2); }
+void KEROSENE_CALL onAllyCount(void*, int32_t value) { g_allyCountIdx = clampInt(value, 0, kAllyCountOptionCount - 1); }
 void KEROSENE_CALL onAllyHotkey(void*, KeroHotkey hotkey, uint32_t event) {
     if (hotkey != g_allyHotkey || event != KEROSENE_HOTKEY_DOWN) return;
     if (!g_allyAssistEnabled) return;
@@ -16980,8 +17117,10 @@ void buildMenus() {
                                    "backup, moving war or cooldown.",
                                    g_allyAutoOffer, onAllyAutoOffer, nullptr));
         saveItem(g_api->add_list(ctx, g_allyMenu, "Ally number",
-                                 "How many locals one call spawns (spawn what fits the ped cap and reserves).",
-                                 kAllyCountNames, 3, g_allyCountIdx, onAllyCount, nullptr));
+                                 "How many locals one call spawns: 3, 5, 7, 10, 15 or 20 in small groups (up to 3) "
+                                 "1.5 s apart. Shares the ped cap and war reserves with a war: when there is less "
+                                 "room, only what fits spawns and a note says so. Large calls are unverified in game.",
+                                 kAllyCountNames, 6, g_allyCountIdx, onAllyCount, nullptr));
         saveItem(g_api->add_toggle(ctx, g_allyMenu, "Keep allies in the search circle",
                                    "While you are inside a police search area, spawn allies near you inside it when "
                                    "possible. Some may still land outside it, and they may leave while fighting. "
@@ -17204,6 +17343,8 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_wantedBackup = g_wantedBackup ? 1 : 0;
     g_backupRadiusIdx = clampInt(g_backupRadiusIdx, 0, 2);
     g_bustersIdx = clampInt(g_bustersIdx, 0, 2);
+    // 0.5.13 large calls: old saved indices 0-2 (3/5/7 allies) keep their meaning; 3-5 are 10/15/20.
+    g_allyCountIdx = clampInt(g_allyCountIdx, 0, kAllyCountOptionCount - 1);
     g_rndState = unsigned(std::time(nullptr)) | 1u;
 
     void* ctx = api->context;
