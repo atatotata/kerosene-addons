@@ -393,22 +393,31 @@ FactionPlan g_animalPlan;
 const KeroseneApiV1* g_api = nullptr;
 // ---- 0.5.13-dev perf spread: shared per-tick ped_info budget ---------------------------------------------
 // Every spread pass (fighter polling, truce scan, wanted adoption scan, recruit scan, aircraft crew reads,
-// aircraft driver watch) draws from ONE budget of host ped_info calls per UI tick, in the priority order
-// below. Each pass has a per-tick cap no larger than its steady demand, and the caps of the always-on spread
-// passes add up to at most kPedInfoBudgetPerTick, so no pass can starve another:
-//   P0 poll (6/tick) + aircraft driver watch (2/tick)                   =  8
-//   P1 truce scan/keep/adopt (6/tick)                                   = 14 (truce armed; scanning or active)
-//   P1 wanted adoption scan (5/tick)                                    = 19 (both P1 jobs can run while no truce is active)
-//   P2 recruit scan (2/tick)                                            = 21
-//   P3 aircraft crew reads (1/tick)                                     = 22
-//   reserved total 22 <= 24; P4 gang accuracy boost only takes what is left over (one-time pass, finite work).
-// 24/tick at 30 ticks/s is 720 ped_info/s of sustained capacity against a worst-case steady demand of about
-// 480/s: 68 priority fighters at 2/s = 136, up to 68 idle fighters at 0.5/s = 34, truce scan 128 + up to 24
-// truce cops checked at 1/s = 152, wanted scan up to 128 at 1/s = 128, recruit 64 per 2 s = 32, aircraft
-// 2*(4 crew + 1 watch) = 10. At the stated caps every pass finishes in bounded ticks: poll 68 fighters at
-// 0.5 s intervals with 6/tick = 12 ticks (0.4 s at 30 ticks/s) per cycle, truce 128+24 at <=6/tick = 26 ticks
-// (<1 s), wanted 128 at 5/tick = 26 ticks (<1 s), recruit 64 at 2/tick = 32 ticks (~1.1 s < 2 s), aircraft
-// 4/s per aircraft, watch <=2/tick (at most 2 aircraft).
+// aircraft driver watch, retarget hold reads) draws from ONE budget of host ped_info calls per UI tick, in
+// the priority order below. Each pass has a per-tick cap; the fixed caps add up to 22 of the 24, leaving 2:
+//   poll 6 + aircraft driver watch 2                     =  8  (P0, every war tick)
+//   truce scan/check/adopt 6                             = 14  (P1, while a truce scan/check/adopt job runs)
+//   wanted adoption scan 5                               = 19  (P1, while a wanted job runs; no truce active)
+//   recruit scan 2                                       = 21  (P2, while a recruit job runs)
+//   aircraft crew reads 1 (shared across aircraft)       = 22  (P3)
+//   retarget hold position reads + gang accuracy boost   = up to 2 left (P4; one-time/rare work)
+// The gang accuracy boost takes only what is left; a retarget hold with no budget left is deferred to the next
+// tick of its pass. NOT every UI-fiber ped_info call is on this budget (see "unbudgeted" below).
+// 24/tick at 30 ticks/s is 720 ped_info/s of capacity against a steady demand of about 500/s: 68 priority
+// fighters at 2/s = 136, up to 68 idle fighters at 0.5/s = 34, truce scan 128 + up to 8 truce cops checked at
+// 1/s = 136, wanted scan up to 128 at 1/s = 128, recruit 64 per 2 s = 32, aircraft 2*(4 crew + 1 watch) = 10.
+// At the stated caps every budgeted pass finishes in bounded ticks: poll 68 fighters at 0.5 s intervals with
+// 6/tick = 12 ticks (0.4 s at 30 ticks/s) per cycle, truce 128 at 6/tick = 22 ticks (<1 s), wanted 128 at
+// 5/tick = 26 ticks (<1 s), recruit 64 at 2/tick = 32 ticks (~1.1 s < 2 s), aircraft crew 4/s per aircraft
+// round robin (one seat every 0.75 s), watch 2/tick (at most 2 aircraft). Scans use handle-only peds_near
+// lists (nearHandles) and read fresh info from the budget; only findPlayer's old fallback nearSnapshot (up
+// to 16 handles) still reads ped_info directly.
+// UI-fiber ped_info calls that do NOT draw from this budget: Manhunt (huntTargetPos/huntTargetHealth/
+// manhuntOne), the player read fallback in findPlayer (nearSnapshot 16 handles), car drain/convert/watch/
+// update, aircraft drain/rappel/seat-gun alive check, transport crew convert/update, moving-skirmish
+// convert/update, anti-air gunner drop, the stopWar summary, and the ally scan/offer probe (existing
+// kAllyScanInfoPerTick = 6/tick). Those keep their own budgets or are single/rare calls; this budget bounds
+// only the spread passes above and the war tick's regular work. Worker-fiber calls are not UI ticks.
 constexpr int kPedInfoBudgetPerTick = 24;
 constexpr int kPollBudgetPerTick = 6;
 constexpr int kTruceBudgetPerTick = 6;
@@ -436,6 +445,18 @@ inline bool pedInfoBudgetTake() {
 inline void pedInfoBudgetReset() {
     g_pedInfoBudgetLeft = kPedInfoBudgetPerTick;
     g_pedInfoTickCalls = 0;
+}
+// 0.5.13-dev perf spread: UI-tick clock for polling schedules. g_elapsed only advances inside tickWar and
+// restarts at 0 on war start, so it cannot order polls outside a war (idle ally assist) or across wars;
+// g_uiNow advances by dt on every UI tick in the outer tick lambda.
+double g_uiNow = 0.0;
+// Ambience follows: when the zone centre drifts slowly (Follow mode, a car) a stepped scan keeps its own
+// snapshot centre and continues; it is abandoned only when the live centre jumps beyond this distance from
+// the scan centre (at least 80 m or 3/4 of the scan radius), where the old disc no longer overlaps the peds
+// nearest to the new centre. Freshness at the new centre comes from the next scan.
+inline float scanDriftLimit(float radius) {
+    const float q = radius * 0.75f;
+    return q > 80.f ? q : 80.f;
 }
 bool g_world = false;
 std::atomic<bool> g_live{false};
@@ -6009,7 +6030,7 @@ void configureStep(int maxCount) {
                 break;
             }
         }
-        if (!found || found->configured || !found->alive) continue;
+        if (!found || found->configured || !found->alive) continue;  // retargetStep may have configured him already
         configureFighter(*found);
         --maxCount;
     }
@@ -10538,7 +10559,9 @@ struct RecruitJob {
 RecruitJob g_recruitJob;
 
 // Retarget pass: preamble runs once at start, then kRetargetOrdersPerTick fighters per tick from a handle
-// snapshot; fighters that are not configured yet are deferred and retried once configured.
+// snapshot; a hold order whose ped_info read finds the shared budget empty is kept in deferred and retried on
+// the next tick. A fighter retargetStep reaches before configureStep is configured here directly
+// (configureFighter sets configured = true, so configureStep then skips its queued handle).
 struct RetargetJob {
     bool active = false;
     unsigned epoch = 0;
@@ -10550,8 +10573,19 @@ struct RetargetJob {
 };
 RetargetJob g_retargetJob;
 
+// Abandon a truce job once. A start that already adopted cops (starting == true, truce not active yet) hands
+// them back here: nothing else owns them until truceBeginAfterAdopt flips the truce on, so without this they
+// would stay adopted truce cops with no truce. An active-truce job never releases here (endTruce/stopTruce
+// and stopWar release their own). Called from truceJobStep (invalid job) and resetSpreadJobs (war stop/start,
+// shutdown, which run before stopTruce/cleanup release the rest).
+void truceJobDrop(TruceJob& j) {
+    if (j.phase != TR_IDLE && j.starting && j.adopted > 0)
+        releaseAllTrucePolice("truce start abandoned", true);
+    j = TruceJob();
+}
+
 void resetSpreadJobs() {
-    g_truceJob = TruceJob();
+    truceJobDrop(g_truceJob);
     g_wantedJob = WantedJob();
     g_recruitJob = RecruitJob();
     g_retargetJob = RetargetJob();
@@ -11505,10 +11539,11 @@ void refreshStartLabel() {
 }
 
 // ---- 0.5.12 shared nearby snapshot -------------------------------------------------------------------------
-// trucePass (1 Hz, zone), wantedPass/adoptWantedPolice (1 Hz, player), recruitPass (2 s, zone) and findPlayer
-// (3 m, player) all used their own peds_near scan (and then their own ped_info per handle) in the same UI tick.
-// One snapshot per tick now holds the widest requested disc: one peds_near call plus one ped_info per returned
-// handle, and each feature filters the cached info by its own radius/filter/cap locally. The native call keeps
+// 0.5.13-dev perf spread: now only findPlayer's fallback uses the snapshot (16 handles, 3 m); the stepped
+// scans (truce, wanted backup, recruit) take handle-only peds_near lists via nearHandles and read ped_info
+// from the shared budget. One snapshot per tick holds the widest requested disc: one peds_near call plus one
+// ped_info per returned handle, and each caller filters the cached info by its own radius/filter/cap locally.
+// The native call keeps
 // the exact peds_near semantics (caller cap; results nearest to the scan centre first), and a caller with a
 // smaller radius/cap takes the first `cap` entries of the cached list inside its radius, which is the same
 // list a direct call would have returned when the centre matches. A snapshot around another centre is only
@@ -11533,8 +11568,20 @@ NearSnapshot g_nearSnap;
 // Start of a UI tick: drop the previous tick's snapshot so the next scan is fresh.
 void beginNearCycle() { g_nearSnap.valid = false; }
 
+// 0.5.13-dev perf spread: handle-only peds_near list for the stepped scans (wanted backup, recruit, truce
+// fallback on hosts without peds_near_wide). No ped_info is called here: the job reads each handle when its
+// budgeted turn comes, so starting a scan is one native query and never a burst. Returns the handle count.
+int nearHandles(const KeroVec3& centre, float radius, int cap, KeroHandle* out, int maxOut) {
+    if (!g_api || !out || maxOut <= 0) return 0;
+    cap = clampInt(cap, 0, maxOut);
+    if (cap <= 0) return 0;
+    const uint32_t n = g_api->peds_near(g_api->context, centre, radius, out, uint32_t(cap));
+    return clampInt(int(n), 0, cap);
+}
+
 // Returns the cycle's snapshot for (centre, radius, cap), taking a fresh native scan when the cached one does not
-// cover the request.
+// cover the request. Only findPlayer's old fallback (16 handles, 3 m) still uses this snapshot; it reads
+// ped_info for the returned handles (unbudgeted, up to 16, only on hosts without player_ped).
 const NearSnapshot* nearSnapshot(const KeroVec3& centre, float radius, int cap) {
     cap = clampInt(cap, 0, kNearSnapMax);
     if (g_nearSnap.valid) {
@@ -11691,9 +11738,13 @@ void retargetStep() {
             const bool playerHold = f.orderedPlayer && !f.inVehicle && !f.animal && !f.aaRole && !f.truceCop &&
                                     !f.wantedCop && !ammoWalkingBack(f) && handleValid(f.h);
             if (truceHold || playerHold) {
-                // 0.5.13-dev perf spread: the fresh position read is one ped_info; it draws from the shared budget
-                // too, and with no budget left this fighter's hold is retried on the next tick of this pass.
-                if (!pedInfoBudgetTake()) continue;
+                // 0.5.13-dev perf spread: the fresh position read is one ped_info and draws from the shared budget
+                // too. With no budget left the hold is put in deferred and retried on the next tick of this pass
+                // (bounded: every handle is processed at most once per tick and deferred retries come first).
+                if (!pedInfoBudgetTake()) {
+                    j.deferred.push_back(h);
+                    continue;
+                }
                 // 0.5.13 ABI 1.15: when the role change or the wanted alliance made the player invalid, clear the
                 // old fight task before the hold order (on-foot friendly fighters only; never a busy one).
                 if (playerHold && !f.inVehicle) clearFighterTasks(f, g_havePlayer);
@@ -11739,6 +11790,15 @@ void retargetStep() {
         g_api->ped_fight(g_api->context, f.h, target);
     }
     if (j.cursor >= j.handles.size()) {
+        if (!j.deferred.empty()) {
+            // Holds that found no ped_info budget this pass: retry them from the front on the next tick instead of
+            // finishing; the pass still ends when the deferred list is empty (each entry either spends budget or
+            // is skipped as gone/dead/non-hold next time).
+            j.handles.swap(j.deferred);
+            j.cursor = 0;
+            j.deferred.clear();
+            return;
+        }
         // 0.5.12: rate-limited field diagnostic showing the no-gun fighters are being ordered to fight.
         if (j.noGunOrders > 0 && ammoWarnDue(AMMO_WARN_FIGHTS))
             logf(KEROSENE_LOG_INFO,
@@ -12270,7 +12330,7 @@ void pollFighter(Fighter& f) {
     KeroPedInfoV1 info{};
     info.size = sizeof info;
     const int32_t rc = hostPedInfo(f.h, &info);
-    f.lastPolled = g_elapsed;
+    f.lastPolled = g_uiNow;  // UI clock: advances outside wars too (ally assist) and never resets
     if (rc == KEROSENE_BAD_HANDLE) {
         // Kerosene 0.12 @ 630b9e2: api_ped_info returns BAD_HANDLE only when entity::exists(p) is false or the
         // handle is not a ped. A dead-but-existing ped still returns KEROSENE_OK with info.alive == 0 (its
@@ -12335,20 +12395,23 @@ void pollFighter(Fighter& f) {
 }
 
 // 0.5.13-dev perf spread: pollStep() runs on EVERY tick and spends at most kPollBudgetPerTick ped_info reads
-// from the shared per-tick budget. A fighter is due when g_elapsed - lastPolled reaches the interval for its
+// from the shared per-tick budget. A fighter is due when g_uiNow - lastPolled reaches the interval for its
 // class: priority fighters (pollPriority: in combat, pursuing, cops/animals, recently hit, player opponents in
 // range) every kPollPriorityInterval = 0.5 s (today's poll cadence), idle/far ones every kPollIdleInterval =
-// kPollIdleStride * 0.5 s = 2 s (today's 1-in-4 per 0.5 s poll rate). Among due fighters the priority class wins
-// first, then the oldest lastPolled, so no fighter is skipped or starved by an erase, an append or another
-// fighter's polling: state is read from g_fighters itself (no stored indices) and a handle read this tick is
-// stamped with g_elapsed so it cannot be counted twice. A priority fighter is detected dead/damaged up to
-// ceil(N_priority / kPollBudgetPerTick) ticks after it became due (about 0.38 s at 68 priority fighters and 30
-// ticks/s, 0.19 s at 60); idle fighters keep the old ~2 s plus the same queueing. There is no "poll finished"
-// gate anywhere in this file: death/win checks, relocation and stalemate read the same alive/pos fields and
-// simply see a death up to that much later. despawnCorpses() is still called on the old 0.5 s cadence.
+// kPollIdleStride * 0.5 s = 2 s (today's 1-in-4 per 0.5 s poll rate). g_uiNow advances on every UI tick,
+// war or not (idle ally assist uses the same poll), and is not reset by startWar. Among due fighters the
+// priority class wins first, then the oldest lastPolled, so no fighter is skipped or starved by an erase, an
+// append or another fighter's polling: state is read from g_fighters itself (no stored indices) and a handle
+// read this tick is stamped with g_uiNow so it cannot be counted twice. A priority fighter is detected
+// dead/damaged up to ceil(N_priority / kPollBudgetPerTick) ticks after it became due (about 0.38 s at 68
+// priority fighters and 30 ticks/s, 0.19 s at 60); idle fighters keep the old ~2 s plus the same queueing.
+// There is no "poll finished" gate anywhere in this file: death/win checks, relocation and stalemate read the
+// same alive/pos fields and simply see a death up to that much later. despawnCorpses() is still called on the
+// old 0.5 s cadence.
 void pollStep() {
     KeroVec3 playerPos{};
     const bool havePlayerPos = g_api->player_pos(g_api->context, &playerPos) == KEROSENE_OK;
+    const double now = g_uiNow;
     int budget = kPollBudgetPerTick;
     while (budget > 0 && g_pedInfoBudgetLeft > 0) {
         size_t best = g_fighters.size();
@@ -12357,9 +12420,9 @@ void pollStep() {
         for (size_t i = 0; i < g_fighters.size(); ++i) {
             const Fighter& f = g_fighters[i];
             if (!f.alive || f.despawned) continue;  // never call ped_info on a ped we already know is dead
-            if (f.lastPolled >= g_elapsed) continue;  // already read this tick
+            if (f.lastPolled >= now) continue;  // already read this tick
             const bool prio = pollPriority(f, playerPos, havePlayerPos);
-            const double age = g_elapsed - f.lastPolled;
+            const double age = now - f.lastPolled;
             if (age < (prio ? kPollPriorityInterval : kPollIdleInterval)) continue;
             if (best == g_fighters.size() || (prio && !bestPrio) || (prio == bestPrio && age > bestAge)) {
                 best = i;
@@ -13444,8 +13507,10 @@ void truceAdoptStep(TruceJob& j, int& budget) {
             j.phase = TR_FINISH;
             return;
         }
+        // truceCopLimit() - trucePoliceAlive() already counts the cops adopted earlier in this job (they are in
+        // g_fighters at once), so stop only when no room is left.
         const int room = truceCopLimit() - trucePoliceAlive();
-        if (j.adopted >= room) {
+        if (room <= 0) {
             j.phase = TR_FINISH;
             return;
         }
@@ -13461,6 +13526,9 @@ void truceAdoptStep(TruceJob& j, int& budget) {
         info.size = sizeof info;
         if (hostPedInfo(h, &info) != KEROSENE_OK || info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        // A follow-mode zone may have moved since the scan centre was taken: adopt only a cop still inside the
+        // truce area around the CURRENT zone centre.
+        if (dist3(info.pos, g_zoneCentre) > j.area) continue;
         // 0.5.9: law peds riding in a vehicle are adopted too; ped_adopt may refuse (counted as failed below).
         const int32_t rc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
         if (rc == KEROSENE_LIMIT) {
@@ -13665,16 +13733,9 @@ void startTruceScan() {
             logLine(KEROSENE_LOG_INFO,
                     "truce: this Kerosene has no peds_near_wide; the truce area is limited to the player's own nearby list (keep Truce area small)");
         }
-        // Fallback: peds_near once (shared snapshot handles, no ped_info burst); each handle is re-read by the
-        // scan step below. The far-filter uses the snapshot's cached position only, exactly as before.
-        const NearSnapshot* snap = nearSnapshot(j.centre, j.area, kTruceScanCap);
-        const bool wider = snap->radius > j.area + 0.01f;
-        for (int i = 0; i < snap->count && j.scanCount < kTruceScanCap; ++i) {
-            const NearSnapEntry& e = snap->entries[i];
-            // No position to prove an info-failed ped is outside the truce area: keep it (the scan step skips it).
-            if (wider && e.infoOk && dist3(e.info.pos, j.centre) > j.area) continue;
-            j.scanList[j.scanCount++] = e.h;
-        }
+        // Fallback: one handle-only peds_near list (no ped_info burst); the scan step reads and filters each
+        // handle from the shared budget. peds_near already limits to the radius, so no snapshot wider filter.
+        j.scanCount = nearHandles(j.centre, j.area, kTruceScanCap, j.scanList, kTruceScanCap);
     }
     j.phase = TR_SCAN;
 }
@@ -13682,14 +13743,16 @@ void startTruceScan() {
 void truceJobStep() {
     TruceJob& j = g_truceJob;
     if (j.phase == TR_IDLE) return;
+    // Follow mode moves g_zoneCentre every 0.5 s: the scan keeps its own centre and continues through ordinary
+    // movement; only a jump beyond scanDriftLimit (80 m or 3/4 of the scan radius) abandons it.
     const bool valid = g_warActive && g_warPoliceTruce && g_api && hasAdopt() && j.epoch == unsigned(g_warEpoch) &&
                        j.activeAtStart == g_truceActive && j.havePlayer == g_havePlayer &&
                        (!j.havePlayer || sameHandle(j.player, g_player)) && j.need == g_warTruceNeed &&
-                       j.area == truceAreaRadius() && fabsf(j.centre.x - g_zoneCentre.x) < 0.01f &&
-                       fabsf(j.centre.y - g_zoneCentre.y) < 0.01f && fabsf(j.centre.z - g_zoneCentre.z) < 0.01f;
+                       j.area == truceAreaRadius() && dist3(j.centre, g_zoneCentre) <= scanDriftLimit(j.area);
     if (!valid) {
-        // War stopped, truce ended/started underneath the scan, setting or player changed: abandon cleanly.
-        j = TruceJob();
+        // War stopped, truce ended/started underneath the scan, setting or player changed: abandon cleanly
+        // (a part-way truce start hands its adopted cops back).
+        truceJobDrop(j);
         return;
     }
     int budget = kTruceBudgetPerTick;
@@ -13806,7 +13869,8 @@ void truceJobStep() {
             fi.size = sizeof fi;
             const int32_t irc = hostPedInfo(h, &fi);
             if (irc == KEROSENE_OK && fi.alive == 1) {
-                const float d = dist3(fi.pos, j.centre);
+                // Re-check the release edge against the current zone centre (Follow mode may have moved it).
+                const float d = dist3(fi.pos, g_zoneCentre);
                 if (d <= j.area + kTruceAreaReleaseMargin) {
                     fp->zoneMiss = 0;
                     continue;
@@ -13863,7 +13927,9 @@ void truceJobStep() {
         } else if (j.activeAtStart) {
             // Active truce: newcomers were adopted as extra truce police while the ped cap allows. Only living
             // truce police keep the truce going (see the end rule above); the rule only runs on a complete scan.
-            const double since = g_elapsed - g_truceLastRuleAt;
+            // 0.5.13-dev perf spread: add at most one nominal scan period per completed scan, so a first scan
+            // after abandoned scans can never cover the whole 3 s hysteresis in one step.
+            const double since = std::min(g_elapsed - g_truceLastRuleAt, 1.0);
             const int live = trucePoliceAlive();
             if (live == 0) {
                 g_truceNoPoliceSec += since;
@@ -14039,8 +14105,9 @@ void startWantedJob(const KeroVec3& at, int want) {
     j.at = at;
     j.radius = float(g_warBackupRadius);
     j.want = want;
-    const NearSnapshot* snap = nearSnapshot(at, j.radius, kBackupScanCap);
-    for (int i = 0; i < snap->count && j.scanCount < kBackupScanCap; ++i) j.list[j.scanCount++] = snap->entries[i].h;
+    // 0.5.13-dev perf spread: one handle-only peds_near query (no ped_info burst); each handle is re-validated
+    // and read fresh when its budgeted turn comes in wantedJobStep().
+    j.scanCount = nearHandles(at, j.radius, kBackupScanCap, j.list, kBackupScanCap);
 }
 
 void wantedJobStep() {
@@ -14056,6 +14123,24 @@ void wantedJobStep() {
     int budget = kWantedBudgetPerTick;
     while (budget > 0 && g_pedInfoBudgetLeft > 0 && j.active) {
         if (j.adopted >= j.want || j.cursor >= j.scanCount) {
+            wantedJobFinish();
+            return;
+        }
+        // Slots can fill while the scan runs: re-check the wanted-cop limit and the ped room (same formula as
+        // wantedPass: shared spawn room plus the wanted share of the reserve) before each adoption.
+        const int liveNow = wantedCopsAlive();
+        if (liveNow >= kBackupMaxCops) {
+            wantedJobFinish();
+            return;
+        }
+        const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+        int reserveTruce = 0, reserveWanted = 0;
+        reserveSplit(cap, reserveTruce, reserveWanted);
+        if (spawnRoom(cap) + reserveWanted <= 0) {
+            if (truceWarnDue(g_backupCapWarnAt))
+                logf(KEROSENE_LOG_INFO,
+                     "backup: no ped room for wanted cops (%d/%d owned, %d held for truce police), %d alive",
+                     ownedPedCount(), cap, reserveTruce, liveNow);
             wantedJobFinish();
             return;
         }
@@ -14534,12 +14619,14 @@ void backupOrderPass() {
 }
 
 // 0.5.13-dev perf spread: the recruit scan is a stepped job (g_recruitJob). recruitPass() keeps the old entry
-// guards and cadence (2 s timer) but only snapshots the handle list (shared nearby snapshot, kRecruitScanCap 64);
-// recruitJobStep() then reads at most kRecruitBudgetPerTick handles per tick from the shared budget and applies
-// the exact per-candidate rules in the old order (same tallies, logs, caps, holdout roll, reserve/room
-// accounting, adopt/side/loadout/config). A handle is re-validated and re-read when its turn comes. The job is
-// abandoned without decisions or tally logs on war stop, nearby radius/player change, a change of the recruit
-// setting, truce state, wanted backup activity or police truce flag; the next 2 s tick starts a fresh scan.
+// guards and cadence (2 s timer) but only takes a handle-only peds_near list (nearHandles, kRecruitScanCap 64,
+// no ped_info); recruitJobStep() then reads at most kRecruitBudgetPerTick handles per tick from the shared
+// budget and applies the exact per-candidate rules in the old order (same tallies, logs, caps, holdout roll,
+// reserve/room accounting, adopt/side/loadout/config). A handle is re-validated and re-read when its turn
+// comes, and its position is checked against the CURRENT zone centre. The job keeps its own centre and
+// continues through ordinary Follow-mode movement; it is abandoned on a jump beyond scanDriftLimit, and on
+// war stop, nearby radius/player change, a change of the recruit setting, truce state, wanted backup activity
+// or police truce flag; the next 2 s tick starts a fresh scan.
 void recruitPass() {
     if (!g_warActive || g_ambientRecruits <= 0 || !hasWorld(g_api)) return;
     if (g_recruitJob.active) return;
@@ -14568,9 +14655,8 @@ void recruitPass() {
     j.truceActive = g_truceActive;
     j.backupActive = backupAssistActive();
     j.policeTruce = g_warPoliceTruce;
-    // 0.5.12: shared nearby snapshot (zone centre, recruitRadius(), cap 64 preserved) handles only.
-    const NearSnapshot* snap = nearSnapshot(j.centre, j.radius, kRecruitScanCap);
-    for (int i = 0; i < snap->count && j.scanCount < kRecruitScanCap; ++i) j.list[j.scanCount++] = snap->entries[i].h;
+    // 0.5.12: cap 64 preserved; 0.5.13-dev perf spread: handle-only peds_near list (no ped_info here).
+    j.scanCount = nearHandles(j.centre, j.radius, kRecruitScanCap, j.list, kRecruitScanCap);
 }
 
 void recruitJobFinish() {
@@ -14604,10 +14690,10 @@ void recruitJobStep() {
     const bool valid = g_warActive && g_api && hasWorld(g_api) && g_ambientRecruits > 0 &&
                        j.epoch == unsigned(g_warEpoch) && j.havePlayer == g_havePlayer &&
                        (!j.havePlayer || sameHandle(j.player, g_player)) &&
-                       fabsf(j.centre.x - g_zoneCentre.x) < 0.01f && fabsf(j.centre.y - g_zoneCentre.y) < 0.01f &&
-                       fabsf(j.centre.z - g_zoneCentre.z) < 0.01f && j.radius == float(recruitRadius()) &&
-                       j.ambientSetting == g_ambientRecruits && j.truceActive == g_truceActive &&
-                       j.backupActive == backupAssistActive() && j.policeTruce == g_warPoliceTruce;
+                       dist3(j.centre, g_zoneCentre) <= scanDriftLimit(j.radius) &&
+                       j.radius == float(recruitRadius()) && j.ambientSetting == g_ambientRecruits &&
+                       j.truceActive == g_truceActive && j.backupActive == backupAssistActive() &&
+                       j.policeTruce == g_warPoliceTruce;
     if (!valid) {
         j = RecruitJob();
         return;
@@ -14647,7 +14733,8 @@ void recruitJobStep() {
             ++j.rInfo;
             continue;
         }
-        if (dist3(info.pos, j.centre) > j.radius) continue;  // old cached-info wider filter, now on the fresh read
+        // Re-check the candidate against the CURRENT zone centre (Follow mode may have moved since the scan).
+        if (dist3(info.pos, g_zoneCentre) > j.radius) continue;
         if (j.firstCategory < 0) {
             j.firstCategory = int(info.category);
             j.firstSide = info.side;
@@ -18046,7 +18133,8 @@ int32_t addonInit(const KeroseneApiV1* api) {
             }
             // 0.5.13 review H1: the ally-assist clock runs with no war active too, and the pass is called from
             // this outer tick regardless of the war state (no double call: tickWar no longer calls it).
-            if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
+            if (g_live) g_uiNow += dt;  // 0.5.13-dev perf spread: poll schedule clock, runs with or without a war
+if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
             if (g_live) g_huntNow += dt;  // 0.5.13 manhunt: one monotonic clock for all hunt timers (standalone + war)
             if (g_warActive && g_live) tickWar(dt);
             if (g_live) allyAssistPass(dt, &ms);
