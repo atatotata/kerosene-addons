@@ -1941,6 +1941,10 @@ bool hasCars() {
 bool hasGiveWeapon() { return g_api && KEROSENE_API_HAS(g_api, ped_give_weapon); }
 bool hasAmmoSet() { return g_api && KEROSENE_API_HAS(g_api, ped_ammo_set); }
 bool hasAmmoGet() { return g_api && KEROSENE_API_HAS(g_api, ped_ammo_get); }
+// 0.5.13 lane old-gun (ABI 1.19): the host's waited removal of one weapon hash (ped_remove_weapon_wait: the guarded
+// _REMOVE_PED_WEAPONS_OF_TYPE transaction, looped and read back until the hash is confirmed gone). Older hosts lack
+// the field; the upgrade then keeps the installed behaviour (old gun left in the inventory untracked).
+bool hasRemoveWeaponWait() { return g_api && KEROSENE_API_HAS(g_api, ped_remove_weapon_wait); }
 
 // ---- finite ammo helpers (0.5.5) -------------------------------------------------------------
 // 0.5.5 review (M2): the war snapshot is the only rule. startWar copies the live settings into
@@ -2307,6 +2311,39 @@ bool pickT4Weighted(uint32_t triedMask, bool allowLaunchers, T4Pick& out) {
     return false;
 }
 
+// 0.5.13 lane old-gun (ABI 1.19): the primary a tier-rise upgrade will try FIRST, picked without giving anything, so
+// the worker can decide about removing the old gun before the give: the game's class remove would otherwise also
+// take a new gun of the same carry class, so it must run before the give - and when the draw is the old gun itself
+// there is nothing to remove. giveWeaponsFor then tries exactly this hash as its first attempt (same weights, same
+// retry loop, still at most kT4GiveAttemptsMax gives). A null plan keeps the old behaviour.
+struct PrimaryPlan {
+    uint32_t hash = 0;
+    T4GunKind kind = T4K_ASSAULT_RIFLE;
+    int slot = -1;       // table slot for the failure memo (kT4Guns index / fallback, or kTierWeapons slot)
+    uint32_t triedBit = 0;  // kT4Guns tried mask bit for the T4 mix (0 for tiers 0-3)
+    int tier = 0;        // weapon tier of the pick: 4 for the T4 mix, else the kTierWeapons row
+};
+bool planPrimaryGive(int type, int tier, bool allowLaunchers, PrimaryPlan& out) {
+    out = PrimaryPlan();
+    if (tier >= 4) {
+        T4Pick p;
+        if (!pickT4Weighted(0u, allowLaunchers, p)) return false;
+        out.hash = p.hash;
+        out.kind = p.kind;
+        out.slot = p.slot;
+        out.triedBit = p.triedBit;
+        out.tier = 4;
+        return true;
+    }
+    const int pt = weaponTierFor(type, tier);
+    const int s = pickWeaponIndex(kTierWeapons[pt], kTierWeaponCount[pt]);
+    if (s < 0) return false;
+    out.hash = kTierWeapons[pt][s];
+    out.slot = s;
+    out.tier = pt;
+    return true;
+}
+
 // Returns the ped_ammo_set result when a finite budget was applied, else KEROSENE_OK (or KEROSENE_ERROR without
 // ped_give_weapon). Resupply uses the result to decide whether the attempt worked. 0.5.12: `gaveOut` (optional)
 // reports whether any ped_give_weapon give actually landed (false = everything failed and ped_arm_set ran).
@@ -2320,7 +2357,7 @@ bool pickT4Weighted(uint32_t triedMask, bool allowLaunchers, T4Pick& out) {
 // whether Finite Ammo is on: with Finite Ammo off carry is forced to -1, and a restore/repair there must still not
 // turn a rifleman into a launcher carrier.
 int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullptr, uint32_t* gunHashOut = nullptr,
-                        int32_t carryRounds = -1, bool allowLaunchers = true) {
+                        int32_t carryRounds = -1, bool allowLaunchers = true, const PrimaryPlan* plan = nullptr) {
     if (gunHashOut) *gunHashOut = 0;
     if (!hasGiveWeapon()) return KEROSENE_ERROR;
     // 0.5.5 finite ammo: this war's snapshot budget replaces the game's big gives (300, explosives 10). Tier-scale:
@@ -2351,7 +2388,24 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
         // sidearm / ped_arm_set fallback runs.
         const bool launcherOk = allowLaunchers && carryRounds < 0;
         uint32_t tried = 0;
-        for (int attempt = 0; attempt < kT4GiveAttemptsMax; ++attempt) {
+        int attempts = 0;
+        // 0.5.13 lane old-gun: a planned primary (planPrimaryGive) is tried first, as the first of the at most
+        // kT4GiveAttemptsMax gives; when it fails the weighted re-picks below run over the remaining guns as before.
+        if (plan && plan->hash && plan->tier == 4) {
+            tried |= plan->triedBit;
+            ++attempts;
+            const bool launcher = plan->kind == T4K_LAUNCHER;
+            const int giveAmmo = finite ? (launcher ? launcherBudget() : ammoBudget()) : (launcher ? 10 : 300);
+            if (weaponGiveAttempt(ped, plan->hash, giveAmmo, 1, "T4", plan->slot)) {
+                primary = plan->hash;
+                primarySlot = plan->slot;
+                primaryTier = 4;
+                ammo = giveAmmo;
+                primaryOk = true;
+                g_t4KindGiven[int(plan->kind)].fetch_add(1);
+            }
+        }
+        for (; !primaryOk && attempts < kT4GiveAttemptsMax; ++attempts) {
             T4Pick p;
             if (!pickT4Weighted(tried, launcherOk, p)) break;
             tried |= p.triedBit;
@@ -2369,9 +2423,14 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
         }
     } else {
         primaryTier = weaponTierFor(type, tier);
-        primarySlot = pickWeaponIndex(kTierWeapons[primaryTier], kTierWeaponCount[primaryTier]);
+        if (plan && plan->hash && plan->tier == primaryTier) {
+            primarySlot = plan->slot;
+            primary = plan->hash;
+        } else {
+            primarySlot = pickWeaponIndex(kTierWeapons[primaryTier], kTierWeaponCount[primaryTier]);
+            if (primarySlot >= 0) primary = kTierWeapons[primaryTier][primarySlot];
+        }
         if (primarySlot >= 0) {
-            primary = kTierWeapons[primaryTier][primarySlot];
             primaryOk = weaponGiveAttempt(ped, primary, ammo, 1, kTierNames[primaryTier], primarySlot);
         }
     }
@@ -2483,6 +2542,16 @@ int32_t giveMeleeFallback(KeroHandle ped) {
 int32_t reequipTrackedGun(KeroHandle ped, uint32_t gunHash) {
     if (!g_api || !gunHash || !hasGiveWeapon()) return KEROSENE_UNSUPPORTED;
     return g_api->ped_give_weapon(g_api->context, ped, gunHash, 0, 1);
+}
+
+// 0.5.13 lane old-gun (ABI 1.19): worker-only waited removal of one weapon hash through the host's
+// ped_remove_weapon_wait (guarded _REMOVE_PED_WEAPONS_OF_TYPE, looped and read back: OK only when the hash is confirmed
+// gone from the ped; NOT_FOUND when he did not have it; BAD_ARG for a not-limited/unknown class; ERROR when not
+// confirmed gone - including a wait cut short because the ped died or the addon stopped). KEROSENE_UNSUPPORTED on a
+// host without the field. Any non-OK answer means "not confirmed gone": the upgrade carries on as on an older host.
+int32_t removeWeaponWaitFor(KeroHandle ped, uint32_t weaponHash) {
+    if (!hasRemoveWeaponWait()) return KEROSENE_UNSUPPORTED;
+    return g_api->ped_remove_weapon_wait(g_api->context, ped, weaponHash);
 }
 
 // 0.5.13 (A): tier of the give loadout the fallback hands out. Escalation on: the war's current tier at the
@@ -3277,7 +3346,8 @@ void ammoEmptyPass() {
             // bat attempt at most). A fighter Kerosene stripped mid-episode or holding the bat / its re-given
             // sidearm keeps its When Empty Melee / Retreat / Resupply behaviour.
             if (rc == KEROSENE_BAD_ARG && f.ammoEmptyAction == -1 && !f.ammoMeleePending && !f.ammoMeleeGiven &&
-                !f.meleeFallback && !(f.upgradeEquipHash && g_elapsed < f.upgradeEquipDeadline))
+                !f.meleeFallback && !(f.upgradeEquipHash && g_elapsed < f.upgradeEquipDeadline) &&
+                !isUpgradeActive(f.h))  // the upgrade worker may be between removing the old gun and giving the new one
                 maybeQueueRepair(f);
             continue;
         }
@@ -3711,7 +3781,10 @@ void armJob(void* user) {
                     const int32_t carry = it.carryRounds >= 0 ? it.carryRounds : -1;
                     if (g_escalation && hasGiveWeapon()) {
                         bool gave = false;
-                        rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), &gave, &gh, carry);
+                        // 0.5.13 lane old-gun: a restore (launcher role ended, or launcher gone) never draws a
+                        // launcher from the T4 mix, with Finite Ammo on or off: allowLaunchers false, like the
+                        // noWeaponFallback repair below. Fresh spawns and tier-rise upgrades keep the full mix.
+                        rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), &gave, &gh, carry, false);
                         gaveRan = true;
                         if (gave) {
                             w = WPN_ARMED;
@@ -3725,7 +3798,7 @@ void armJob(void* user) {
                         // Escalation off: the Heavy-equivalent give with the same carry cap (no free full budget).
                         bool gave = false;
                         gaveRan = true;
-                        rc = giveWeaponsFor(it.h, it.type, kHeavyEquivTier, &gave, &gh, carry);
+                        rc = giveWeaponsFor(it.h, it.type, kHeavyEquivTier, &gave, &gh, carry, false);
                         if (gave) w = WPN_ARMED;
                         else {
                             const int st = workerWeaponState(it.h, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, 0);
@@ -3839,9 +3912,43 @@ void armJob(void* user) {
                         const int upTier = armItemTier(it, ctx->tier);
                         const int upSideSlot = pickWeaponIndex(kTierWeapons[0], 2);
                         const uint32_t upSideHash = upSideSlot >= 0 ? kTierWeapons[0][upSideSlot] : 0u;
+                        // 0.5.13 lane old-gun (ABI 1.19): on a host with ped_remove_weapon_wait the old gun is removed
+                        // BEFORE the new tier give, because the game's class remove could otherwise also take the
+                        // new gun when both are the same carry class (long gun + long gun); a sidearm of another
+                        // class survives. The host call takes the first body-carried weapon of the class (which may
+                        // be another weapon of the class), loops like core's clearKind and answers OK only when the
+                        // old hash is read back gone. The primary is planned first (planPrimaryGive, gives nothing):
+                        //  - planned hash == old hash: nothing is removed (the give re-budgets that same gun);
+                        //  - no primary usable: nothing is removed, the give runs as before (no new gun to protect);
+                        //  - different primary planned: ped_remove_weapon_wait(old hash) runs first.
+                        // Any non-OK answer (UNSUPPORTED on an older host, BAD_ARG for a not-limited/unknown class,
+                        // NOT_FOUND, ERROR not confirmed - including a wait cut short by the ped dying or the war
+                        // stopping) is not a reason to refuse the upgrade: the give runs exactly as on the installed
+                        // build and the old gun is at worst left in the inventory untracked (logged).
+                        PrimaryPlan plan;
+                        const bool planReady = hasRemoveWeaponWait() && planPrimaryGive(it.type, upTier, true, plan);
+                        const bool removeOld = planReady && plan.hash != it.gunHash;
+                        bool oldRemoved = false;  // the host confirmed the old hash gone by read-back
+                        if (removeOld) {
+                            oldRemoved = removeWeaponWaitFor(it.h, it.gunHash) == KEROSENE_OK;
+                            // The removal waits on the game (seconds at worst). Check again before any give: gives to
+                            // a dead ped or after the war stopped would fail and count towards the session weapon
+                            // blacklist. The rounds are read again too, so a failed give cannot refund shots.
+                            KeroPedInfoV1 nowInfo{};
+                            nowInfo.size = sizeof nowInfo;
+                            if (!g_live || itemEpoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive ||
+                                g_api->ped_info(g_api->context, it.h, &nowInfo) != KEROSENE_OK || nowInfo.alive != 1) {
+                                dropUpgrade();
+                                continue;
+                            }
+                            int32_t left = 0;
+                            if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &left) == KEROSENE_OK)
+                                oldRounds = std::min(oldRounds, left);
+                        }
+                        const PrimaryPlan* planArg = planReady ? &plan : nullptr;
                         bool upGave = false;
                         uint32_t newHash = 0;
-                        const int32_t upRc = giveWeaponsFor(it.h, it.type, upTier, &upGave, &newHash);
+                        const int32_t upRc = giveWeaponsFor(it.h, it.type, upTier, &upGave, &newHash, -1, true, planArg);
                         const bool sameGun = newHash != 0 && newHash == it.gunHash;
                         // 0.5.13 lane 1 fix: "landed" and "in hand" are separate.
                         // Landed = primary give OK (not sidearm-only), budget set OK (upRc) and the tracker really
@@ -3865,8 +3972,12 @@ void armJob(void* user) {
                             logf(KEROSENE_LOG_INFO,
                                  "escalation upgrade: type %d new gun %08X at %s landed, %d round(s) tracked by hash%s%s",
                                  it.type, unsigned(newHash), fallbackGiveName(upTier), int(trackedNow),
-                                 sameGun ? " (same gun re-budgeted; no second gun added)"
-                                         : " (old gun stays in inventory untracked)",
+                                 sameGun ? (oldRemoved ? " (same gun removed, given again and re-budgeted)"
+                                                       : " (same gun re-budgeted; no second gun added)")
+                                         : oldRemoved ? " (old gun removed before the give, confirmed gone by read-back)"
+                                                      : removeOld ? " (old gun removal not confirmed; it may stay in the "
+                                                                    "inventory untracked)"
+                                                                  : " (old gun stays in inventory untracked)",
                                  inHandNow ? "; confirmed in hand" : "; not yet in hand, delayed check queued");
                             if (!inHandNow) {
                                 // Bounded delayed check (~1 s, one item): re-equips newHash at most once via an
@@ -3881,36 +3992,79 @@ void armJob(void* user) {
                                 pushArmItem(chk);
                             }
                         } else {
-                            // Give failed, or the tracking really failed (set not OK / new hash not readable):
-                            // restore the old gun's tracking with exactly its remaining rounds (never a fresh
-                            // budget, never untracked) and put the old gun back in hand. If the old-hash set is
-                            // refused, cap whatever is in hand at the old round count instead.
-                            int32_t rrc = applyFiniteAmmo(it.h, oldRounds, it.gunHash);
-                            const bool oldBack = rrc == KEROSENE_OK;
+                            // Give failed, or the tracking really failed (set not OK / new hash not readable).
+                            // Never track a hash the ped is not confirmed to have: the old gun is given (and
+                            // equipped) back FIRST through ped_give_weapon, which answers OK only after the host
+                            // has read it on the ped; only then is its old remaining count set on it (never a
+                            // fresh budget, never untracked). This covers a confirmed removal, an unconfirmed one
+                            // that in fact took the old gun, and one that took another gun of the class.
+                            int32_t rrc = KEROSENE_OK;
+                            bool backInHand = false;
                             uint32_t hashOut = it.gunHash;
                             bool hashOutGiven = false;
-                            if (!oldBack) {
-                                rrc = applyFiniteAmmo(it.h, oldRounds, 0u);
-                                if (rrc == KEROSENE_OK && newHash) {
-                                    hashOut = newHash;
-                                    hashOutGiven = true;
+                            const int32_t regiveRc = reequipTrackedGun(it.h, it.gunHash);
+                            if (regiveRc == KEROSENE_OK) {
+                                rrc = applyFiniteAmmo(it.h, oldRounds, it.gunHash);
+                                if (rrc == KEROSENE_OK) {
+                                    int32_t h0 = 0;
+                                    backInHand =
+                                        g_api->ped_ammo_get(g_api->context, it.h, 0u, &h0) == KEROSENE_OK;
+                                } else {
+                                    // Old-hash tracking refused: cap whatever is in hand at the old count instead.
+                                    rrc = applyFiniteAmmo(it.h, oldRounds, 0u);
+                                    if (rrc == KEROSENE_OK) {
+                                        int32_t h0 = 0;
+                                        backInHand =
+                                            g_api->ped_ammo_get(g_api->context, it.h, 0u, &h0) == KEROSENE_OK;
+                                        if (newHash) {
+                                            hashOut = newHash;
+                                            hashOutGiven = true;
+                                        }
+                                    }
                                 }
+                                logf(KEROSENE_LOG_WARNING,
+                                     "escalation upgrade: type %d kept old gun %08X at %d round(s)%s after %s%s rc %d",
+                                     it.type, unsigned(it.gunHash), int(oldRounds),
+                                     backInHand ? " (back in hand)" : "",
+                                     gavePrimary ? "tracking failed" : "the new tier give failed",
+                                     rrc == KEROSENE_OK
+                                         ? ""
+                                         : " (old tracking refused; in-hand gun capped at the old count)",
+                                     int(rrc));
+                                postAmmoResult(it.h, ARM_ARM, rrc, backInHand ? WPN_ARMED : WPN_UNKNOWN, hashOut,
+                                               rrc == KEROSENE_OK ? 1 : 0, itemEpoch, hashOutGiven, 0, false,
+                                               it.seq);
+                            } else {
+                                // The old gun could not be put back either: nothing is tracked for it. The existing
+                                // carry-over no-weapon repair gives the current tier loadout capped at exactly
+                                // oldRounds and never a launcher (the same call resolveUnconfirmed uses), with the
+                                // bat as the last resort. If even that leaves nothing in hand the result is
+                                // WPN_UNARMED, so ammoEmptyPass queues the budgeted repair.
+                                uint32_t repairHash = 0;
+                                const int wRepair = noWeaponFallback(it.h, it.type, "upgrade", true, true,
+                                                                      &repairHash, oldRounds, false);
+                                int32_t repTracked = -1;
+                                const bool repairArmed = wRepair == WPN_ARMED && repairHash != 0;
+                                const bool repairTracked =
+                                    repairArmed && hasAmmoGet() &&
+                                    g_api->ped_ammo_get(g_api->context, it.h, repairHash, &repTracked) ==
+                                        KEROSENE_OK;
+                                logf(KEROSENE_LOG_WARNING,
+                                     "escalation upgrade: type %d old gun %08X not re-given (rc %d) after the new "
+                                     "tier give failed (%s); carry-over repair capped at %d round(s), no launcher: %s",
+                                     it.type, unsigned(it.gunHash), int(regiveRc),
+                                     oldRemoved ? "old gun confirmed removed"
+                                                : removeOld ? "old gun removal not confirmed"
+                                                            : "no removal attempted",
+                                     int(oldRounds),
+                                     repairTracked ? "new loadout landed and tracked"
+                                        : wRepair == WPN_ARMED ? "gun given but its tracking did not read back"
+                                        : wRepair == WPN_MELEE ? "melee fallback only"
+                                                               : "nothing in hand; budgeted no-weapon repair queued");
+                                postAmmoResult(it.h, ARM_ARM, KEROSENE_ERROR, wRepair,
+                                               repairArmed ? repairHash : 0u, repairTracked ? 2 : 0, itemEpoch,
+                                               repairArmed, 0, false, it.seq);
                             }
-                            bool backInHand = false;
-                            if (oldBack && reequipTrackedGun(it.h, it.gunHash) == KEROSENE_OK) {
-                                int32_t h0 = 0;
-                                backInHand =
-                                    g_api->ped_ammo_get(g_api->context, it.h, 0u, &h0) == KEROSENE_OK;
-                            }
-                            logf(KEROSENE_LOG_WARNING,
-                                 "escalation upgrade: type %d kept %s %08X at %d round(s)%s after %s%s rc %d",
-                                 it.type, sameGun ? "the same gun" : "old gun", unsigned(it.gunHash),
-                                 int(oldRounds), backInHand ? " (back in hand)" : "",
-                                 gavePrimary ? "tracking failed" : "the new tier give failed",
-                                 oldBack ? "" : " (old tracking refused; in-hand gun capped at the old count)",
-                                 int(rrc));
-                            postAmmoResult(it.h, ARM_ARM, rrc, backInHand ? WPN_ARMED : WPN_UNKNOWN, hashOut,
-                                           rrc == KEROSENE_OK ? 1 : 0, itemEpoch, hashOutGiven, 0, false, it.seq);
                         }
                         continue;
                     }

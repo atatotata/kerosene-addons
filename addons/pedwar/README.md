@@ -1012,20 +1012,32 @@ the tracked new gun. The immediate weapon-0 read is not treated as failure evide
 yet, the upgrade stays landed and one bounded delayed check (`ARM_EQUIP_CHECK`, about 1 s later) re-equips newHash
 once with an ammo-0 give (no second budget, no loadout give, no loop) and logs whether it was confirmed in hand;
 the budgeted no-weapon repair is held off during that window. If the give or the tracking failed, the old gun
-keeps its tracking at exactly its remaining rounds and is re-equipped (counted as `kept`); a failed give never
-leaves a fighter on a fresh budget. Same-hash tiers (e.g. T3 to T4 both `0x5DD5E66D`) are a fresh budget on the
-same gun. Not upgraded: anti-air and vehicle-buster launcher roles (`aaRole`, `buster`, a tracked launcher hash),
+is given back (an ammo-0 give, which answers OK only once the ped has it) and keeps its tracking at exactly its
+remaining rounds (counted as `kept`); a failed give never leaves a fighter on a fresh budget. If the old gun
+cannot be given back either, nothing is tracked for it: the existing carry-over no-weapon repair gives the current
+tier loadout capped at the old rounds and never a launcher, with the bat as the last resort; if even that leaves
+nothing in hand the fighter is reported unarmed and the budgeted repair picks him up. Same-hash tiers (e.g. T3 to
+T4 both `0x5DD5E66D`) are a fresh budget on the same gun. Not upgraded: anti-air and vehicle-buster launcher roles (`aaRole`, `buster`, a tracked launcher hash),
 aircraft launcher gunners and seated aircrew, fighters in a melee or When Empty state (mode chosen, bat given or
 pending, melee fallback, marked unarmed, or walking back), animals, truce police and wanted cops, and allies. A
 fighter whose old gun is dry or no longer tracked when the job arrives is dropped without a give. Upgrade items
 still in flight for a fighter are not queued twice on a later rise: the in-flight item gives the tier current at
 processing time, and stale-war results are dropped. Every worker exit that does not post a result releases the in-flight mark.
 
-Known limits (the API cannot remove a weapon): after a landed upgrade to a different hash the old gun stays in the
-inventory untracked (Kerosene tracks one entry per ped and the new hash replaces it), and the game AI selecting it
-again would bypass the round cap - unverified and unresolved. A failed upgrade may leave the T0 sidearm it tried
-(or engine-collection weapons from `ped_arm_set` on a total give failure) untracked in the inventory. The war
-summary reports `upgrades N, kept old gun K`.
+Old gun removal (0.5.13-dev, host addon API ABI 1.19, build-validated only, not verified in game): on a host with
+`ped_remove_weapon_wait` the upgrade removes the old gun BEFORE the new tier give, because the game's class remove
+would otherwise also take a new gun of the same carry class; a sidearm of another class stays. The host call takes
+the first body-carried weapon of the class (which may be another weapon of the class), loops like core's `clearKind`
+(bounded: at most 270 frames, about 4.5 s) and answers OK only when the old hash is read back gone; the planned
+primary is picked first so the same-hash draw removes nothing. Any other answer (the class is not limited or
+unknown, the old gun was not found, removal not confirmed, or a host without the field) still runs the give
+exactly as before. **Old hosts (no `ped_remove_weapon_wait`, ABI 1.18 and older):** nothing is removed, as in the
+previous build: after a landed upgrade to a different hash the old gun stays in the inventory untracked (Kerosene
+tracks one entry per ped and the new hash replaces it), and the game AI selecting it again could bypass the round
+cap - unverified and unresolved. On a new host the removal itself is unverified in game (whether the game's NPC
+removal behaves for every ped, and a stored copy would not be taken at all). A failed upgrade may leave the T0
+sidearm it tried (or engine-collection weapons from `ped_arm_set` on a total give failure) untracked in the
+inventory. The war summary reports `upgrades N, kept old gun K`.
 
 **Gang accuracy at tier 4** (0.5.13-dev, build-validated only, not verified in game): at escalation tier 4
 gang-type factions (`FT_GANG`) roll higher accuracy, 75-88 for Assault/Cover and 60-70 for Stand (named
@@ -1729,10 +1741,16 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   not added; `ped_accuracy ok/failed` in the summary counts every call).
   The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun (a failed or
   skipped upgrade; a landed upgrade counts in `upgrades U`). Per-fighter worker lines: `escalation upgrade: type
-  T new gun H at loadout landed, N round(s) tracked by hash (...); confirmed in hand | ; not yet in hand, delayed
-  check queued`, `escalation upgrade: type T new gun H delayed check: confirmed in hand | still not in hand after
-  one re-equip ...`, and `escalation upgrade: type T kept old gun O at N round(s) after the new tier give failed |
-  tracking failed ... rc R`; unconfirmed
+  T new gun H at loadout landed, N round(s) tracked by hash (same gun re-budgeted; no second gun added | same gun
+  removed, given again and re-budgeted | old gun removed before the give, confirmed gone by read-back | old gun
+  removal not confirmed; it may stay in the inventory untracked | old gun stays in inventory untracked);
+  confirmed in hand | ; not yet in hand, delayed check queued`, `escalation upgrade: type T new gun H delayed
+  check: confirmed in hand | still not in hand after one re-equip ...`, `escalation upgrade: type T kept old gun O
+  at N round(s) after the new tier give failed | tracking failed ... rc R`, and (old gun could not be given back
+  either) `escalation upgrade: type T old gun O not re-given (rc R) after the new tier give failed (...);
+  carry-over repair capped at N round(s), no launcher: new loadout landed and tracked | gun given but its tracking
+  did not read back | melee fallback only (no-when-empty repair not needed) | nothing in hand; budgeted no-weapon
+  repair queued`; unconfirmed
   tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it (confirmed in hand; the give hands
   back one round outside the tracker)` (rate limited) or `tracked gun H could not be re-equipped; repairing to
   the <loadout> give loadout with R round(s) kept`; exhausting a fighter's repair budget logs once
