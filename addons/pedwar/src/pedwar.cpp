@@ -5247,6 +5247,14 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
                      int(rc));
             return rc;
         }
+        // 0.5.13 perf follow-up: the host addon was deactivated mid-spawn. Not a model problem (no blacklist), and
+        // no retry: the caller stops quietly and keeps its reservations and in-flight counts exact.
+        if (rc == KEROSENE_NOT_ACTIVE) {
+            if (allyTrace)
+                logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s rc %d not active; stopping", ss.allyGen,
+                     ss.allyIndex, name, int(rc));
+            return rc;
+        }
         if (rc != KEROSENE_OK || !handleValid(h)) {
             lastRc = rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
             if (allyTrace)
@@ -5533,6 +5541,10 @@ void startJob(void* user) {
                 stopped = true;
                 break;
             }
+            if (rc == KEROSENE_NOT_ACTIVE) {  // addon deactivated mid-deploy: stop quietly, not a model failure
+                stopped = true;
+                break;
+            }
             if (rc == KEROSENE_NOT_FOUND) {
                 // The place, not the model: count the attempt as batch work and keep trying the remaining peds.
                 // 0.5.13 spawn balance: after kNoSafeAnchorSwitch answers at one anchor try the next alternative
@@ -5576,6 +5588,10 @@ void startJob(void* user) {
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
+                stopped = true;
+                break;
+            }
+            if (rc == KEROSENE_NOT_ACTIVE) {
                 stopped = true;
                 break;
             }
@@ -5680,6 +5696,10 @@ void waveJob(void* user) {
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
             ctx->noSafeRun = 0;
+            stopped = true;
+            break;
+        }
+        if (rc == KEROSENE_NOT_ACTIVE) {  // addon deactivated mid-wave: stop quietly
             stopped = true;
             break;
         }
@@ -15791,6 +15811,7 @@ void allySpawnJob(void* user) {
     plan.modelCount = ctx->modelCount;
     std::vector<Fighter> out;
     bool noSafe = false;
+    bool notActive = false;  // addon deactivated mid-spawn: drop this batch without queueing or counting it
     if (plan.modelCount > 0) {
         for (int i = 0; i < ctx->count; ++i) {
             SpawnSide ss = ctx->ss;
@@ -15802,11 +15823,16 @@ void allySpawnJob(void* user) {
                 break;
             }
             if (rc == KEROSENE_LIMIT) break;
+            if (rc == KEROSENE_NOT_ACTIVE) {
+                notActive = true;
+                break;
+            }
         }
     }
     // 0.5.13 review M3: a spawn that returns after its encounter ended (or shutdown) is despawned on the worker
-    // and never queued, so no orphaned ped survives the encounter.
-    if (ctx->gen != g_allyGen.load()) {
+    // and never queued, so no orphaned ped survives the encounter. The same holds when the addon went inactive
+    // mid-batch: the batch is dropped and its full in-flight count returned, so the counters stay exact.
+    if (notActive || ctx->gen != g_allyGen.load()) {
         for (const Fighter& f : out) {
             if (!handleValid(f.h)) continue;
             if (f.ammoFinite) restoreGameAmmo(f.h);
@@ -16515,7 +16541,7 @@ void startAllyAssist(const char* how) {
         }
         g_allyStageTotal = stageTotal;
         g_allyRetryStagesLeft = kAllyRetryStages;
-    g_allyNoSafeSeen = false;
+        g_allyNoSafeSeen = false;
     }
     ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
@@ -16681,9 +16707,17 @@ void allyAssistPass(double dt, IdleTickMs* ms) {
             if (g_allyNoSafeSeen) {
                 // Every planned stage and retry stage was used up with zero allies: the no-safe end, through the
                 // normal path with relations and counters restored, and no cooldown so a retry is possible at once.
-                logLine(KEROSENE_LOG_WARNING,
-                        "ally assist: no safe spawn point after every stage and retry; ending with 0 spawned.");
-                note("Ped War: no safe place to spawn allies here. Move outside or to open ground and try again.");
+                // 0.5.13 perf follow-up: when a stage also hit the ped cap (g_allyRoomWarned) the room message is
+                // preferred: "Move outside" would be wrong advice for a call that was short of room.
+                if (g_allyRoomWarned) {
+                    logLine(KEROSENE_LOG_WARNING,
+                            "ally assist: no safe spawn point after every stage and retry, with the ped cap short of room; ending with 0 spawned.");
+                    note("Ped War: the ped cap left little room for allies and no safe place was found for the rest - no allies came.");
+                } else {
+                    logLine(KEROSENE_LOG_WARNING,
+                            "ally assist: no safe spawn point after every stage and retry; ending with 0 spawned.");
+                    note("Ped War: no safe place to spawn allies here. Move outside or to open ground and try again.");
+                }
                 endAllyAssist("no safe spawn point", false);
             } else {
                 logLine(KEROSENE_LOG_WARNING, "ally assist: no allies could be spawned (room or spawn failure); ending.");
@@ -18144,7 +18178,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
             // 0.5.13 review H1: the ally-assist clock runs with no war active too, and the pass is called from
             // this outer tick regardless of the war state (no double call: tickWar no longer calls it).
             if (g_live) g_uiNow += dt;  // 0.5.13-dev perf spread: poll schedule clock, runs with or without a war
-if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
+            if (g_live) g_allyNow += dt;  // 0.5.13 review 2: separate monotonic ally clock (g_elapsed stays war-only)
             if (g_live) g_huntNow += dt;  // 0.5.13 manhunt: one monotonic clock for all hunt timers (standalone + war)
             if (g_warActive && g_live) tickWar(dt);
             if (g_live) allyAssistPass(dt, &ms);

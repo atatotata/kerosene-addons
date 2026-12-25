@@ -805,10 +805,13 @@ enforcement. The aim is assistance for the player character, not a police factio
   are queued as bounded retry stages at the same 1.5 s cadence, groups of at most 3, at most two retry stages per
   encounter (`kAllyRetryStages`). The call ends with the note "Ped War: no safe place to spawn allies here. Move
   outside or to open ground and try again.", reason "no safe spawn point" and no 30 s cooldown only once every
-  planned and retry stage is used up with zero allies spawned; a retry result that still fails is counted as short
+  planned and retry stage is used up with zero allies spawned; when a stage of the same call also hit the ped cap
+  (`g_allyRoomWarned`), the room note is shown instead of "Move outside". A retry result that still fails is counted as short
   once, so 5 spawned of 20 is not silently the end of the call, and a call that never got anyone in still ends
   clean after at most its planned stages plus two retries (fits the 180 s timeout). A host that returns
-  `KEROSENE_NOT_ACTIVE` (addon stopping) or `KEROSENE_ERROR` is handled as before (model retry / blacklist).
+  `KEROSENE_NOT_ACTIVE` is not a model problem: `spawnOne` returns it without blacklisting, war deploy, animal
+  and wave jobs stop quietly, and an ally batch in flight is dropped, its fighters despawned and its in-flight
+  count returned. `KEROSENE_ERROR` is handled as before (model retry / blacklist).
   Older hosts never return it: their spawn paths are as before, while ally spawns still emit the Info breadcrumbs
   and read `ped_info` before arming. Initial deployment tries the factions round-robin, one attempt per turn in
   each 3-ped job, so a blocked anchor on one side cannot spend the whole batch while the other side waits; when a
