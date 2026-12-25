@@ -14310,6 +14310,7 @@ void allyRetargetAll() {
     g_allyEngaged = engaged;
 }
 void allyDrainSpawnResults(bool adopt);
+int allyAliveCount();
 void endAllyAssist(const char* why, bool cooldown) {
     if (!g_allyActive) return;
     ++g_allyGen;  // in-flight spawn results from this encounter are stale from now on and drained into cleanup
