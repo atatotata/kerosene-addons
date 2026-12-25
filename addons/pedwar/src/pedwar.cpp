@@ -2193,6 +2193,13 @@ bool weaponGiveAttempt(KeroHandle ped, uint32_t hash, int ammo, int equip, const
             }
         return true;
     }
+    if (rc == KEROSENE_BAD_HANDLE) {
+        // 0.5.13 review F7: BAD_HANDLE is the ped gone, dead or no longer owned (e.g. deleted during the host's
+        // seated-equip diagnostic wait), not a verdict on this weapon hash. The give did not land, but it never counts
+        // towards the hash's failure memory or blacklist.
+        ++g_weaponFailed;
+        return false;
+    }
     ++g_weaponFailed;
     WeaponHashFail* slotRec = nullptr;
     for (int i = 0; i < g_weaponFailUsed; ++i)
@@ -2433,7 +2440,12 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
         return applyFiniteAmmo(ped, carry >= 0 ? carry : ammo);  // no hash to name: weapon 0 (in hand) as before
     }
     if (!any) {
-        g_api->ped_arm_set(g_api->context, ped, armSetForTier(tier));
+        // 0.5.13 review F5: the Heavy collection (armSetForTier 2, tiers 3+) can include a launcher, so when the caller
+        // says allowLaunchers false (a repair / restore / resupply of a known ordinary-gun fighter) the last-resort
+        // set is Basic (ped_arm_set 0: a pump shotgun and a pistol, no launcher) instead of Heavy. The tiers that
+        // already use Basic or Gunslinger are unchanged, and the caller's usual verify / melee fallback still follows.
+        const int fallbackSet = armSetForTier(tier);
+        g_api->ped_arm_set(g_api->context, ped, (fallbackSet == 2 && !allowLaunchers) ? 0 : fallbackSet);
         if (finite) return applyFiniteAmmo(ped, carry >= 0 ? carry : ammoBudget());  // arm_set: cap weapon in hand
     }
     return KEROSENE_OK;
@@ -2534,6 +2546,9 @@ int32_t removeWeaponWaitFor(KeroHandle ped, uint32_t weaponHash) {
     if (!hasRemoveWeaponWait()) return KEROSENE_UNSUPPORTED;
     return g_api->ped_remove_weapon_wait(g_api->context, ped, weaponHash);
 }
+// 0.5.13 review F2: bounded ped_info re-reads after the old-gun removal wait (a transient read failure must not drop
+// the upgrade and leave a living fighter gunless).
+const int kPostRemovalInfoTries = 3;
 
 // 0.5.13 (A): tier of the give loadout the fallback hands out. Escalation on: the war's current tier at the
 // moment the worker processes the item (g_escTier; so a repair never drops a fighter below its tier and an
@@ -3475,8 +3490,12 @@ void armJob(void* user) {
     // only clears the busy flag when this job still owns it (a new war already reset it).
     if (ctx->epoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive) {
         // 0.5.13 lane 1 fix: these items will never post a result, so release their in-flight upgrade marks here.
+        // 0.5.13 review F1: an upgrade recheck (ARM_RECHECK queued by deferWeaponRecheck with upgrade=true) holds a
+        // mark too, not only an upgrade ARM_ARM item. releaseUpgradeActive matches the item's own seq and handle, so
+        // a newer mark belonging to another item is never released.
         for (const ArmItem& it : ctx->items)
-            if (it.keepRounds && it.kind == ARM_ARM) releaseUpgradeActive(it.h, it.seq);
+            if (it.keepRounds && (it.kind == ARM_ARM || it.kind == ARM_RECHECK))
+                releaseUpgradeActive(it.h, it.seq);
         if (g_armBusyEpoch.load() == ctx->epoch) g_armBusy = false;
         delete ctx;
         return;
@@ -3487,8 +3506,13 @@ void armJob(void* user) {
     const bool armApis = hasGiveWeapon() || warAmmoOn();
     for (const ArmItem& it : ctx->items) {
         const bool upgradeItem = it.keepRounds && it.kind == ARM_ARM;
+        // 0.5.13 review F1: the two item kinds that can hold an in-flight upgrade mark are an upgrade ARM_ARM item
+        // and an upgrade ARM_RECHECK item (deferWeaponRecheck). A dropped one of either kind must release its mark,
+        // or the fighter's weapon repairs stay blocked until the war ends. The release is keyed on the item's own
+        // seq + handle, so a newer mark for the same fighter (another item) is left alone.
+        const bool holdsUpgradeMark = it.keepRounds && (it.kind == ARM_ARM || it.kind == ARM_RECHECK);
         const auto dropUpgrade = [&]() {
-            if (upgradeItem) releaseUpgradeActive(it.h, it.seq);
+            if (holdsUpgradeMark) releaseUpgradeActive(it.h, it.seq);
         };
         // 0.5.13 re-review low: each item is checked against its own war epoch (a deferred item may outlive
         // its war if the queue was not cleared), and every result is stamped with the item's epoch.
@@ -3955,16 +3979,40 @@ void armJob(void* user) {
                             // The removal waits on the game (seconds at worst). Check again before any give: gives to
                             // a dead ped or after the war stopped would fail and count towards the session weapon
                             // blacklist. The rounds are read again too, so a failed give cannot refund shots.
-                            KeroPedInfoV1 nowInfo{};
-                            nowInfo.size = sizeof nowInfo;
-                            if (!g_live || itemEpoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive ||
-                                g_api->ped_info(g_api->context, it.h, &nowInfo) != KEROSENE_OK || nowInfo.alive != 1) {
+                            // 0.5.13 review F2: a single transient ped_info failure here (after the old gun is already
+                            // removed) must not drop the upgrade and leave a living fighter without his gun. Re-read a
+                            // small bounded number of times. Only a stopped/cancelled war, a stale epoch or a ped known
+                            // dead (a successful read with alive != 1) gives nothing; a ped whose reads all failed while
+                            // the war is still current carries on (the give below, or its old-gun re-give / carry-over
+                            // repair, then leaves him armed).
+                            bool knownDead = false;
+                            if (g_live && itemEpoch == g_warEpoch.load() && !g_cancelSpawn && g_warActive) {
+                                for (int attempt = 0; attempt < kPostRemovalInfoTries; ++attempt) {
+                                    KeroPedInfoV1 nowInfo{};
+                                    nowInfo.size = sizeof nowInfo;
+                                    if (g_api->ped_info(g_api->context, it.h, &nowInfo) != KEROSENE_OK) continue;
+                                    if (nowInfo.alive == 1) break;
+                                    knownDead = true;
+                                    break;
+                                }
+                            }
+                            if (!g_live || itemEpoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive || knownDead) {
                                 dropUpgrade();
                                 continue;
                             }
                             int32_t left = 0;
                             if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &left) == KEROSENE_OK)
                                 oldRounds = std::min(oldRounds, left);
+                            // 0.5.13 review F3: 0 rounds left is dry. Never carry 0 into the new-tier give / old-gun
+                            // re-give: a set of 0 with STRIP_WHEN_EMPTY is spent at once on the host strip-at-0 fix
+                            // (the new gun would be stripped right away) and was never stripped on older hosts (a dry
+                            // gun the addon must not report as a landed upgrade). Drop it like the dry check above and
+                            // let When Empty / the repair pass own him.
+                            if (oldRounds <= 0) {
+                                postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_UNKNOWN, 0, 3, itemEpoch, false, 0, false,
+                                               it.seq);
+                                continue;
+                            }
                         }
                         const PrimaryPlan* planArg = planReady ? &plan : nullptr;
                         bool upGave = false;
@@ -4190,8 +4238,13 @@ void pumpArmQueue() {
             ctx->items.push_back(copy);
             g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
         }
-        // Pass 2: upgrade items, only in the room left and only in small paced batches.
+        // Pass 2: upgrade items, only in the room left and only in small paced batches. 0.5.13 review F4: at most one
+        // old-gun-removal-capable upgrade item per job (on a host with ped_remove_weapon_wait, an upgrade item that
+        // names a tracked gun can spend up to 270 frames waiting on the single serial worker). After taking one, the
+        // pass stops: any later upgrade / restore item stays queued in its order for the next job, so ordinary
+        // spawning and arming jobs get a turn between removals and nothing is dropped or reordered.
         if (int(ctx->items.size()) < kArmBatchMax && now >= g_upgradeNextAt) {
+            const bool canRemoveOld = hasRemoveWeaponWait();
             for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < kArmBatchMax &&
                                         upgrades < kUpgradeBatch;) {
                 const ArmItem& it = g_armPending[i];
@@ -4199,12 +4252,14 @@ void pumpArmQueue() {
                     ++i;
                     continue;
                 }
+                const bool removalCapable = canRemoveOld && it.keepRounds && it.kind == ARM_ARM && it.gunHash != 0;
                 ArmItem copy = it;
                 if (!copy.epoch) copy.epoch = ctx->epoch;
                 ctx->items.push_back(copy);
                 g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
                 ++upgrades;
                 usedUpgrade = true;
+                if (removalCapable) break;  // one removal-capable upgrade per job; the rest wait for the next job
             }
         }
     }
@@ -7130,8 +7185,8 @@ bool airSetSeatCombat(KeroHandle ped, int on, int airIndex) {
 }
 // ---- 0.5.13 seat guns (UI side) ----------------------------------------------------------------
 // A seated aircraft passenger (never the pilot) first tries a stronger gun than the seat's normal weapon:
-// kSeatGunCandidates at the current tier (T2: the two rifles, KZ-59 then Duke 556; T3/T4: the M350 LMG first,
-// then the two rifles), each tried at most once per passenger, then the normal seat gun (today's T2-capped aircrew
+// kSeatGunCandidates at the current tier (the M350 LMG first, then the two rifles), each tried at most once per
+// passenger, then the normal seat gun (today's T2-capped aircrew
 // arm item) as the fallback. One deadline per passenger (kSeatGunTimeoutS from drain) covers the whole walk.
 // Each candidate is given and temporarily tracked by the worker (ARM_SEAT_TRY), read after kSeatGunSettleS and,
 // if that read is not "held", re-equipped once and read again kSeatGunReequipReadS later (ARM_SEAT_CHECK), then

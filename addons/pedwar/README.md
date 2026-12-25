@@ -976,7 +976,9 @@ Ammo is on or off:
 - The repair paths that have no known round count (the tracked gun could not be re-equipped and its remaining
   rounds read 0 or failed; the no-weapon fallbacks of an existing arm/recheck item whose last known gun is an
   ordinary T4 gun) also refuse launchers, through an explicit `allowLaunchers = false` argument and not through
-  the Finite-Ammo-adjusted carry value.
+  the Finite-Ammo-adjusted carry value. When every give in such a call fails, the last-resort `ped_arm_set` also
+  stays launcher-free: for tiers 3+ it uses Basic (a pump shotgun and a pistol) instead of Heavy, which can
+  include a launcher; the usual verify and bat fallback still follow.
 - A normal resupply of a fighter whose tracked gun is an ordinary T4 gun stays off launchers (the remaining
   guns keep their relative weights). A fighter whose tracked gun is a launcher hash, or whose tracked hash is
   unknown, keeps the full mix: a random launcher carrier gets either a fresh launcher with `launcherBudget()`
@@ -994,7 +996,8 @@ marksman/sniper M, launcher R` (counts of landed T4 primaries by kind, one line 
 
 Police skew to rifles at T1-2 and gangs to SMGs/shotguns. If the running Kerosene has no `ped_give_weapon`,
 arming falls back to `ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms the
-living on each tier change through batched worker jobs (at most three peds per job, upgrade batches 0.5 s apart)
+living on each tier change through batched worker jobs (at most three upgrade items per job, at most one of them
+an old-gun removal on a host with `ped_remove_weapon_wait`, upgrade batches 0.5 s apart)
 and logs how many were queued.
 
 With Finite Ammo on (0.5.13-dev, build-validated only, not verified in game) a tier rise gives each living
@@ -1029,7 +1032,12 @@ exactly as before. **Old hosts (no `ped_remove_weapon_wait`, ABI 1.18 and older)
 previous build: after a landed upgrade to a different hash the old gun stays in the inventory untracked (Kerosene
 tracks one entry per ped and the new hash replaces it), and the game AI selecting it again could bypass the round
 cap - unverified and unresolved. On a new host the removal itself is unverified in game (whether the game's NPC
-removal behaves for every ped, and a stored copy would not be taken at all). A failed upgrade may leave the T0
+removal behaves for every ped, and a stored copy would not be taken at all). At most one old-gun-removal upgrade
+runs per worker job, so spawning and arming jobs get a turn between removals. After the removal wait the war and
+ped check is re-read up to 3 times when the read fails (a single failed read does not drop the upgrade); only a
+stopped or cancelled war, a stale war epoch or a ped read as dead drops it without a give. An upgrade whose old
+gun reads 0 rounds left after the wait is dropped as dry (When Empty owns him) and never carries 0 into the new
+give. A failed upgrade may leave the T0
 sidearm it tried (or engine-collection weapons from `ped_arm_set` on a total give failure) untracked in the
 inventory. The war summary reports `upgrades N, kept old gun K`.
 
