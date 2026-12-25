@@ -14,6 +14,8 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Changed
 
+- **Spawn balance for lopsided wars (0.5.13-dev, build-validated only, not verified in game)**: fixes the 0.5.13-dev no-safe-spawn handling when one side's anchor sits inside or behind a building the player is in. The host safety check is unchanged (same query flags, `AVOID_ROOF` kept, no host or ABI change); the addon now (1) gives every faction two alternative anchors on its own sector angle, pulled toward the zone centre (`max(8 m, 0.20 x radius)` and `max(4 m, 0.10 x radius)`, never farther out than the normal anchor); a faction or wave moves to the next anchor after 2 consecutive `KEROSENE_NOT_FOUND` answers; the 6-consecutive-answer skip is kept and still ends a faction after all three anchors (2 + 2 + 2, static_assert); (2) deploys the factions round-robin, one attempt per turn inside each 3-ped job, so a blocked anchor cannot spend the batch while the other side waits; (3) lets reinforcement waves retry the same alternative anchors (an anchor-switch retry does not use up one of the wave's ped slots) and keeps the 3-consecutive-answer stop and 90 s anchor cooldown; (4) adds a fair-share catch-up to `updateWaves`: wave selection still takes the faction with the fewest fighters alive, and when the other side(s) have filled Max alive while that faction is below its share `floor(Max alive / factions)`, a wave bounded to the deficit, the wave size, `spawnRoom` (ped cap, in-flight reserves) still goes to the short side instead of `wave skipped` (logged `wave: fair-share catch-up ...`; Max alive, Max total and the Kerosene cap are never exceeded by the catch-up's total for that side); (5) when a side finishes deployment with fewer than half its planned peds, logs `spawn: deployed short: ...` and shows one corner note `Ped War: side deployed short: ...` (worker queues it, UI tick shows it, cleared at war start). Relocation respawns get the same alternative anchors. Open-ground wars deploy and wave exactly as before.
+
 - **Menu layout (0.5.13-dev, compiled only, not tested in game)**: the pages are regrouped for scanning, with no
   behaviour, default or key change. Root page: Start War / Stop War, Status, Clean up now (moved from Safety), header
   Quick settings with Intensity and Zone radius, header Pages with one link per page in setup order (War Zone,
@@ -73,6 +75,13 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 - Review carry-over: `launcherSavedRounds = -1` on both failed-job-post paths (AA arm post, buster arm post).
 
 ### Fixed
+
+- **No-safe wave cooldown and stale deploy mask (0.5.13-dev, build-validated only, not verified in game)**: a
+  reinforcement wave that had already spawned peds and only had its last attempt answered `KEROSENE_NOT_FOUND` (no
+  alternative anchor left) no longer cools its faction's anchor for 90 s; the trailing no-safe case now requires that
+  the wave spawned nothing (`made == 0`) and otherwise ends with an info line. The per-faction
+  `g_noSafeDeployMask` writes and clears in `startJob` are guarded by `!stale()`, so a job from a stopped, cancelled
+  or restarted war cannot set or clear the new war's mask. (No crash fix is claimed.)
 
 - **No safe spawn point from Kerosene `spawn_ped_placed` (0.5.13-dev, compiled only, not tested ingame; needs a
   future host that returns `KEROSENE_NOT_FOUND` for placement)**: `KEROSENE_NOT_FOUND` now returns from `spawnOne`

@@ -13,6 +13,7 @@
 #include <deque>
 #include <ctime>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -77,6 +78,17 @@ constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a
 constexpr int kNoSafeRunSkip = 6;  // consecutive KEROSENE_NOT_FOUND answers that skip one deployment group
 constexpr int kWaveNoSafeBreak = 3;  // consecutive KEROSENE_NOT_FOUND answers that stop one reinforcement wave
 constexpr double kWaveAnchorCooldownS = 90.0;  // a faction whose wave anchor had no safe place waits this long
+// 0.5.13 spawn balance: every faction anchor gets two alternative anchors on the same side, pulled toward the zone
+// centre (see factionAnchorAt). A faction switches to the next anchor after kNoSafeAnchorSwitch consecutive no-safe
+// answers at one anchor, and the existing kNoSafeRunSkip run still skips its remaining peds, so the bounded ladder
+// uses exactly that run budget (2 + 2 + 2 = 6) instead of loosening it.
+constexpr int kAnchorSteps = 3;  // 0 = the normal anchor, 1 and 2 = alternatives closer to the zone centre
+constexpr int kNoSafeAnchorSwitch = 2;
+static_assert(kAnchorSteps * kNoSafeAnchorSwitch == kNoSafeRunSkip, "anchor ladder must fit the no-safe run budget");
+constexpr float kAnchorAlt1Frac = 0.20f;  // alternative 1: 0.20 x radius ...
+constexpr float kAnchorAlt1Min = 8.f;     // ... floor 8 m
+constexpr float kAnchorAlt2Frac = 0.10f;  // alternative 2: 0.10 x radius ...
+constexpr float kAnchorAlt2Min = 4.f;     // ... floor 4 m
 constexpr float kPi = 3.14159265358979f;
 constexpr double kCorpseDespawnDelay = 8.0;  // dead fighters free their world-ped slot after this many seconds
 constexpr int kCoverCarCap = 4;
@@ -1629,6 +1641,27 @@ float perPedRadius() { return clampf(float(g_radius) * 0.15f, 3.f, 45.f); }
 KeroVec3 factionAnchor(int faction, const KeroVec3& centre) {
     const float a = g_sectorAngle[faction];
     const float d = anchorDistance();
+    KeroVec3 p{};
+    p.x = centre.x + std::cos(a) * d;
+    p.y = centre.y + std::sin(a) * d;
+    p.z = centre.z;
+    return p;
+}
+// 0.5.13 spawn balance: alternative anchors for a faction on its own sector angle, pulled toward the zone centre
+// (still its own side; nearest is 4 m from the centre) where the player's floor - and so the host's roof/interior
+// check - is most likely to accept ground. Step 0 is the normal anchor; alternatives never move outward. With the
+// unchanged spawn ring (at most 0.5 x radius) the farthest query centre stays inside 0.7 x radius of the zone centre.
+// UI fiber only: reads g_sectorAngle and g_radius snapshots taken at war start.
+float anchorDistanceForStep(int step) {
+    if (step <= 0) return anchorDistance();
+    const float r = float(g_radius);
+    const float d = step == 1 ? std::max(kAnchorAlt1Min, r * kAnchorAlt1Frac)
+                              : std::max(kAnchorAlt2Min, r * kAnchorAlt2Frac);
+    return std::min(anchorDistance(), d);
+}
+KeroVec3 factionAnchorAt(int faction, const KeroVec3& centre, int step) {
+    const float a = g_sectorAngle[faction];
+    const float d = anchorDistanceForStep(step);
     KeroVec3 p{};
     p.x = centre.x + std::cos(a) * d;
     p.y = centre.y + std::sin(a) * d;
@@ -3697,6 +3730,25 @@ void logf(int level, const char* fmt, ...) {
     logLine(level, body);
 }
 
+// 0.5.13 spawn balance: corner notes raised from the worker fiber (notify is a UI-fiber call). A job queues the
+// text; tickWar drains the queue on the UI fiber and calls note(). Capped and cleared at war start, so a stale job
+// (stale check before queueing) or a stopped war cannot pile messages up.
+std::mutex g_noticeMutex;
+std::vector<std::string> g_pendingNotices;
+void queueNotice(const char* text) {
+    if (!text || !*text) return;
+    std::lock_guard<std::mutex> lock(g_noticeMutex);
+    if (g_pendingNotices.size() < 8) g_pendingNotices.emplace_back(text);
+}
+void flushPendingNotices() {
+    std::vector<std::string> out;
+    {
+        std::lock_guard<std::mutex> lock(g_noticeMutex);
+        out.swap(g_pendingNotices);
+    }
+    for (const std::string& s : out) note(s.c_str());
+}
+
 // Kerosene enforces a per-addon cap on owned world peds. World API 1.9 adds world_ped_limit(), which returns the
 // host's active cap (host setting Addon Settings > Limits > Max World Peds, default 48, range 8..512); it is read
 // on every call so host setting changes are never cached. Hosts without the getter, and a pre-init or out-of-range
@@ -4521,25 +4573,56 @@ struct StartCtx {
     FactionPlan plans[kMaxFactions];
     FactionPlan animalPlan;
     int animals;
-    int fi = 0;
-    // faction cursor
-    int k = 0;
-    // index inside the current faction
+    // 0.5.13 spawn balance: factions deploy round-robin, one attempt per turn, so a blocked anchor on one side can no
+    // longer spend the whole batch while the other side waits. All per-faction cursors and anchor state live here and
+    // survive the job re-posts; the run-length guards are unchanged.
+    int fi = 0;  // rotation cursor: next faction to try
+    int k[kMaxFactions] = {};  // peds already attempted per faction
+    int anchorStep[kMaxFactions] = {};  // anchor ladder step per faction (0 = the normal anchor)
+    int noSafeRun[kMaxFactions] = {};  // consecutive KEROSENE_NOT_FOUND answers per faction (reset on success)
+    bool groupMade[kMaxFactions] = {};  // faction has spawned at least one ped this deployment
+    bool noSafeBy[kMaxFactions] = {};  // faction saw a no-safe answer this deployment
+    int madeBy[kMaxFactions] = {};  // peds this deployment has spawned per faction
     int animalsDone = 0;
+    int animalNoSafeRun = 0;  // consecutive KEROSENE_NOT_FOUND answers at the animal anchor (reset on success)
+    bool animalMade = false;
     int made = 0;
     // fighters this deployment has spawned in total
-    int noSafeRun = 0;  // consecutive KEROSENE_NOT_FOUND answers in the current group (reset on success/switch)
-    bool groupMade = false;  // the current faction/animal group has spawned at least one ped
-    bool noSafeSeen = false;  // any no-safe answer in this deployment job
-    bool failedOther = false;  // any non-no-safe spawn failure in this job
+    bool noSafeSeen = false;  // any no-safe answer in this deployment
+    bool failedOther = false;  // any non-no-safe spawn failure in this deployment
     int reserve = 0;
     // 0.5.13 review M1: peds this job still has to spawn (counted as in flight in the room maths)
     KeroVec3 centre;
     KeroVec3 anchors[kMaxFactions];
+    KeroVec3 altAnchors[kMaxFactions][kAnchorSteps];  // [faction][step]; step 0 is anchors[faction]
     SpawnSide sides[kMaxFactions];  // 0.5.13 review 1: early side per faction, snapshotted at post time
     float minRadius;
     float maxRadius;
 };
+
+// 0.5.13 spawn balance: when a side finishes the deployment well short (under half its planned peds), say so once in
+// a corner note instead of only in the log. The worker cannot call notify(); the text is queued for tickWar.
+void reportDeployShortfall(const StartCtx& ctx) {
+    char body[320];
+    size_t used = 0;
+    body[0] = 0;
+    for (int i = 0; i < ctx.planCount && i < kMaxFactions; ++i) {
+        const int planned = ctx.plans[i].count;
+        if (planned <= 0 || ctx.madeBy[i] * 2 >= planned) continue;
+        char part[144];
+        std::snprintf(part, sizeof part, "%s%s deployed %d of %d%s", used ? "; " : "", ctx.plans[i].label,
+                      ctx.madeBy[i], planned, ctx.noSafeBy[i] ? " (no safe spawn point on its side)" : "");
+        const size_t n = std::strlen(part);
+        if (used + n + 1 >= sizeof body) break;
+        std::memcpy(body + used, part, n + 1);
+        used += n;
+    }
+    if (!used) return;
+    logf(KEROSENE_LOG_WARNING, "spawn: deployed short: %s", body);
+    char msg[384];
+    std::snprintf(msg, sizeof msg, "Ped War: side deployed short: %s.", body);
+    queueNotice(msg);
+}
 
 void startJob(void* user) {
     StartCtx* ctx = static_cast<StartCtx*>(user);
@@ -4550,45 +4633,61 @@ void startJob(void* user) {
     bool stopped = false;
     int inBatch = 0;
     while (inBatch < kSpawnBatch && !stopped && !stale()) {
-        if (ctx->fi < ctx->planCount) {
-            FactionPlan& p = ctx->plans[ctx->fi];
-            if (ctx->k >= p.count) {
-                ++ctx->fi;
-                ctx->k = 0;
-                ctx->noSafeRun = 0;
-                ctx->groupMade = false;
-                continue;
+        // 0.5.13 spawn balance: round-robin over the factions that still have peds left, one attempt per turn;
+        // animals last, as before.
+        int fi = -1;
+        for (int n = 0; n < ctx->planCount; ++n) {
+            const int i = (ctx->fi + n) % std::max(1, ctx->planCount);
+            if (i >= 0 && i < kMaxFactions && ctx->k[i] < ctx->plans[i].count) {
+                fi = i;
+                break;
             }
-            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], float(g_spawnMin),
-                                        float(g_spawnMax), ctx->anchors, epoch, true, ctx->sides[ctx->fi], batch);
-            ++ctx->k;
+        }
+        if (fi >= 0) {
+            ctx->fi = (fi + 1) % std::max(1, ctx->planCount);
+            FactionPlan& p = ctx->plans[fi];
+            const int step = clampInt(ctx->anchorStep[fi], 0, kAnchorSteps - 1);
+            const int32_t rc = spawnOne(p, ctx->k[fi], fi, ctx->altAnchors[fi][step], ctx->minRadius,
+                                        ctx->maxRadius, ctx->anchors, epoch, true, ctx->sides[fi], batch);
+            ++ctx->k[fi];
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
                 stopped = true;
                 break;
             }
             if (rc == KEROSENE_NOT_FOUND) {
-                // The place, not the model: count the attempt as batch work and keep trying the remaining peds. After
-                // kNoSafeRunSkip consecutive no-safe answers skip the rest of THIS group; other factions still try.
+                // The place, not the model: count the attempt as batch work and keep trying the remaining peds.
+                // 0.5.13 spawn balance: after kNoSafeAnchorSwitch answers at one anchor try the next alternative
+                // anchor for THIS faction (its own side, nearer the zone centre); after kNoSafeRunSkip consecutive
+                // answers skip the rest of this faction for this deployment; other factions still try.
                 ++inBatch;
-                ++ctx->noSafeRun;
+                ++ctx->noSafeRun[fi];
                 ctx->noSafeSeen = true;
-                if (!ctx->groupMade) g_noSafeDeployMask.fetch_or(1u << unsigned(ctx->fi));
-                if (ctx->noSafeRun >= kNoSafeRunSkip) {
+                ctx->noSafeBy[fi] = true;
+                if (!ctx->groupMade[fi] && !stale()) g_noSafeDeployMask.fetch_or(1u << unsigned(fi));
+                if (ctx->noSafeRun[fi] >= kNoSafeRunSkip) {
                     logf(KEROSENE_LOG_WARNING,
-                         "spawn: no safe place near faction %d after %d consecutive tries; skipping its remaining %d ped(s) for this deployment",
-                         ctx->fi, ctx->noSafeRun, p.count - ctx->k);
-                    ctx->k = p.count;
-                    ctx->noSafeRun = 0;
+                         "spawn: no safe place near faction %d after %d consecutive tries (%d anchors tried); "
+                         "skipping its remaining %d ped(s) for this deployment",
+                         fi, ctx->noSafeRun[fi], kAnchorSteps, p.count - ctx->k[fi]);
+                    ctx->k[fi] = p.count;
+                    ctx->noSafeRun[fi] = 0;
+                } else if (step + 1 < kAnchorSteps && ctx->noSafeRun[fi] >= kNoSafeAnchorSwitch * (step + 1)) {
+                    ctx->anchorStep[fi] = step + 1;
+                    logf(KEROSENE_LOG_INFO,
+                         "spawn: no safe place near faction %d anchor; trying anchor %d of %d on its side "
+                         "(%.1f m from zone centre)",
+                         fi, step + 2, kAnchorSteps, double(anchorDistanceForStep(step + 1)));
                 }
                 continue;
             }
-            ctx->noSafeRun = 0;
+            ctx->noSafeRun[fi] = 0;
             if (rc == KEROSENE_OK) {
                 ++inBatch;
                 ++ctx->made;
-                ctx->groupMade = true;
-                g_noSafeDeployMask.fetch_and(~(1u << unsigned(ctx->fi)));
+                ++ctx->madeBy[fi];
+                ctx->groupMade[fi] = true;
+                if (!stale()) g_noSafeDeployMask.fetch_and(~(1u << unsigned(fi)));
             } else {
                 ctx->failedOther = true;
             }
@@ -4603,25 +4702,27 @@ void startJob(void* user) {
                 break;
             }
             if (rc == KEROSENE_NOT_FOUND) {
+                // The place, not the model: count the attempt as batch work and keep trying the remaining animals.
+                // The mask write is generation-guarded; kNoSafeRunSkip in a row still skips the rest.
                 ++inBatch;
-                ++ctx->noSafeRun;
+                ++ctx->animalNoSafeRun;
                 ctx->noSafeSeen = true;
-                if (!ctx->groupMade) g_noSafeDeployMask.fetch_or(1u << unsigned(kAnimalFaction));
-                if (ctx->noSafeRun >= kNoSafeRunSkip) {
+                if (!ctx->animalMade && !stale()) g_noSafeDeployMask.fetch_or(1u << unsigned(kAnimalFaction));
+                if (ctx->animalNoSafeRun >= kNoSafeRunSkip) {
                     logf(KEROSENE_LOG_WARNING,
                          "spawn: no safe place near the animal anchor after %d consecutive tries; skipping the remaining %d animal(s) for this deployment",
-                         ctx->noSafeRun, ctx->animals - ctx->animalsDone);
+                         ctx->animalNoSafeRun, ctx->animals - ctx->animalsDone);
                     ctx->animalsDone = ctx->animals;
-                    ctx->noSafeRun = 0;
+                    ctx->animalNoSafeRun = 0;
                 }
                 continue;
             }
-            ctx->noSafeRun = 0;
+            ctx->animalNoSafeRun = 0;
             if (rc == KEROSENE_OK) {
                 ++inBatch;
                 ++ctx->made;
-                ctx->groupMade = true;
-                g_noSafeDeployMask.fetch_and(~(1u << unsigned(kAnimalFaction)));
+                ctx->animalMade = true;
+                if (!stale()) g_noSafeDeployMask.fetch_and(~(1u << unsigned(kAnimalFaction)));
             } else {
                 ctx->failedOther = true;
             }
@@ -4629,7 +4730,9 @@ void startJob(void* user) {
             break;
         }
     }
-    const bool more = ctx->fi < ctx->planCount || ctx->animalsDone < ctx->animals;
+    bool more = ctx->animalsDone < ctx->animals;
+    for (int i = 0; i < ctx->planCount && !more; ++i)
+        if (i >= 0 && i < kMaxFactions && ctx->k[i] < ctx->plans[i].count) more = true;
     logSpawnBatch(batch, ctx->centre, ctx->anchors);
     // 0.5.13 review M1: exactly the committed peds leave the reserve (commitBatch empties the batch).
     const int committed = int(batch.size());
@@ -4640,9 +4743,13 @@ void startJob(void* user) {
     if (staleNow || stopped || !more) {
         releaseWaveReserve(epoch, ctx->reserve);  // peds this job will never spawn
         ctx->reserve = 0;
-        if (!staleNow && !stopped && ctx->made == 0) {
-            if (ctx->noSafeSeen && !ctx->failedOther) g_spawnNoSafe = true;
-            g_spawnFailed = true;
+        if (!staleNow && !stopped) {
+            if (ctx->made == 0) {
+                if (ctx->noSafeSeen && !ctx->failedOther) g_spawnNoSafe = true;
+                g_spawnFailed = true;
+            } else {
+                reportDeployShortfall(*ctx);  // 0.5.13 spawn balance: one clear note when a side ended well short
+            }
         }
         delete ctx;
         return;
@@ -4650,7 +4757,10 @@ void startJob(void* user) {
     if (g_api->post_job(g_api->context, "Ped War: deploy", startJob, ctx) != KEROSENE_OK) {
         releaseWaveReserve(epoch, ctx->reserve);
         ctx->reserve = 0;
-        if (ctx->made == 0 && !stopped) g_spawnFailed = true;
+        if (!staleNow && !stopped) {
+            if (ctx->made == 0) g_spawnFailed = true;
+            else reportDeployShortfall(*ctx);
+        }
         delete ctx;
     }
 }
@@ -4664,6 +4774,8 @@ struct WaveCtx {
     KeroVec3 anchor;
     KeroVec3 centre;   // one zone snapshot per wave, shared by the spawn anchors and the log
     KeroVec3 anchors[kMaxFactions];
+    KeroVec3 anchorsByStep[kAnchorSteps];  // 0.5.13 spawn balance: [0] is anchor, then the alternatives on this side
+    int anchorStep = 0;  // 0.5.13 spawn balance: anchor ladder step this wave is using
     unsigned epoch;
     SpawnSide side;  // 0.5.13 review 1: side snapshot taken on the UI fiber when this wave was posted
     int reserve = 0;  // 0.5.13 review M1: peds this wave/relocate job still has to spawn (counted in flight)
@@ -4693,13 +4805,24 @@ void waveJob(void* user) {
             break;
         }
         if (rc == KEROSENE_NOT_FOUND) {
-            // No safe place here: stop after kWaveNoSafeBreak consecutive answers (reserve released below) and
-            // leave this faction's anchor out of wave selection for kWaveAnchorCooldownS seconds.
+            // No safe place here: 0.5.13 spawn balance tries the next alternative anchor on this faction's side
+            // (bounded to kAnchorSteps, and that retry does not use up one of the wave's ped slots). After
+            // kWaveNoSafeBreak consecutive answers stop the wave (reserve released below) and leave this faction out of
+            // wave selection for kWaveAnchorCooldownS seconds.
             ++ctx->noSafeRun;
             if (ctx->noSafeRun >= kWaveNoSafeBreak) {
                 stopped = true;
                 stoppedByNoSafe = true;
                 break;
+            }
+            if (ctx->anchorStep + 1 < kAnchorSteps) {
+                ++ctx->anchorStep;
+                ctx->anchor = ctx->anchorsByStep[ctx->anchorStep];
+                --ctx->done;
+                logf(KEROSENE_LOG_INFO,
+                     "spawn: no safe place near faction %d anchor; trying anchor %d of %d on its side "
+                     "(%.1f m from zone centre)",
+                     ctx->faction, ctx->anchorStep + 1, kAnchorSteps, double(anchorDistanceForStep(ctx->anchorStep)));
             }
             continue;
         }
@@ -4717,7 +4840,11 @@ void waveJob(void* user) {
     releaseWaveReserve(epoch, committed);
     ctx->reserve = std::max(0, ctx->reserve - committed);
     const bool stale = g_cancelSpawn || epoch != g_warEpoch.load();
-    const bool noSafeEnded = !stale && (stoppedByNoSafe || (ctx->done >= ctx->count && ctx->noSafeRun > 0));
+    const bool trailingNoSafe = ctx->done >= ctx->count && ctx->noSafeRun > 0;
+    // 0.5.13 spawn balance review fix: the trailing case (the wave's last attempt alone answered no-safe, with no
+    // anchor alternatives left) is only a blocked anchor when the wave spawned nothing; a wave that spawned peds
+    // ends without cooling its anchor for kWaveAnchorCooldownS.
+    const bool noSafeEnded = !stale && (stoppedByNoSafe || (trailingNoSafe && ctx->made == 0));
     if (noSafeEnded) {
         // Remember the bad anchor so wave selection gives other factions a turn (bounded wait, not permanent).
         if (ctx->faction >= 0 && ctx->faction < kMaxFactions)
@@ -4731,6 +4858,11 @@ void waveJob(void* user) {
             logf(KEROSENE_LOG_WARNING,
                  "spawn: no safe place near faction %d anchor after %d consecutive tries; reinforcement wave stopped (%d of %d not spawned)",
                  ctx->faction, ctx->noSafeRun, notSpawned, ctx->count);
+    } else if (!stale && trailingNoSafe && !ctx->relocate) {
+        logf(KEROSENE_LOG_INFO,
+             "spawn: no safe place for the last %d of %d ped(s) of faction %d wave; wave ended, anchor not cooled "
+             "down",
+             std::max(0, ctx->count - ctx->made), ctx->count, ctx->faction);
     }
     if (stopped || stale || ctx->done >= ctx->count) {
         releaseWaveReserve(epoch, ctx->reserve);
@@ -4831,15 +4963,18 @@ void relocatePass() {
         if (count <= 0) continue;
         KeroVec3 anchors[kMaxFactions];
         for (int i = 0; i < kMaxFactions; ++i) anchors[i] = factionAnchor(i, g_zoneCentre);
+        KeroVec3 anchorsByStep[kAnchorSteps];  // 0.5.13 spawn balance: [0] is the normal anchor, then alternatives
+        for (int s = 0; s < kAnchorSteps; ++s) anchorsByStep[s] = factionAnchorAt(faction, g_zoneCentre, s);
         WaveCtx* ctx = new WaveCtx;
         ctx->faction = faction;
         ctx->count = count;
         ctx->modelOffset = g_waveIndex;
         ctx->plan = g_plans[faction];
-        ctx->anchor = anchors[faction];
+        ctx->anchor = anchorsByStep[0];
         ctx->centre = g_zoneCentre;
         ctx->side = spawnSideFor(faction);
         for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
+        for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorsByStep[s] = anchorsByStep[s];
         ctx->epoch = g_warEpoch.load();
         ctx->reserve = count;
         ctx->relocate = true;
@@ -9792,6 +9927,10 @@ void startWar() {
     g_spawnNoSafe = false;
     g_noSafeDeployMask = 0;
     for (int i = 0; i < kMaxFactions; ++i) g_waveAnchorCooldownUntil[i].store(0.0);
+    {
+        std::lock_guard<std::mutex> lock(g_noticeMutex);
+        g_pendingNotices.clear();  // 0.5.13 spawn balance: no queued note survives into a new war
+    }
     refreshStartLabel();
     char line[160];
     std::snprintf(line, sizeof line, "Ped War: deploying %d x %d fighters%s.", g_planCount, g_perFaction,
@@ -9909,6 +10048,8 @@ void startWar() {
     ctx->animals = g_animalCount;
     ctx->centre = g_spawnCentre;
     for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = g_anchor[i];
+    for (int i = 0; i < kMaxFactions; ++i)
+        for (int s = 0; s < kAnchorSteps; ++s) ctx->altAnchors[i][s] = factionAnchorAt(i, ctx->centre, s);
     for (int i = 0; i < kMaxFactions; ++i) ctx->sides[i] = spawnSideFor(i);
     ctx->minRadius = g_spawnMin;
     ctx->maxRadius = g_spawnMax;
@@ -11467,21 +11608,10 @@ void updateWaves(double dt) {
     const int roomWave = g_effectiveMaxAlive - alive;
     // Car, air, transport and moving-war crews still seated hold ped slots too (0.5.2, 0.5.7).
     const int roomTotal = spawnRoom(g_effectiveCap);  // 0.5.13 review M1: shared formula (owned already counted)
-    int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
-    if (count <= 0) {
-        if (!g_waveSkipLogged || g_elapsed - g_slotLogTimer >= 30.0) {
-            g_waveSkipLogged = true;
-            g_slotLogTimer = g_elapsed;
-            char usage[320];
-            slotUsageText(usage, sizeof usage);
-            logf(KEROSENE_LOG_INFO, "wave skipped: alive %d/%d, owned %d/%d; %s", alive, g_effectiveMaxAlive, owned,
-                 g_effectiveCap, usage);
-        }
-        return;
-    }
 
     // Skip an anchor whose recent wave met no safe spawn point (kWaveAnchorCooldownS); if every faction is waiting,
-    // skip this interval and try again next time.
+    // skip this interval and try again next time. The faction with the fewest fighters alive goes first, so a side
+    // that fell short gets the first reinforcement.
     int faction = -1;
     int fewest = 0;
     const double now = g_elapsed;
@@ -11493,23 +11623,57 @@ void updateWaves(double dt) {
             fewest = n;
         }
     }
+
+    int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
+    bool catchUp = false;
+    if (count <= 0 && faction >= 0 && roomTotal > 0 && roomWave <= 0) {
+        // 0.5.13 spawn balance: fair-share catch-up. When the other side(s) have filled Max alive in the zone while
+        // this side is still below its share of it (floor(Max alive / factions)), a bounded wave still goes to the
+        // short side. It never exceeds that share, the wave size, the ped cap (spawnRoom) or the in-flight reserves.
+        const int fairShare = g_effectiveMaxAlive / std::max(1, g_planCount);
+        const int deficit = fairShare - fewest;
+        if (deficit > 0) {
+            count = std::min(g_waveSize, std::min(deficit, roomTotal));
+            catchUp = count > 0;
+        }
+    }
+    if (count <= 0) {
+        if (!g_waveSkipLogged || g_elapsed - g_slotLogTimer >= 30.0) {
+            g_waveSkipLogged = true;
+            g_slotLogTimer = g_elapsed;
+            char usage[320];
+            slotUsageText(usage, sizeof usage);
+            logf(KEROSENE_LOG_INFO, "wave skipped: alive %d/%d, owned %d/%d; %s", alive, g_effectiveMaxAlive, owned,
+                 g_effectiveCap, usage);
+        }
+        return;
+    }
     if (faction < 0) return;
+    if (catchUp)
+        logf(KEROSENE_LOG_INFO,
+             "wave: fair-share catch-up for faction %d (%d alive, its share %d of max alive %d); sending %d while "
+             "alive %d/%d",
+             faction, fewest, g_effectiveMaxAlive / std::max(1, g_planCount), g_effectiveMaxAlive, count, alive,
+             g_effectiveMaxAlive);
 
     KeroVec3 centre = g_zoneCentre;
     if (g_zoneMode == 1 && g_api->player_pos(g_api->context, &centre) != KEROSENE_OK) centre = g_zoneCentre;
 
     KeroVec3 anchors[kMaxFactions];
     for (int i = 0; i < kMaxFactions; ++i) anchors[i] = factionAnchor(i, centre);
+    KeroVec3 anchorsByStep[kAnchorSteps];  // 0.5.13 spawn balance: [0] is the normal anchor, then alternatives
+    for (int s = 0; s < kAnchorSteps; ++s) anchorsByStep[s] = factionAnchorAt(faction, centre, s);
 
     WaveCtx* ctx = new WaveCtx;
     ctx->faction = faction;
     ctx->count = count;
     ctx->modelOffset = g_waveIndex;
     ctx->plan = g_plans[faction];
-    ctx->anchor = anchors[faction];
+    ctx->anchor = anchorsByStep[0];
     ctx->centre = centre;
     ctx->side = spawnSideFor(faction);
     for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
+    for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorsByStep[s] = anchorsByStep[s];
     ctx->epoch = g_warEpoch.load();
     ctx->reserve = count;
     addWaveReserve(ctx->epoch, count);  // 0.5.13 review M1: in flight until committed (or released below)
@@ -13251,6 +13415,7 @@ void tickWar(double dt) {
     // above). A timer only resets when its pass actually runs, so a due pass that is not picked this tick lands on
     // the next free tick.
     g_elapsed += dt;
+    flushPendingNotices();  // 0.5.13 spawn balance: corner notes queued by worker jobs, shown on the UI fiber
     g_pollTimer += dt;
     g_retargetTimer += dt;
     g_animalTimer += dt;

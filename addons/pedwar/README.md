@@ -467,7 +467,13 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   200 m zone. Each ped's query centre is pre-jittered by a golden-angle offset of 3-8 m, and the query carries a
   unique `seed` from a monotonic query serial that never resets between wars, plus `min_separation` 2.0 and
   `avoid_player` 8.0 when the Kerosene header provides those fields. `q.size` is always `sizeof q`, so an older
-  Kerosene simply sees the short struct. In Follow mode each deployment batch re-centres its anchors on the current
+  Kerosene simply sees the short struct. 0.5.13 spawn balance: each faction also has two alternative anchors on its
+  own sector angle, pulled toward the zone centre (`max(8 m, 0.20 x radius)` and `max(4 m, 0.10 x radius)`, never
+  farther out than its normal anchor). When a spawn query answers `KEROSENE_NOT_FOUND`, the faction moves to the next
+  alternative after 2 consecutive no-safe answers at its current anchor (deployment and waves alike; a wave's
+  anchor-switch retry does not use up one of its ped slots), so the same query flags and host safety check are used
+  and the farthest query centre stays inside `0.7 x radius` of the zone centre. An alternative anchor is only a
+  better place to ask: the host still decides what is safe. In Follow mode each deployment batch re-centres its anchors on the current
   zone, and the batch line reports the real spawn centroid (distance from the zone and offset from the anchor), so
   a batch can be checked to be centred on its own anchor. After every spawn the addon reads the real `ped_info`
   position and keeps the war's spawn list: a result within 1.5 m of another *living* ped logs
@@ -753,13 +759,24 @@ enforcement. The aim is assistance for the player character, not a police factio
   encounter ends without the 30 s cooldown and notes "Ped War: no safe place to spawn allies here. Move outside or
   to open ground and try again." (allies that spawned earlier and died keep the normal ending and in-flight stages).
   Older hosts never return it: their spawn paths are as before, while ally spawns still emit the Info breadcrumbs
-  and read `ped_info` before arming. Initial deployment tries a group's remaining peds and skips that faction (or
-  the remaining animals) only after 6 consecutive no-safe answers, still trying other factions; if nothing could be
-  deployed it stops the war with "Ped War: no safe place to spawn peds here." Reinforcement waves stop after 3
+  and read `ped_info` before arming. Initial deployment tries the factions round-robin, one attempt per turn in
+  each 3-ped job, so a blocked anchor on one side cannot spend the whole batch while the other side waits; when a
+  faction's spawn query answers no-safe it moves to its next alternative anchor (2 per faction, on its own side)
+  after 2 consecutive answers and only after 6 consecutive no-safe answers (all three anchors tried) skips that
+  faction's (or the remaining animals') peds for this deployment, still trying other factions. If nothing could be
+  deployed it stops the war with "Ped War: no safe place to spawn peds here." When a side finishes deployment with
+  fewer than half its planned peds, the log warns `spawn: deployed short: ...` and one corner note says
+  "Ped War: side deployed short: <faction> deployed A of B (no safe spawn point on its side)." (the worker queues
+  the text; the next war tick shows it, and queued notes are cleared at war start). Reinforcement waves stop after 3
   consecutive no-safe answers, skip that faction's anchor for 90 s so other factions get waves, and log the
-  shortfall; relocation respawns failing that way log how many reclaimed fighters were lost (not restored). Last
-  standing waits until no deployment/wave/relocate reserve is in flight and says when the other side could not be
-  deployed.
+  shortfall; a wave that already spawned peds and only had its last attempt answered no-safe (no alternative anchor
+  left) ends with an info line and does not cool the anchor. Wave selection still picks the faction with the fewest
+  fighters alive; when the other side(s) have filled Max alive while that faction is below its fair share
+  `floor(Max alive / factions)`, a bounded fair-share catch-up wave still goes to the short side (never more than the
+  deficit, the wave size, the ped cap or the in-flight reserves; logged `wave: fair-share catch-up ...`) instead of
+  `wave skipped`. Relocation respawns use the same alternative anchors and log how many reclaimed fighters were lost
+  (not restored) when they fail. Last standing waits until no deployment/wave/relocate reserve is in flight and says
+  when the other side could not be deployed.
 - **Logs**: `ally assist: called ...`, `ally: active ...` every 5 s while running, `ally: offer ...`,
   `ally assist: ended (...)`; per-ally breadcrumbs `ally spawn: gen G idx I: ...` (spawn call, result and actual
   position with height difference from the player, arm verdict/gun hash, adoption) are Info lines on the ally path
@@ -1503,7 +1520,11 @@ job 8 s after death, so their world-ped slots come back and a wave's room is
 the cap it logs `pedwar: capped by Kerosene limit L` (L is the live host limit, 48 by default), and the first
 wave that has no room logs `pedwar: wave skipped: alive a/max m, owned o/cap c`. The effective cap is shown on
 **Reinforcements > World ped cap** as `E peds (Kerosene limit L)`. If a spawn still returns `KEROSENE_LIMIT`, that wave
-stops, a single warning is logged, and it is not retried.
+stops, a single warning is logged, and it is not retried. 0.5.13 spawn balance: the Max alive limit counts all
+fighters in the zone, so when one side has filled it (the other side's fighters are not there yet) a wave for the
+short side may still go out, bounded to that side's fair share `floor(Max alive / factions)`: at most enough peds to
+bring it up to that share (never more than the wave size, the ped cap or the in-flight reserves), logged
+`wave: fair-share catch-up for faction F (...)`.
 
 ## Logging
 
@@ -1521,6 +1542,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   where centroid and spread come from that batch's real `ped_info` positions and cover is only the *request* (the
   addon cannot see which method the engine used). Any attempt landing within 1.5 m of another living ped this war
   adds `pedwar: stacked spawn N`. The engine logs its own covered/open placement detail.
+- Spawn balance (0.5.13): `pedwar: spawn: no safe place near faction f anchor; trying anchor s of 3 on its side (d m
+  from zone centre)` when a faction or wave moves to an alternative anchor, the skip and wave-stop warnings as
+  before, `pedwar: spawn: no safe place for the last n of m ped(s) of faction f wave; wave ended, anchor not cooled
+  down`, `pedwar: spawn: deployed short: ...` (and the corner note `Ped War: side deployed short: ...`), and
+  `pedwar: wave: fair-share catch-up for faction f (a alive, its share s of max alive m); sending c while alive a/m`.
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
 - Every 5 s: alive/dead per faction plus `police alive/dead` (the pseudo-faction of law recruits when the war has
