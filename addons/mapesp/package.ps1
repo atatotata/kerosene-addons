@@ -1,9 +1,9 @@
-# Builds MapEsp.asi and packages dist\kerosene-mapesp-v0.1.0.zip with its SHA-256.
+# Builds MapEsp.asi and packages dist\kerosene-mapesp-v0.2.0.zip with its SHA-256.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
-$asset = 'kerosene-mapesp-v0.1.0.zip'
+$asset = 'kerosene-mapesp-v0.2.0.zip'
 $addonId = 'io.github.atatotata.mapesp'
 
 & cmd.exe /c build.bat

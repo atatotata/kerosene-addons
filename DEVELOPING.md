@@ -15,7 +15,7 @@ Each addon is its own `.asi` built from the [Kerosene addon API](https://github.
   | --- | --- | --- | --- |
   | Ped War | `addons/pedwar` | `fix/toggle-combos-0.5.13` | 0.5.13-dev |
   | Bodyguards+ | `addons/bodyguards-plus` | `fix/foe-lockout-0117` | 0.1.17 |
-  | Map ESP | `addons/mapesp` | `update/kerosene-0.14.5` | 0.1.0 |
+  | Map ESP | `addons/mapesp` | `update/kerosene-0.14.5` | 0.2.0 |
   | Loot ESP | `addons/lootesp` | `update/kerosene-0.14.2` | 0.1.0 |
   | MapContrib | `addons/mapcontrib` | `update/kerosene-0.14.5` | 1.1.0 |
   | Stat Editor | `addons/statedit` | `update/kerosene-0.14.5` | 0.3.0 |
