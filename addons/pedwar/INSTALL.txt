@@ -148,7 +148,7 @@ on the Escalation & aircraft page, right after "Aircraft behaviour" (Off by
 default / 50% / Every aircraft; Circle & shoot only, no roll in Land & rappel):
 one passenger per rolled aircraft may carry a rocket launcher tracked by the
 war's Finite Ammo budget (20 rounds untracked when Finite Ammo is off) and
-prefers enemy vehicles. When the designation ends or the gunner rappels the
+prefers enemy vehicles. When the designation ends the
 launcher stays in his inventory and the game AI may pick it again without the
 round cap (the API cannot remove a weapon). Whether a seated passenger
 actually fires a launcher from a helicopter seat is unverified in game.

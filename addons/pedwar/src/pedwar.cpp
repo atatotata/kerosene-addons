@@ -6180,7 +6180,7 @@ void applyAirLauncherResults() {
             bool found = false;
             for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
                 if (!a.seatLauncher[c] || !sameHandle(a.crew[c], r.h)) continue;
-                if (!r.ok && a.seatLauncherSeq[c] != r.seq) continue;  // stale failure / timeout
+                if (!(r.ok && r.kind == 0) && a.seatLauncherSeq[c] != r.seq) continue;  // stale failure / re-equip
                 found = true;
                 if (r.kind == 0) {
                     if (r.ok && r.hash) {
