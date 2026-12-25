@@ -663,6 +663,10 @@ int ammoMeleeTries = 0;
     int repairEpisodes = 0;
     double repairNextAt = 0.0;
     bool repairExhausted = false;
+    // 0.5.13 follow-up F2: launcher re-equip attempts the tracked launcher already used, carried across repair
+    // episodes (reported back by the arm results; kLauncherRepairReequipMax bounds the total). Reset with the
+    // repair budget when weapon 0 reads in hand with rounds again, or when a different gun hash is accepted.
+    int repairLauncherTries = 0;
     // 0.5.13 launcher targeting: launcherHash = the launcher this fighter's role relies on (anti-air gunner or
     // vehicle buster), set only when the arm job confirmed the give landed (0 = no launcher confirmed). gunHash
     // mirrors it while the launcher is the tracked gun; the launcher is tracked by its explicit hash.
@@ -2390,6 +2394,9 @@ struct AmmoJobResult {
     // 0.5.13 launcher frequency (B): launcher permission held by a resupply item (keeps the faction count until
     // this result is drained or dropped: the token releases on destruction).
     std::shared_ptr<LauncherPermit> permit;
+    // 0.5.13 follow-up F2: launcher re-equip attempts already sent when the item ran (the budget carries over
+    // repair episodes instead of restarting at 0).
+    int launcherRepairTries = 0;
 };
 std::vector<AmmoJobResult> g_ammoJobResults;
 std::mutex g_ammoResultMutex;
@@ -2470,14 +2477,14 @@ void postSeatGunCheckResult(const SeatGunCheckResult& r) {
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
                     int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
                     uint32_t launcherHash = 0, bool launcherOk = false, unsigned seq = 0,
-                    std::shared_ptr<LauncherPermit> permit = nullptr) {
+                    std::shared_ptr<LauncherPermit> permit = nullptr, int launcherRepairTries = 0) {
     if (!g_api || !g_live) return;
     // 0.5.13 review 1: a seated aircraft passenger is never capped (no When Empty/resupply reaches him).
     if (isAircrewPed(h)) restoreGameAmmo(h);
     std::lock_guard<std::mutex> lock(g_ammoResultMutex);
     g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc, weapon, gunHash, epochStamp ? epochStamp : g_warEpoch.load(),
                                              upgradeOutcome, gunHashGiven, launcherHash, launcherOk, seq,
-                                             std::move(permit)});
+                                             std::move(permit), launcherRepairTries});
 }
 // Worker job: untrack a released adopted recruit (default ammo back), then hand the ped back to the game. Both steps
 // must run in that order on the worker: ped_ammo_set is worker-only and needs the ped still owned.
@@ -2985,6 +2992,7 @@ int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bo
 unsigned pushArmItem(const ArmItem& item);  // defined with the arm-queue helpers below (UI or worker fiber, mutex-guarded)
 void noteUpgradeActive(KeroHandle h, unsigned seq);  // defined with pushArmItem (mutex-guarded)
 bool isUpgradeActive(const KeroHandle& h);           // defined with pushArmItem (mutex-guarded)
+void noteRecheckActive(KeroHandle h, unsigned seq);  // 0.5.13 follow-up F2: defined with pushArmItem (mutex-guarded)
 // Worker fiber: defer the verdict once - queue an ARM_RECHECK item for about a second later (the engine
 // loadout collection may land late, so the bat is not handed out on the first look). True when queued.
 // 0.5.13 review H1: gunHash rides along so a tracked-but-holstered gun is re-equipped later.
@@ -3005,7 +3013,12 @@ bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHa
     it.keepRounds = upgrade;  // 0.5.13 re-review low: an upgrade recheck still reports a final kept/re-armed outcome
     it.notBefore = steadyNowSeconds() + kWeaponRecheckDelay;
     const unsigned recheckSeq = pushArmItem(it);
-    if (recheckSeq && upgrade) noteUpgradeActive(ped, recheckSeq);  // lane 1: still an unresolved upgrade for this fighter
+    // 0.5.13 follow-up F5: report whether the item really entered the queue (pushArmItem answers 0 when the API
+    // or the handle is gone), so the caller falls through to its fallback instead of awaiting a recheck that
+    // never runs.
+    if (!recheckSeq) return false;
+    noteRecheckActive(ped, recheckSeq);  // 0.5.13 follow-up F2: holds repair episodes while this recheck is in flight
+    if (upgrade) noteUpgradeActive(ped, recheckSeq);  // lane 1: still an unresolved upgrade for this fighter
     return true;
 }
 
@@ -3015,7 +3028,7 @@ bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHa
 // then reads in hand. Otherwise repair to the current-tier give loadout carrying the remaining rounds over, with
 // the bat only as the last resort. How often a fighter gets here is budgeted on the UI side (maybeQueueRepair:
 // exponential back-off, hard episode cap), not by per-item retry state. Returns a WPN_* code.
-// 0.5.13 review P2: a tracked launcher with rounds left that is not in hand gets that same launcher re-equipped
+// 0.5.13 review P2: a tracked launcher (rounds left or dry) that is not in hand gets that same launcher re-equipped
 // (ped_give_weapon hash ammo 0, never fresh rounds) on a bounded schedule judged on a later read (ARM_RECHECK
 // about 1 s later, at most kLauncherRepairReequipMax gives). Only after the bound does the existing carry-over
 // repair replace it (ordinary guns only, the role ends as before); never leaves the fighter unarmed for good
@@ -3091,8 +3104,7 @@ int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why
         return resolveUnconfirmed(ped, type, why, gunHash, countSeen, gunHashOut, epoch, upgrade);
     }
     if (deferAllowed && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade)) return WPN_RECHECK;
-    // 0.5.13 review follow-up: the fallback repair of a fighter whose last known gun is an ordinary T4 gun draws no
-    // launcher (unknown hash 0 keeps the full mix).
+    // 0.5.13 follow-up F4: a repair fallback never draws a launcher, whatever the remembered hash (unknown 0 too).
     return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, -1, false);  // repair: never draws a launcher
 }
 
@@ -3271,6 +3283,46 @@ bool isUpgradeActive(const KeroHandle& h) {
         if (sameHandle(e.first, h)) return true;
     return false;
 }
+// 0.5.13 follow-up F2: deferred rechecks (ARM_RECHECK) queued by deferWeaponRecheck and not answered yet: handle,
+// arm-queue seq and the steady_clock time the recheck was posted. Guarded by g_armMutex. maybeQueueRepair does not
+// start a new repair episode while a recheck for the fighter is pending or was posted within kRecheckHoldS, so a
+// running recheck chain (tracked launcher re-equips) is never restarted mid-flight; the time bound keeps a mark
+// whose result never arrives from blocking repairs for more than kRecheckHoldS.
+constexpr double kRecheckHoldS = 8.0;
+struct PendingRecheck {
+    KeroHandle h{};
+    unsigned seq = 0;
+    double postedAt = 0.0;
+};
+std::vector<PendingRecheck> g_recheckPending;
+void noteRecheckActive(KeroHandle h, unsigned seq) {
+    if (!seq) return;
+    std::lock_guard<std::mutex> lock(g_armMutex);
+    g_recheckPending.push_back(PendingRecheck{h, seq, steadyNowSeconds()});
+}
+void releaseRecheckActive(const KeroHandle& h, unsigned seq) {
+    if (!seq) return;
+    std::lock_guard<std::mutex> lock(g_armMutex);
+    for (std::size_t i = 0; i < g_recheckPending.size();) {
+        if (g_recheckPending[i].seq == seq && sameHandle(g_recheckPending[i].h, h))
+            g_recheckPending.erase(g_recheckPending.begin() + static_cast<std::ptrdiff_t>(i));
+        else
+            ++i;
+    }
+}
+bool recheckPendingFor(const KeroHandle& h) {
+    const double now = steadyNowSeconds();
+    std::lock_guard<std::mutex> lock(g_armMutex);
+    for (std::size_t i = 0; i < g_recheckPending.size();) {
+        if (now - g_recheckPending[i].postedAt >= kRecheckHoldS)
+            g_recheckPending.erase(g_recheckPending.begin() + static_cast<std::ptrdiff_t>(i));
+        else {
+            if (sameHandle(g_recheckPending[i].h, h)) return true;
+            ++i;
+        }
+    }
+    return false;
+}
 // UI drain: the result for this upgrade item (matched by handle and queue seq) has arrived; the fighter may be
 // queued for a later tier change again. Stale-war results release nothing (the list is cleared at war stop/start).
 void releaseUpgradeActive(const KeroHandle& h, unsigned seq) {
@@ -3287,13 +3339,15 @@ void releaseUpgradeActive(const KeroHandle& h, unsigned seq) {
 // the worker item also verifies the ped really holds a weapon (short re-verify, T0 give loadout, then the melee
 // bat fallback). recheckTick = the periodic 10 s re-check of a fighter already marked unarmed: it skips the
 // deferral and is not counted in the no-weapon summary counter again.
-void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false, uint32_t gunHash = 0) {
+void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false, uint32_t gunHash = 0,
+                   int launcherRepairTries = 0) {
     ArmItem it;
     it.h = ped;
     it.type = type;
     it.kind = ARM_AMMO_ONLY;
     it.recheckTick = recheckTick;
     it.gunHash = gunHash;
+    it.launcherRepairTries = launcherRepairTries;  // 0.5.13 follow-up F2: keep the launcher re-equip budget
     pushArmItem(it);
 }
 // 0.5.13 launcher frequency (B): a normal resupply may borrow the T4 launcher share only while the faction's
@@ -3533,6 +3587,9 @@ const double kRepairBackoffBase = 10.0;
 const double kRepairBackoffMax = 120.0;
 void maybeQueueRepair(Fighter& f) {
     if (!hasGiveWeapon() || f.repairExhausted) return;
+    // 0.5.13 follow-up F2: never start a repair episode while a recheck for this fighter is pending or was just
+    // posted (a tracked launcher's recheck chain); the empty pass used to start a fresh episode mid-chain.
+    if (recheckPendingFor(f.h)) return;
     if (g_elapsed < f.repairNextAt) return;
     if (f.repairEpisodes >= kRepairMaxEpisodes) {
         f.repairExhausted = true;
@@ -3550,7 +3607,7 @@ void maybeQueueRepair(Fighter& f) {
     ++f.repairEpisodes;
     const int shift = std::min(f.repairEpisodes - 1, 4);
     f.repairNextAt = g_elapsed + std::min(kRepairBackoffMax, kRepairBackoffBase * double(1 << shift));
-    queueAmmoOnly(f.h, f.type, f.unarmed, f.gunHash);
+    queueAmmoOnly(f.h, f.type, f.unarmed, f.gunHash, f.repairLauncherTries);  // F2: carries the launcher re-equip budget
 }
 
 // UI fiber: drain the worker's melee/resupply/no-weapon outcomes into the fighters (clears pending flags, counts
@@ -3566,6 +3623,7 @@ void applyAmmoResults() {
     for (const AmmoJobResult& r : results) {
         // 0.5.13 lane 1: an upgrade item's final answer freed this fighter for a later tier rise (seq-matched).
         releaseUpgradeActive(r.h, r.seq);
+        releaseRecheckActive(r.h, r.seq);  // 0.5.13 follow-up F2: a deferred recheck's answer frees the repair hold
         // 0.5.13-dev repair (review 2): a seated aircraft passenger's actual allowed seat gun from any give
         // result (fallback, resupply, repair, VF5 switch) becomes the gun re-checked for him; the first read
         // waits kSeatGunSettleS after the give. Results are never routed to Fighters for a seated passenger.
@@ -3602,6 +3660,9 @@ void applyAmmoResults() {
         if (r.epoch != g_warEpoch.load()) continue;  // 0.5.13 review low: a result from an earlier war is ignored
         if (!fp || !fp->alive || fp->despawned) continue;
         Fighter& f = *fp;
+        // 0.5.13 follow-up F2: launcher re-equip attempts carry over repair episodes (a new episode never resets
+        // the count; a larger count reported by the worker replaces it).
+        if (r.launcherRepairTries > f.repairLauncherTries) f.repairLauncherTries = r.launcherRepairTries;
         // 0.5.13 review M2: upgrades are counted here, from the worker's verdict, not at queue time (a fighter that
         // kept its old tracked gun is "kept", not upgraded).
         if (r.upgradeOutcome == 1) g_upgradeKept.fetch_add(1);  // kept the old tracked gun
@@ -3636,6 +3697,7 @@ void applyAmmoResults() {
             const bool reported = r.gunHashGiven || r.gunHash != 0;
             if (reported) {
                 if (f.launcherHash && !r.launcherHash && r.gunHash != f.launcherHash) noteOtherGun(r.gunHash);
+                if (f.gunHash != r.gunHash) f.repairLauncherTries = 0;  // 0.5.13 follow-up F2: a different tracked gun
                 f.gunHash = r.gunHash;
                 if (f.upgradeEquipHash && r.gunHash != f.upgradeEquipHash) f.upgradeEquipHash = 0;
             } else if ((r.kind == ARM_MELEE || r.weapon == WPN_MELEE || r.weapon == WPN_UNARMED)) {
@@ -3823,6 +3885,7 @@ void ammoEmptyPass() {
             f.repairEpisodes = 0;
             f.repairNextAt = 0.0;
             f.repairExhausted = false;
+            f.repairLauncherTries = 0;  // 0.5.13 follow-up F2: fresh launcher re-equip budget with the repair budget
             f.upgradeEquipHash = 0;  // lane 1 fix: tracked gun read in hand, no repair hold needed
             continue;
         }
@@ -4066,9 +4129,11 @@ void armJob(void* user) {
         // 0.5.13 review F1: an upgrade recheck (ARM_RECHECK queued by deferWeaponRecheck with upgrade=true) holds a
         // mark too, not only an upgrade ARM_ARM item. releaseUpgradeActive matches the item's own seq and handle, so
         // a newer mark belonging to another item is never released.
-        for (const ArmItem& it : ctx->items)
+        for (const ArmItem& it : ctx->items) {
+            if (it.kind == ARM_RECHECK) releaseRecheckActive(it.h, it.seq);  // 0.5.13 follow-up F2
             if (it.keepRounds && (it.kind == ARM_ARM || it.kind == ARM_RECHECK))
                 releaseUpgradeActive(it.h, it.seq);
+        }
         if (g_armBusyEpoch.load() == ctx->epoch) g_armBusy = false;
         delete ctx;
         return;
@@ -4085,6 +4150,7 @@ void armJob(void* user) {
         // seq + handle, so a newer mark for the same fighter (another item) is left alone.
         const bool holdsUpgradeMark = it.keepRounds && (it.kind == ARM_ARM || it.kind == ARM_RECHECK);
         const auto dropUpgrade = [&]() {
+            if (it.kind == ARM_RECHECK) releaseRecheckActive(it.h, it.seq);  // 0.5.13 follow-up F2
             if (holdsUpgradeMark) releaseUpgradeActive(it.h, it.seq);
         };
         // 0.5.13 re-review low: each item is checked against its own war epoch (a deferred item may outlive
@@ -4161,7 +4227,8 @@ void armJob(void* user) {
                         w = ensureWorkerWeapon(it.h, it.type, ammoRc, "arm set", true, true, &gh, it.gunHash, itemEpoch);
                     }
                     const bool hashGiven = gaveRan && (w == WPN_ARMED || w == WPN_MELEE || w == WPN_UNARMED);
-                    postAmmoResult(it.h, ARM_AMMO_ONLY, rc, w, gh, 0, itemEpoch, hashGiven, 0, false, it.seq);
+                    postAmmoResult(it.h, ARM_AMMO_ONLY, rc, w, gh, 0, itemEpoch, hashGiven, 0, false, it.seq, nullptr,
+                                   it.launcherRepairTries);
                 } else if (it.kind == ARM_RECHECK) {
                     // 0.5.12 review: the short re-verify (~1 s after the arm step found nothing in hand). The
                     // engine loadout collection may have landed meanwhile. A real gun → armed; still nothing →
@@ -4201,7 +4268,8 @@ void armJob(void* user) {
                         else outcome = 3;
                     }
                     const bool hashGiven = w == WPN_ARMED && gh != 0 && gh != it.gunHash;
-                    postAmmoResult(it.h, ARM_RECHECK, rc, w, gh, outcome, itemEpoch, hashGiven, 0, false, it.seq);
+                    postAmmoResult(it.h, ARM_RECHECK, rc, w, gh, outcome, itemEpoch, hashGiven, 0, false, it.seq, nullptr,
+                                   it.launcherRepairTries);
                 } else if (it.kind == ARM_MELEE) {
                     // 0.5.5 melee: Kerosene stripped the empty primary. Give the proven bat (not equipped: the game
                     // falls back to the sidearm), then, once per fighter (type 1), re-give and equip the T0 sidearm
@@ -4948,7 +5016,7 @@ void armJob(void* user) {
                         else outcome = 3;
                     }
                     postAmmoResult(it.h, ARM_ARM, rc, w, gh, outcome, itemEpoch, gaveRan && w != WPN_UNKNOWN, 0, false,
-                                   it.seq);
+                                   it.seq, nullptr, it.launcherRepairTries);
                 }
             }
     // 0.5.13 review low: only the job that owns the busy flag clears it (a stale-war job never clears a new job).
@@ -6456,10 +6524,12 @@ void relocatePass() {
         }
         const float d = dist3(f.pos, g_zoneCentre);
         // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals,
-        // AA gunners and truce police (adopted: never despawned) are left alone until they unload. At most
+        // AA gunners, truce police (adopted: never despawned) and a rappel passenger still dropping (0.5.13
+        // follow-up F3: off the ropes and armed by the dropping clear, never reclaimed mid-drop) are left alone
+        // until they unload. At most
         // kReclaimPerPass per pass (0.5.3).
         if (d > reclaimLine && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole &&
-            !f.truceCop && !f.wantedCop && !f.allyAssist) {
+            !f.truceCop && !f.wantedCop && !f.allyAssist && !f.dropping) {
             if (f.recruit) {
                 releaseRecruit(f, "left the zone");
             } else {
@@ -11474,6 +11544,9 @@ bool playerAlliedFaction(int faction) {
     return wantedAllyFaction(faction) || (g_role == 1 && faction == 0);  // wanted alliance, or Join faction A
 }
 bool aaAircraftHostile(int faction, const AircraftRun& a) {
+    // 0.5.13 follow-up F1: an aircraft flying out after its drop (AIR_LEAVE) is never an AA target; returning
+    // false here drops it at both the pick and the keep check and releases its crew on the next AA pass.
+    if (a.state == AIR_LEAVE) return false;
     if (areEnemiesEx(faction, false, a.faction, a.crewHoldout[0])) return true;
     if (!g_truceActive || !g_warPoliceTruce) return false;
     if (!isPartnerFaction(faction) || !isPartnerFaction(a.faction)) return false;
@@ -12321,6 +12394,7 @@ void startWar() {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
+        g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);  // 0.5.13 review low: an older war's job cannot own (or clear) this war's busy flag
@@ -12657,6 +12731,7 @@ void stopWar(const char* reason) {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
+        g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);
@@ -19136,10 +19211,15 @@ void buildMenus() {
                                        "Send air waves on their own timer once the war reaches tier 3. Needs "
                                        "Escalation on and Max tier 3 or more. Off by default.",
                                        g_escAircraft, onEscAircraft, nullptr));
-            saveItem(g_api->add_int(ctx, g_escMenu, "Max aircraft", "How many aircraft may be alive at once (1-2).",
+            saveItem(g_api->add_int(ctx, g_escMenu, "Max aircraft",
+                                    "How many aircraft may be active at once (1-2); an aircraft flying out after its "
+                                    "drop takes no slot.",
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
             saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft behaviour",
-                                     "Circle & shoot: orbit the fight and fire. Land & rappel: drop fighters off. "
+                                     "Circle & shoot: orbit the fight and fire. Land & rappel: fly to the faction "
+                                     "anchor, land and drop fighters off below 15 m, holding there a bounded time "
+                                     "(if that takes too long it drops nobody and circles). Once its crew is down, or "
+                                     "it has no passenger left, the aircraft flies away and is removed. "
                                      "Passengers also try a stronger seat gun (T2 rifles, T3/T4 M350 then rifles) "
                                      "before the normal seat gun; seat use of rifles/MGs is unverified in game. "
                                      "Firing from the seats needs a newer Kerosene and is unverified in game.",
@@ -19433,6 +19513,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
+        g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);
@@ -19663,6 +19744,7 @@ void addonShutdown() {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
+        g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);

@@ -563,7 +563,8 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   (`0x1FEF3CBD`, the Hauners H-AT Kerosene's Heavy set uses, then `0xBC1A27DB`; the old
   `0x86F4CC1D`/`0xFFE8A461` hashes are not giveable to peds in this build). Any hash that
   fails three gives is blacklisted and skipped, and gunners fall back to `ped_arm_set` Heavy
-  without retrying. Only hostile aircraft count: hostility uses the truce/holdout-aware
+  without retrying. Only hostile aircraft that are not flying out after their drop count: hostility uses the
+  truce/holdout-aware
   `areEnemiesEx`, so a truce that starts mid-engagement makes partner gangs drop each other's
   aircraft on the next 3 s pass (truce police traffic stays a valid target). Anti-air alone also
   treats a rival partner gang's aircraft as hostile during a police truce (a separate helper;
@@ -993,7 +994,7 @@ tier 4 an ordinary fighter draws one primary at random, and the saved **Launcher
 page sets the launcher's exact share of that draw: Low 10 %, Normal 20 % (default) or High 30 %; the ordinary guns
 keep their 40:15:20:10:5 proportions, so assault rifles get 55 / 48.9 / 42.8 %, LMGs 20 / 17.8 / 15.6 %,
 marksman and sniper rifles 15 / 13.3 / 11.7 % and launchers 10 / 20 / 30 %, and High means more explosions in game.
-The setting is saved, clamped on load (old saves keep Normal) and applies to later draws without a restart, and
+The setting is saved, clamped on load (a save without this setting loads Normal, 20 %) and applies to later draws without a restart, and
 police and allied factions use the same tier-4 draw and the same setting. A resupply of an ordinary gun holder may
 draw a launcher only while that faction's other living launcher carriers plus queued resupplies stay below the
 larger of 1 or its percentage of living fighters; for a carrier who is resupplying he does not count himself, and
@@ -1129,7 +1130,9 @@ re-issuing `air_task` every 10 s and ordering passengers to fight the nearest en
 to the faction anchor at 40 m, lands only close to it, and lets each passenger off only below 15 m and close
 to the anchor, then holds at the anchor until every passenger is down or for a bounded time. If the landing
 takes too long it drops nobody and falls back to **Circle & shoot** with the gunners aboard.
-Dropped passengers get no orders or weapon changes until they are off the ropes.
+Dropped passengers get no orders or weapon changes until they are off the ropes, and relocate passes do not
+reclaim them while they are dropping. Passengers still aboard when the hold times out are despawned where they
+are; the aircraft then flies off.
 The helicopter then flies far from the zone and the player and is removed once far enough or after a timeout,
 logging `leaving` and `left` with the reason, distance and altitude. A leaving helicopter takes no Max aircraft
 slot (at most two extra in total), still counts as a world vehicle and keeps its pilot in the ped cap, and is
@@ -1233,13 +1236,16 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   armed: the worker re-equips that same gun with `ped_give_weapon(hash, ammo 0, equip)` (Kerosene hands out a
   single round for 0 and does not change the tracked count). The give answers OK once the ped owns the gun,
   even when the equip failed, so it only counts as armed once weapon 0 reads in hand (the re-equip hands back
-  one real round outside the tracker). For a tracked launcher with rounds left, up to three bounded re-equips of
-  that same launcher (ammo 0, about 1 s apart, each judged on a later read and never fresh rounds) are tried
-  before the normal current-tier repair replaces it, carrying the remaining rounds over instead of a fresh
-  budget; the summary counts launchers replaced by a repair. Every automatic repair (tracked-gun re-equip/carry-over,
-  or an untracked empty-handed fighter) is a budgeted repair episode decided on the UI side: exponential
+  one real round outside the tracker). For a tracked launcher that is not in hand (whatever rounds it has left),
+  up to three bounded re-equips of that same launcher (ammo 0, about 1 s apart, each judged on a later read and
+  never fresh rounds) are tried before the normal current-tier repair replaces it, carrying the remaining rounds
+  over instead of a fresh budget; the summary counts launchers replaced by a repair. That re-equip count carries
+  across repair episodes. Every automatic repair (tracked-gun re-equip/carry-over, or an untracked empty-handed
+  fighter) is a budgeted repair episode decided on the UI side: exponential
   back-off between episodes (10 s, 20 s, 40 s, ..., capped) and a hard cap of three episodes per fighter; after
-  that no more guns are given to that fighter - at most one bat attempt, logged once. The budget resets only
+  that no more guns are given to that fighter - at most one bat attempt, logged once. No new episode is started
+  while a recheck for that fighter is pending or was just posted (a launcher recheck chain is not restarted
+  mid-flight). The budget (and the launcher re-equip count) resets only
   when the periodic read confirms weapon 0 in hand with rounds again, never because a give answered OK. New
   spawns, a real Resupply and tier upgrades are not repairs and are neither blocked nor budgeted. The finite
   cap never re-sets an already tracked gun to the full budget (a holstered-then-drawn gun is not refilled), and
