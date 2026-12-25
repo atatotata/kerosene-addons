@@ -10533,7 +10533,9 @@ void startWar() {
     // the next war does not spend three failed gives rediscovering a bad hash. addonInit clears it on reload.
     g_airSent = g_airLost = g_airRappelled = 0;
     g_huntOrders = g_huntMoves = g_huntFights = g_huntSearches = g_huntStuckTotal = 0;  // 0.5.13 manhunt
-    g_huntIdlePeds = g_huntIdleDetects = g_huntIdleUp = g_huntIdleCloseIns = g_huntIdleSwitches = 0;  // 0.5.13 idle-in-combat state
+    g_huntIdlePeds = g_huntIdleDetects = g_huntIdleUp = g_huntIdleCloseIns = g_huntIdleSwitches = 0;  // 0.5.13 idle-in-combat counters, per war
+    if (g_huntAllyOn)  // an ally call already hunting when this war starts: re-base its summary counters (zero now)
+        for (int& b : g_huntAllyBase) b = 0;
     g_huntWarStarts = g_huntDeathsActive = 0;
     g_huntWarTime = 0.0;
     g_huntAmbientCount = 0;
@@ -15786,8 +15788,10 @@ void allyOnShutdown() {
 //    ambient/ally targets) plus one baseline sample at window start. Budget: 1 close-in per target; 4 full-rate
 //    actions per ped per hunt 12 s apart, then a slow retry every 50 s (never a full stop; budget and back-off
 //    survive a momentary exclusion). State resets at war start/stop, truce hunt clear, ally call end, target change
-//    (per-target fields) and off; counters: flagged now, detected (newly flagged), of those other-floor, close-ins,
-//    switches.
+//    (per-target fields) and off; every fighter's hunt state is reset, also those in mode 0. Counters: flagged now
+//    (current state, cleared with the hunt); detection episodes (a ped flagged again after a close-in or switch
+//    counts again), of those other-floor, close-ins, switches - cumulative per war like g_huntOrders, zeroed only at
+//    war start, so truce end / ally end never wipe them.
 //  - slicing: each tick while serving: one O(n) claims scan, <= 2 war hunters + 1 ally hunter round robin, no
 //    ped_info for target picking (ambient positions come from the truce scan; only the chosen ambient target is
 //    validated with one ped_info), one O(n) state line every 10 s.
@@ -15831,8 +15835,8 @@ double g_huntLastEnemyAt[3] = {-1e9, -1e9, -1e9};
 size_t g_huntCursorWar = 0, g_huntCursorAlly = 0;
 int g_huntOrders = 0, g_huntMoves = 0, g_huntFights = 0, g_huntSearches = 0, g_huntStuckTotal = 0;
 int g_huntIdlePeds = 0;        // currently flagged idle-in-combat (set by the 10 s log line)
-int g_huntIdleDetects = 0;     // peds newly flagged idle-in-combat since the counters were cleared
-int g_huntIdleUp = 0;          // of those detections: target another floor (|dz| > 3 m) at flag time
+int g_huntIdleDetects = 0;     // idle-in-combat detection episodes (flag events, NOT distinct peds: a ped flagged again after a close-in or switch counts again) since the counters were cleared
+int g_huntIdleUp = 0;          // of those detection episodes: target another floor (|dz| > 3 m) at flag time
 int g_huntIdleCloseIns = 0, g_huntIdleSwitches = 0;  // 0.5.13 idle-in-combat cumulative counters
 int g_huntWarStarts = 0, g_huntDeathsActive = 0;
 int g_huntAllyBase[9] = {};    // order and idle-in-combat counters when the current ally hunt began
@@ -15905,7 +15909,12 @@ void manhuntResetFighter(Fighter& f) {
 void manhuntClearAll(bool restoreOrders) {
     bool anyWar = false, anyAlly = false;
     for (Fighter& f : g_fighters) {
-        if (f.huntMode == 0) continue;
+        if (f.huntMode == 0) {
+            // No hunt order to restore, but the fighter may still hold idle state from this hunt (just switched
+            // target, cooling, budget spent): reset every fighter's hunt state, not only those in a hunt mode.
+            manhuntResetFighter(f);
+            continue;
+        }
         const bool wasAlly = f.allyAssist;
         const bool running = f.huntMode != 1 && !manhuntExcluded(f);
         manhuntResetFighter(f);
@@ -15936,7 +15945,7 @@ void manhuntClearAll(bool restoreOrders) {
         g_huntServing = false;
         logLine(KEROSENE_LOG_INFO, "manhunt: off; hunt orders cleared");
     }
-    g_huntIdlePeds = g_huntIdleDetects = g_huntIdleUp = g_huntIdleCloseIns = g_huntIdleSwitches = 0;  // 0.5.13 idle-in-combat state cleared with the hunt
+    g_huntIdlePeds = 0;  // current-state count only: the cumulative idle counters are per war, like g_huntOrders
     if (restoreOrders) {
         if (g_warActive && anyWar) { retargetAll(); g_retargetTimer = 0.0; }
         if (g_allyActive && anyAlly) allyRetargetAll();
@@ -16174,8 +16183,8 @@ bool huntIdleCheck(Fighter& f, bool ally, const KeroHandle& tgt, const KeroVec3&
         f.huntIdleSampleAt = g_huntNow;  // keep the 2 s sample spacing across a weak reset
         return false;
     }
-    if (!f.huntIdle) {  // newly flagged idle: one detection; other-floor tells whether the diagnosis holds in game
-        f.huntIdle = true;
+    if (!f.huntIdle) {  // newly flagged idle: one detection episode (not a distinct-ped count); other-floor tells
+        f.huntIdle = true;  // whether the diagnosis holds in game
         ++g_huntIdleDetects;
         if (std::fabs(tpos.z - f.pos.z) > kHuntIdleFloorDz) ++g_huntIdleUp;
     }

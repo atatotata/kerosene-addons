@@ -715,8 +715,11 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
   still be re-tasked. No shooting flag or line-of-sight call exists. Limits: 1 close-in per target, 4 actions per
   ped per hunt 12 s apart then a 50 s slow retry, samples every 2 s per suspect in the existing hunter slice only,
   existing exclusions and truce unchanged, state reset at war start/stop, truce clear, toggle off, ally call end and
-  target change. Log: `idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W` in the
-  10 s line and the war/ally summaries. Not verified in game.
+  target change. Cumulative counters are per war (cleared at war start, like the order counters), so a truce end or
+  ally end never wipes them; the war summary counts the whole war and an ally summary its own ally call. Log:
+  `idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W` in the 10 s line and the
+  war/ally summaries; `detected` counts flag episodes, not distinct peds (a ped flagged again after a close-in or
+  switch counts again). Not verified in game.
 - **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
   avg dist D m, orders N, idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
