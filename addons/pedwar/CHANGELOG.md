@@ -94,8 +94,8 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   of hand, tracked rounds stayed 5); no host or ABI change was made; why the game does not report it in hand is
   unproven, so the fallback is unchanged and diagnostics were added instead: the worker now reads weapon 0 right
   after the arm give and after each re-equip give, and the arm line ends with `in hand | out of hand, held read rc
-  R | in hand unknown` (rc 0 = tracked launcher in hand, 11 = another untracked weapon in hand, 2 = nothing in
-  hand, 1 = the give failed; `in hand unknown` = Finite Ammo off or no `ped_ammo_get`, nothing read: never counted
+  R | in hand unknown` (rc 0 = tracked launcher in hand, 11 = unarmed or another, untracked weapon (this
+  code cannot tell which), 2 = the game returned no held-weapon value, 1 = the give failed; `in hand unknown` = Finite Ammo off or no `ped_ammo_get`, nothing read: never counted
   in `armed` or stamped as in hand, orders/fallback unchanged); each failed re-equip verdict logs `air N: seat S
   launcher re-equip G/3 did not put it in hand (T rounds tracked, held read rc R, S s after the give)`; a launcher
   confirmed in hand and then found gone logs once `air N: seat S launcher left the hand (last in hand S s

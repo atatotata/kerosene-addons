@@ -2005,8 +2005,8 @@ struct AirLauncherResult {
     unsigned seq = 0;    // arm-queue seq of the item that produced this result (stale results are dropped)
     unsigned epoch = 0;  // war the result belongs to
     // 0.5.13 launcher-hold diagnostic: what the weapon-0 ammo read (`ped_ammo_get(ped, 0)`) answered at the verdict
-    // (KEROSENE_OK = the tracked launcher was the weapon in hand, KEROSENE_UNSUPPORTED = another, untracked weapon
-    // was in hand, KEROSENE_BAD_ARG = nothing in hand, KEROSENE_ERROR = the give itself failed) and the tracked
+    // (KEROSENE_OK = the tracked launcher was the weapon in hand, KEROSENE_UNSUPPORTED = unarmed or another,
+    // untracked weapon, KEROSENE_BAD_ARG = no held-weapon value from the game, KEROSENE_ERROR = the give itself failed) and the tracked
     // launcher rounds at the verdict (-1 = untracked / read failed). kHeldNotRead = no read was made (Finite Ammo
     // off or ped_ammo_get missing): in hand is then unknown, never "in hand".
     int32_t heldRc = kHeldNotRead;
@@ -4663,7 +4663,7 @@ void reportDeployShortfall(const StartCtx& ctx) {
         if (planned <= 0 || ctx.madeBy[i] * 2 >= planned) continue;
         char part[144];
         std::snprintf(part, sizeof part, "%s%s deployed %d of %d%s", used ? "; " : "", ctx.plans[i].label,
-                      ctx.madeBy[i], planned, ctx.noSafeBy[i] ? " (no safe spawn point on its side)" : "");
+                      ctx.madeBy[i], planned, ctx.noSafeBy[i] ? " (no safe spawn)" : "");
         const size_t n = std::strlen(part);
         if (used + n + 1 >= sizeof body) break;
         std::memcpy(body + used, part, n + 1);
@@ -6570,8 +6570,8 @@ void applyAirLauncherResults() {
                         // 0.5.13 launcher-hold diagnostic: one line per re-equip give (bounded by the 3-attempt cap,
                         // at least kAirLauncherEquipGapS apart per seat): the give landed or failed, the tracked
                         // rounds, what the weapon-0 read answered, and the seconds from the give to the verdict.
-                        // KEROSENE_OK would have been r.ok; KEROSENE_UNSUPPORTED = another, untracked weapon is in
-                        // hand; KEROSENE_BAD_ARG = nothing in hand; KEROSENE_ERROR = the give itself failed.
+                        // KEROSENE_OK would have been r.ok; KEROSENE_UNSUPPORTED = unarmed or another,
+                        // untracked weapon; KEROSENE_BAD_ARG = no held-weapon value; KEROSENE_ERROR = the give itself failed.
                         logf(KEROSENE_LOG_INFO,
                              "air %d: seat %d launcher re-equip %d/%d did not put it in hand (%d rounds tracked, held read rc %d, %.1f s after the give)",
                              a.index, c, a.seatLauncherGives[c], kAirLauncherEquipMax, int(r.tracked), int(r.heldRc),
