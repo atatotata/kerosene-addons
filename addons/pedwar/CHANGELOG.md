@@ -83,6 +83,28 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
   `g_noSafeDeployMask` writes and clears in `startJob` are guarded by `!stale()`, so a job from a stopped, cancelled
   or restarted war cannot set or clear the new war's mask. (No crash fix is claimed.)
 
+- **Aircraft launcher hold: honest in-hand accounting and diagnostics (0.5.13-dev, build-validated only, not verified
+  in game)**: in the 2026-12-24 game log (build 833e380) the launcher give landed and the launcher stayed tracked
+  (5 rounds) on all four rolled aircraft. That build read weapon 0 only in the maintenance pass (first run in the
+  same tick as the arm verdict, then every tick), after each re-equip give and in the 10 s combat report; none of
+  those reads reported the launcher in hand, so every re-equip verdict failed its in-hand check, each designation
+  ran into the re-equip cap about 12 s after arming, fell back to the T2 seat gun and never issued a launcher
+  order. No addon pass that would take the weapon away was found in the code (the T2 seat gun is not queued for
+  the launcher seat, no tier-upgrade or crew-arm pass touches aircraft crew, no launcher order is issued while out
+  of hand, tracked rounds stayed 5); no host or ABI change was made; why the game does not report it in hand is
+  unproven, so the fallback is unchanged and diagnostics were added instead: the worker now reads weapon 0 right
+  after the arm give and after each re-equip give, and the arm line ends with `in hand | out of hand, held read rc
+  R | in hand unknown` (rc 0 = tracked launcher in hand, 11 = another untracked weapon in hand, 2 = nothing in
+  hand, 1 = the give failed; `in hand unknown` = Finite Ammo off or no `ped_ammo_get`, nothing read: never counted
+  in `armed` or stamped as in hand, orders/fallback unchanged); each failed re-equip verdict logs `air N: seat S
+  launcher re-equip G/3 did not put it in hand (T rounds tracked, held read rc R, S s after the give)`; a launcher
+  confirmed in hand and then found gone logs once `air N: seat S launcher left the hand (last in hand S s
+  earlier; T rounds tracked, held read rc R)`; the 10 s combat line shows `out of hand, held rc R` or `armed, in
+  hand unknown`. The war summary's `aircraft launchers: ... armed A` now counts designations where the tracked
+  launcher was read as the weapon in hand at least once (previously it counted the landed give), so a give that
+  never reaches the hand no longer counts or logs as armed; `failed to arm` stays "never got a tracked launcher
+  given"; with untracked ammo or no `ped_ammo_get` the summary reads `armed A (in hand not verified: untracked
+  ammo or no ped_ammo_get, not a failure)`. README updated; firing from the seat stays unverified in game.
 - **No safe spawn point from Kerosene `spawn_ped_placed` (0.5.13-dev, compiled only, not tested ingame; needs a
   future host that returns `KEROSENE_NOT_FOUND` for placement)**: `KEROSENE_NOT_FOUND` now returns from `spawnOne`
   without blacklisting the model and without trying other models. Initial deployment keeps trying a group's
