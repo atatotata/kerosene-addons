@@ -495,6 +495,11 @@ int ammoMeleeTries = 0;
     // tracker can be read by hash while the gun is holstered (ped_ammo_get with an explicit hash), so a ped that
     // merely put its gun away is not mistaken for an empty-handed one.
     uint32_t gunHash = 0;
+    // 0.5.13 lane 1 fix: set while an upgrade LANDED but the immediate weapon-0 read did not show it in hand;
+    // the delayed ARM_EQUIP_CHECK (~1 s) owns the confirm until its result arrives or the deadline passes. The
+    // budgeted no-weapon repair stays off in that short window so a slow equip is not answered with a loadout give.
+    uint32_t upgradeEquipHash = 0;
+    double upgradeEquipDeadline = 0.0;
     bool truceGoTo = false;  // 0.5.13: one own-position ped_go_to already issued this truce (old-target precaution)
     // 0.5.13 wanted alliance: orderedPlayer = the last fight order retargetAll gave this fighter was the player,
     // so a hold order is due once the player stops being a valid target; playerFixUntil = cooldown before the
@@ -1438,7 +1443,7 @@ struct ArmItem {
     // notBefore = steady_clock seconds before which the item waits in the queue.
     bool giveTried = false;
     bool recheckTick = false;
-    bool keepRounds = false;  // 0.5.13 L2: tier-rise upgrade item; a finite fighter still holding a tracked gun is left as is
+    bool keepRounds = false;  // 0.5.13 L2: tier-rise upgrade item; with Finite Ammo the worker gives the new tier loadout and only falls back to keeping the old tracked gun if that give fails
     bool aircrew = false;     // 0.5.13 air combat: seated aircrew get a weapon usable from a seat (tier capped at T2)
     double notBefore = 0.0;
     uint32_t gunHash = 0;  // 0.5.13 (A): the fighter's last known primary hash (0 = unknown), for hash reads
@@ -1476,7 +1481,10 @@ enum {
     // (result via the air launcher result list, never postAmmoResult); ARM_AIR_LAUNCHER_EQUIP = put his tracked
     // launcher back in hand (ammo 0 re-equip only, no tracking set, so no refill).
     ARM_AIR_LAUNCHER = 8,
-    ARM_AIR_LAUNCHER_EQUIP = 9
+    ARM_AIR_LAUNCHER_EQUIP = 9,
+    // 0.5.13 lane 1 fix: ARM_EQUIP_CHECK = one bounded delayed (~1 s) confirm for an upgrade that already LANDED
+    // (keepRounds false; at most one ammo-0 re-equip of gunHash, never a ped_ammo_set or a loadout give).
+    ARM_EQUIP_CHECK = 10
 };
 // 0.5.12: what an arm step found the ped holding (AmmoJobResult.weapon / armSpawnedFighter result).
 enum {
@@ -1494,6 +1502,11 @@ double steadyNowSeconds() {
 }
 std::vector<ArmItem> g_armPending;
 std::mutex g_armMutex;
+// 0.5.13 lane 1: upgrade items (keepRounds + ARM_ARM) already popped into an in-flight job (or deferred recheck)
+// whose result has not been drained yet: handle + arm-queue seq. Guarded by g_armMutex. A tier rise while an
+// upgrade is in flight does not queue a second item for that fighter (the in-flight item gives the latest tier
+// through armItemTier), so one tier change costs at most one give per fighter.
+std::vector<std::pair<KeroHandle, unsigned>> g_upgradeActive;
 std::atomic<unsigned> g_armItemSeq{0};  // 0.5.13 B3: arm queue sequence (stamp for ArmItem.seq / Fighter.launcherRoleSeq)
 std::atomic<bool> g_armBusy{false};
 std::atomic<unsigned> g_armBusyEpoch{0};  // 0.5.13 review low: war the in-flight arm job belongs to
@@ -1941,10 +1954,11 @@ enum {
     AMMO_WARN_FIGHTS = 6,         // 0.5.12: no-gun fighters ordered to fight this retarget pass
     AMMO_WARN_UNSUPPORTED = 7,    // 0.5.13 final review M-C: weapon 0 read UNSUPPORTED without the ARMED flag
     AMMO_WARN_LAUNCHER = 8,       // 0.5.13: launcher assignment / confirm / target-kind / re-equip lines
-    AMMO_WARN_COUNT = 9
+    AMMO_WARN_UPGRADE = 9,        // 0.5.13 lane 1: tier-rise upgrade gave a new gun / kept the old one
+    AMMO_WARN_COUNT = 10
 };
 std::mutex g_ammoWarnMutex;
-double g_ammoWarnAt[AMMO_WARN_COUNT] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
+double g_ammoWarnAt[AMMO_WARN_COUNT] = {-1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9};
 bool ammoWarnDue(int reason) {
     if (reason < 0 || reason >= AMMO_WARN_COUNT) return false;
     const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2453,6 +2467,7 @@ const int kHeavyEquivTier = 3;  // 0.5.13 (H1)
 // 0.5.13 review 6: tier for an arm item; seated aircrew (flag or recorded seat handle) are capped at T2
 // on every arm path (give, deferred recheck, repair).
 int fallbackGiveTier();
+bool isLauncherRoleHash(uint32_t h);  // defined with the anti-air block below
 int armItemTier(const ArmItem& it, int ctxTier) {
     const int b = std::max(ctxTier, fallbackGiveTier());
     return (it.aircrew || isAircrewPed(it.h)) ? std::min(b, 2) : b;
@@ -2499,6 +2514,8 @@ int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bo
 // returns the stamped queue seq (0 when the item was not queued); 0.5.13 aircraft launchers correlate their
 // worker results with it (seatLauncherSeq).
 unsigned pushArmItem(const ArmItem& item);  // defined with the arm-queue helpers below (UI or worker fiber, mutex-guarded)
+void noteUpgradeActive(KeroHandle h, unsigned seq);  // defined with pushArmItem (mutex-guarded)
+bool isUpgradeActive(const KeroHandle& h);           // defined with pushArmItem (mutex-guarded)
 // Worker fiber: defer the verdict once - queue an ARM_RECHECK item for about a second later (the engine
 // loadout collection may land late, so the bat is not handed out on the first look). True when queued.
 // 0.5.13 review H1: gunHash rides along so a tracked-but-holstered gun is re-equipped later.
@@ -2517,7 +2534,8 @@ bool deferWeaponRecheck(KeroHandle ped, int type, bool giveTried, uint32_t gunHa
     it.epoch = epoch;
     it.keepRounds = upgrade;  // 0.5.13 re-review low: an upgrade recheck still reports a final kept/re-armed outcome
     it.notBefore = steadyNowSeconds() + kWeaponRecheckDelay;
-    pushArmItem(it);
+    const unsigned recheckSeq = pushArmItem(it);
+    if (recheckSeq && upgrade) noteUpgradeActive(ped, recheckSeq);  // lane 1: still an unresolved upgrade for this fighter
     return true;
 }
 
@@ -2714,6 +2732,34 @@ unsigned pushArmItem(const ArmItem& item) {
     copy.seq = ++g_armItemSeq;
     g_armPending.push_back(copy);
     return copy.seq;
+}
+// 0.5.13 lane 1: in-flight upgrade tracking (g_upgradeActive, guarded by g_armMutex). noteUpgradeActiveLocked is
+// for callers already holding g_armMutex (pumpArmQueue).
+void noteUpgradeActiveLocked(const KeroHandle& h, unsigned seq) {
+    if (seq) g_upgradeActive.push_back({h, seq});
+}
+void noteUpgradeActive(KeroHandle h, unsigned seq) {
+    if (!seq) return;
+    std::lock_guard<std::mutex> lock(g_armMutex);
+    noteUpgradeActiveLocked(h, seq);
+}
+bool isUpgradeActive(const KeroHandle& h) {
+    std::lock_guard<std::mutex> lock(g_armMutex);
+    for (const auto& e : g_upgradeActive)
+        if (sameHandle(e.first, h)) return true;
+    return false;
+}
+// UI drain: the result for this upgrade item (matched by handle and queue seq) has arrived; the fighter may be
+// queued for a later tier change again. Stale-war results release nothing (the list is cleared at war stop/start).
+void releaseUpgradeActive(const KeroHandle& h, unsigned seq) {
+    if (!seq) return;
+    std::lock_guard<std::mutex> lock(g_armMutex);
+    for (std::size_t i = 0; i < g_upgradeActive.size();) {
+        if (g_upgradeActive[i].second == seq && sameHandle(g_upgradeActive[i].first, h))
+            g_upgradeActive.erase(g_upgradeActive.begin() + static_cast<std::ptrdiff_t>(i));
+        else
+            ++i;
+    }
 }
 // Cap the rounds in hand only (no re-give): the armed-recruit path and the UI-fiber arm_set fallbacks. 0.5.12:
 // the worker item also verifies the ped really holds a weapon (short re-verify, T0 give loadout, then the melee
@@ -2947,6 +2993,8 @@ void applyAmmoResults() {
         results.swap(g_ammoJobResults);
     }
     for (const AmmoJobResult& r : results) {
+        // 0.5.13 lane 1: an upgrade item's final answer freed this fighter for a later tier rise (seq-matched).
+        releaseUpgradeActive(r.h, r.seq);
         Fighter* fp = nullptr;
         for (Fighter& f : g_fighters)
             if (sameHandle(f.h, r.h)) {
@@ -2959,7 +3007,16 @@ void applyAmmoResults() {
         // 0.5.13 review M2: upgrades are counted here, from the worker's verdict, not at queue time (a fighter that
         // kept its old tracked gun is "kept", not upgraded).
         if (r.upgradeOutcome == 1) g_upgradeKept.fetch_add(1);  // kept the old tracked gun
-        else if (r.upgradeOutcome == 2) { g_upgradeRearmed.fetch_add(1); ++g_escUpgrades; }  // re-armed to a new tier
+        else if (r.upgradeOutcome == 2) {
+            g_upgradeRearmed.fetch_add(1);
+            ++g_escUpgrades;  // lane 1 fix: counts LANDED upgrades (one per fighter per tier change)
+            if (r.weapon == WPN_RECHECK && r.gunHash) {
+                // Landed but not yet read in hand: hold the budgeted no-weapon repair during the ~1 s delayed
+                // ARM_EQUIP_CHECK window (safety deadline 5 s) so a slow equip is not answered with a loadout give.
+                f.upgradeEquipHash = r.gunHash;
+                f.upgradeEquipDeadline = g_elapsed + 5.0;
+            }
+        }
         // 0.5.13 review B3: while a fighter holds a confirmed launcher role, a result whose arm item was queued
         // before the launcher role was confirmed (seq older than launcherRoleSeq) is provably stale and ignored.
         // Any other result that really produced a different weapon (a give loadout hash, the bat, or a
@@ -2982,6 +3039,7 @@ void applyAmmoResults() {
             if (reported) {
                 if (f.launcherHash && !r.launcherHash && r.gunHash != f.launcherHash) noteOtherGun(r.gunHash);
                 f.gunHash = r.gunHash;
+                if (f.upgradeEquipHash && r.gunHash != f.upgradeEquipHash) f.upgradeEquipHash = 0;
             } else if ((r.kind == ARM_MELEE || r.weapon == WPN_MELEE || r.weapon == WPN_UNARMED)) {
                 if (f.launcherHash) noteOtherGun(0);
                 f.gunHash = 0;
@@ -3088,6 +3146,10 @@ void applyAmmoResults() {
                          "launcher: faction %d launcher %08X not in hand after %d re-equip attempts; role ended",
                          f.faction, unsigned(r.launcherHash), kLauncherEquipMax);
             }
+        } else if (r.kind == ARM_EQUIP_CHECK) {
+            // 0.5.13 lane 1 fix: the delayed in-hand check finished; release the short repair hold either way
+            // (normal budgeted repair may take over when it was not confirmed). No upgrade count here.
+            if (f.upgradeEquipHash == r.gunHash || r.gunHash == 0) f.upgradeEquipHash = 0;
         }
         // 0.5.12: the arm step's verdict (current state, not history). WPN_ARMED: a real gun - clear the no-gun
         // flags and the CHASE pin. WPN_MELEE: holding the bat - pin Assault (CHASE) like the empty-fighter melee
@@ -3163,6 +3225,7 @@ void ammoEmptyPass() {
             f.repairEpisodes = 0;
             f.repairNextAt = 0.0;
             f.repairExhausted = false;
+            f.upgradeEquipHash = 0;  // lane 1 fix: tracked gun read in hand, no repair hold needed
             continue;
         }
         // 0.5.13 final review M-A: a dry tracked gun (tracked rounds 0, nothing in hand) is a normal When Empty
@@ -3188,7 +3251,7 @@ void ammoEmptyPass() {
             // bat attempt at most). A fighter Kerosene stripped mid-episode or holding the bat / its re-given
             // sidearm keeps its When Empty Melee / Retreat / Resupply behaviour.
             if (rc == KEROSENE_BAD_ARG && f.ammoEmptyAction == -1 && !f.ammoMeleePending && !f.ammoMeleeGiven &&
-                !f.meleeFallback)
+                !f.meleeFallback && !(f.upgradeEquipHash && g_elapsed < f.upgradeEquipDeadline))
                 maybeQueueRepair(f);
             continue;
         }
@@ -3335,25 +3398,41 @@ void armJob(void* user) {
     // 0.5.13 review low: a job from an earlier war (or a cancelled spawn) gives nothing and posts no results; it
     // only clears the busy flag when this job still owns it (a new war already reset it).
     if (ctx->epoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive) {
+        // 0.5.13 lane 1 fix: these items will never post a result, so release their in-flight upgrade marks here.
+        for (const ArmItem& it : ctx->items)
+            if (it.keepRounds && it.kind == ARM_ARM) releaseUpgradeActive(it.h, it.seq);
         if (g_armBusyEpoch.load() == ctx->epoch) g_armBusy = false;
         delete ctx;
         return;
     }
-    if (g_live && (hasGiveWeapon() || warAmmoOn()))
-        for (const ArmItem& it : ctx->items)
-            if (handleValid(it.h)) {
-                // 0.5.13 re-review low: each item is checked against its own war epoch (a deferred item may outlive
-                // its war if the queue was not cleared), and every result is stamped with the item's epoch.
-                const unsigned itemEpoch = it.epoch ? it.epoch : ctx->epoch;
-                if (itemEpoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive) continue;
-                uint32_t gh = 0;  // 0.5.13 (A): primary hash a give loadout lands in this item (reported to the UI)
-                // 0.5.13 (D): tier-rise upgrade items are re-armed only for living, taskable peds; a dead/gone one is
-                // dropped here without spending a give on it.
-                if (it.keepRounds && it.kind == ARM_ARM) {
-                    KeroPedInfoV1 upInfo{};
-                    upInfo.size = sizeof upInfo;
-                    if (g_api->ped_info(g_api->context, it.h, &upInfo) != KEROSENE_OK || upInfo.alive != 1) continue;
-                }
+    // 0.5.13 lane 1: every exit that posts no result releases the fighter's in-flight upgrade mark (dropUpgrade
+    // below and the stale-job return above), without posting a result or counting an outcome. That covers an
+    // invalid handle, missing API/g_live, stale epoch/cancel, the ped_info dead/gone check and the aircrew skip.
+    const bool armApis = hasGiveWeapon() || warAmmoOn();
+    for (const ArmItem& it : ctx->items) {
+        const bool upgradeItem = it.keepRounds && it.kind == ARM_ARM;
+        const auto dropUpgrade = [&]() {
+            if (upgradeItem) releaseUpgradeActive(it.h, it.seq);
+        };
+        // 0.5.13 re-review low: each item is checked against its own war epoch (a deferred item may outlive
+        // its war if the queue was not cleared), and every result is stamped with the item's epoch.
+        const unsigned itemEpoch = it.epoch ? it.epoch : ctx->epoch;
+        if (!g_live || !armApis || !handleValid(it.h) || itemEpoch != g_warEpoch.load() || g_cancelSpawn ||
+            !g_warActive) {
+            dropUpgrade();
+            continue;
+        }
+        uint32_t gh = 0;  // 0.5.13 (A): primary hash a give loadout lands in this item (reported to the UI)
+        // 0.5.13 (D): tier-rise upgrade items are re-armed only for living, taskable peds; a dead/gone one is
+        // dropped here without spending a give on it (and its in-flight mark is released).
+        if (upgradeItem) {
+            KeroPedInfoV1 upInfo{};
+            upInfo.size = sizeof upInfo;
+            if (g_api->ped_info(g_api->context, it.h, &upInfo) != KEROSENE_OK || upInfo.alive != 1) {
+                dropUpgrade();
+                continue;
+            }
+        }
                 if (it.kind == ARM_AMMO_ONLY) {
                     // 0.5.12: cap the rounds in hand, no re-give; then verify the ped really holds a weapon (the
                     // UI-fiber arm_set fallback or the finite cap alone ran before this item): short re-verify, T0
@@ -3479,6 +3558,38 @@ void armJob(void* user) {
                     }
                     postAmmoResult(it.h, ARM_LAUNCHER_EQUIP, rc, inHand ? WPN_ARMED : WPN_UNKNOWN, 0, 0, itemEpoch,
                                    false, it.gunHash, inHand, it.seq);
+                } else if (it.kind == ARM_EQUIP_CHECK) {
+                    // 0.5.13 lane 1 fix: bounded (~1 s, one item) in-hand confirm for an upgrade that already
+                    // LANDED. It never sets ammo, never gives a loadout and never loops: at most one ammo-0
+                    // re-equip of the same tracked hash, then one log line. If the tracker no longer holds
+                    // gunHash (a later tier upgrade moved it) the check does nothing.
+                    int32_t tracked = 0;
+                    bool confirmed = false;
+                    uint32_t hashOut = 0;
+                    int32_t rc = KEROSENE_OK;
+                    if (it.gunHash &&
+                        g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked) == KEROSENE_OK) {
+                        hashOut = it.gunHash;
+                        int32_t inhand = 0;
+                        confirmed = g_api->ped_ammo_get(g_api->context, it.h, 0u, &inhand) == KEROSENE_OK;
+                        if (!confirmed && hasGiveWeapon()) {
+                            reequipTrackedGun(it.h, it.gunHash);  // ammo-0 give only: no tracking set, no refill
+                            int32_t again = 0;
+                            confirmed = g_api->ped_ammo_get(g_api->context, it.h, 0u, &again) == KEROSENE_OK;
+                        }
+                    } else {
+                        rc = KEROSENE_UNSUPPORTED;  // no longer tracked: nothing to confirm or re-equip
+                    }
+                    if (hashOut)
+                        logf(confirmed ? KEROSENE_LOG_INFO : KEROSENE_LOG_WARNING,
+                             "escalation upgrade: type %d new gun %08X delayed check: %s (%d round(s) tracked, no "
+                             "budget set)",
+                             it.type, unsigned(it.gunHash),
+                             confirmed ? "confirmed in hand"
+                                       : "still not in hand after one re-equip; normal repair may follow",
+                             int(tracked));
+                    postAmmoResult(it.h, ARM_EQUIP_CHECK, rc, confirmed ? WPN_ARMED : WPN_UNKNOWN, hashOut, 0,
+                                   itemEpoch, false, 0, false, it.seq);
                 } else if (it.kind == ARM_AIR_LAUNCHER) {
                     // 0.5.13 review H1/M1: direct ped_give_weapon call, NOT weaponGiveAttempt: a seated gunner can
                     // be dead or gone before this item runs (BAD_HANDLE) and must never feed the shared
@@ -3671,45 +3782,118 @@ void armJob(void* user) {
                     // counts as armed; otherwise the T0 give loadout was already tried, so the short re-verify and
                     // the melee bat come next). Escalation off / no give API: the finite cap only, then the full
                     // verification (short re-verify first).
-                    // 0.5.13 L2: a tier-rise upgrade (keepRounds) must not be a free refill. With Finite Ammo on, a
-                    // fighter whose in-hand weapon is still tracked (ped_ammo_get OK, any count) keeps it and its
-                    // remaining rounds: no re-give, no re-cap. An empty tracked fighter stays in its When Empty
-                    // behaviour (Melee/Retreat/Resupply), and an untracked/unknown one goes through the normal
-                    // re-arm below.
-                    const bool upgrade = it.keepRounds;  // 0.5.13 review M2: kept old guns are not "upgraded"
-                    if (it.keepRounds && g_escalation && warAmmoOn() && hasGiveWeapon() && hasAmmoGet()) {
-                        // 0.5.13 review H1: only a gun actually IN HAND keeps the fighter on its old gun here.
-                        int32_t total = 0;
-                        if (g_api->ped_ammo_get(g_api->context, it.h, 0u, &total) == KEROSENE_OK) {
-                            postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_ARMED, it.gunHash, 1, itemEpoch, false, 0,
-                                           false, it.seq);
+                    // 0.5.13 lane 1: a tier-rise upgrade (keepRounds) gives a living ordinary finite fighter the
+                    // current tier loadout through the normal give path (giveWeaponsFor), equipped, with a fresh
+                    // finite budget tracked on the NEW primary hash. Only a give that really landed counts as
+                    // upgraded (outcome 2); if it fails the old gun keeps its tracking and remaining rounds and the
+                    // fighter is counted as kept (outcome 1). Drivers that must not be re-armed are never listed
+                    // by updateEscalation (launcher roles, melee/When Empty, animals, truce/wanted cops, allies);
+                    // the worker also drops dry / untracked-old / launcher-hash / aircrew items without a give.
+                    const bool upgrade = it.keepRounds;
+                    if (upgrade && (it.aircrew || isAircrewPed(it.h))) {  // seated aircrew are never upgraded
+                        releaseUpgradeActive(it.h, it.seq);
+                        continue;
+                    }
+                    if (upgrade && g_escalation && warAmmoOn() && hasGiveWeapon() && hasAmmoGet() && it.gunHash) {
+                        if (isLauncherRoleHash(it.gunHash)) {
+                            postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_UNKNOWN, 0, 3, itemEpoch, false, 0, false,
+                                           it.seq);
                             continue;
                         }
-                        // Nothing in hand. Tracker rounds for the old gun (holstered/disarmed) are unconfirmed: the
-                        // old gun is kept by re-equipping it (bounded, no fresh ammo); only when that fails does the
-                        // current-tier repair run carrying the remaining rounds. Tracked 0 = dry, owns When Empty.
-                        if (it.gunHash) {
-                            int32_t tracked = 0;
-                            if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked) == KEROSENE_OK) {
-                                if (tracked > 0) {
-                                    // 0.5.13 re-review low/M3: only a final verdict is counted (kept = the same
-                                    // tracked gun confirmed in hand); a deferred recheck counts when it finishes.
-                                    const int w = resolveUnconfirmed(it.h, it.type, "upgrade", it.gunHash, true, &gh);
-                                    const int outcome = (w == WPN_RECHECK) ? 0 : (w == WPN_ARMED ? 1 : 3);
-                                    const uint32_t outHash = (w == WPN_ARMED && gh != it.gunHash) ? gh : 0;
-                                    postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, w, outHash, outcome, itemEpoch, false, 0,
-                                                   false, it.seq);
-                                } else {
-                                    postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_UNKNOWN, 0, 3, itemEpoch, false, 0,
-                                                   false, it.seq);
-                                }
-                                continue;
-                            }
+                        int32_t oldRounds = 0;
+                        const bool oldTracked =
+                            g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &oldRounds) == KEROSENE_OK;
+                        if (!oldTracked || oldRounds <= 0) {
+                            // The tracker no longer holds the old gun (it moved to a melee sidearm or another gun)
+                            // or the old gun is dry: When Empty / the repair pass owns him. Never a fresh give here.
+                            postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_UNKNOWN, 0, 3, itemEpoch, false, 0, false,
+                                           it.seq);
+                            continue;
                         }
+                        const int upTier = armItemTier(it, ctx->tier);
+                        const int upSideSlot = pickWeaponIndex(kTierWeapons[0], 2);
+                        const uint32_t upSideHash = upSideSlot >= 0 ? kTierWeapons[0][upSideSlot] : 0u;
+                        bool upGave = false;
+                        uint32_t newHash = 0;
+                        const int32_t upRc = giveWeaponsFor(it.h, it.type, upTier, &upGave, &newHash);
+                        const bool sameGun = newHash != 0 && newHash == it.gunHash;
+                        // 0.5.13 lane 1 fix: "landed" and "in hand" are separate.
+                        // Landed = primary give OK (not sidearm-only), budget set OK (upRc) and the tracker really
+                        // reads newHash. In hand = weapon 0 reads OK; the immediate read is NOT reliable evidence
+                        // of failure (archived logs), so a slow equip never reverts a landed upgrade. Counted as
+                        // upgraded exactly once here, on landed.
+                        const bool gavePrimary =
+                            upRc == KEROSENE_OK && upGave && newHash != 0 && newHash != upSideHash;
+                        int32_t trackedNow = -1;
+                        const bool landed =
+                            gavePrimary &&
+                            g_api->ped_ammo_get(g_api->context, it.h, newHash, &trackedNow) == KEROSENE_OK;
+                        if (landed) {
+                            int32_t inHand = 0;
+                            const bool inHandNow =
+                                g_api->ped_ammo_get(g_api->context, it.h, 0u, &inHand) == KEROSENE_OK;
+                            // WPN_ARMED only when the read confirms the gun in hand; WPN_RECHECK = landed, not yet
+                            // read in hand (flags untouched, f.gunHash still follows newHash via gunHashGiven).
+                            postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, inHandNow ? WPN_ARMED : WPN_RECHECK, newHash, 2,
+                                           itemEpoch, true, 0, false, it.seq);
+                            logf(KEROSENE_LOG_INFO,
+                                 "escalation upgrade: type %d new gun %08X at %s landed, %d round(s) tracked by hash%s%s",
+                                 it.type, unsigned(newHash), fallbackGiveName(upTier), int(trackedNow),
+                                 sameGun ? " (same gun re-budgeted; no second gun added)"
+                                         : " (old gun stays in inventory untracked)",
+                                 inHandNow ? "; confirmed in hand" : "; not yet in hand, delayed check queued");
+                            if (!inHandNow) {
+                                // Bounded delayed check (~1 s, one item): re-equips newHash at most once via an
+                                // ammo-0 give; never sets ammo, never gives a loadout, never loops.
+                                ArmItem chk;
+                                chk.h = it.h;
+                                chk.type = it.type;
+                                chk.kind = ARM_EQUIP_CHECK;
+                                chk.gunHash = newHash;
+                                chk.notBefore = steadyNowSeconds() + 1.0;
+                                chk.epoch = itemEpoch;
+                                pushArmItem(chk);
+                            }
+                        } else {
+                            // Give failed, or the tracking really failed (set not OK / new hash not readable):
+                            // restore the old gun's tracking with exactly its remaining rounds (never a fresh
+                            // budget, never untracked) and put the old gun back in hand. If the old-hash set is
+                            // refused, cap whatever is in hand at the old round count instead.
+                            int32_t rrc = applyFiniteAmmo(it.h, oldRounds, it.gunHash);
+                            const bool oldBack = rrc == KEROSENE_OK;
+                            uint32_t hashOut = it.gunHash;
+                            bool hashOutGiven = false;
+                            if (!oldBack) {
+                                rrc = applyFiniteAmmo(it.h, oldRounds, 0u);
+                                if (rrc == KEROSENE_OK && newHash) {
+                                    hashOut = newHash;
+                                    hashOutGiven = true;
+                                }
+                            }
+                            bool backInHand = false;
+                            if (oldBack && reequipTrackedGun(it.h, it.gunHash) == KEROSENE_OK) {
+                                int32_t h0 = 0;
+                                backInHand =
+                                    g_api->ped_ammo_get(g_api->context, it.h, 0u, &h0) == KEROSENE_OK;
+                            }
+                            logf(KEROSENE_LOG_WARNING,
+                                 "escalation upgrade: type %d kept %s %08X at %d round(s)%s after %s%s rc %d",
+                                 it.type, sameGun ? "the same gun" : "old gun", unsigned(it.gunHash),
+                                 int(oldRounds), backInHand ? " (back in hand)" : "",
+                                 gavePrimary ? "tracking failed" : "the new tier give failed",
+                                 oldBack ? "" : " (old tracking refused; in-hand gun capped at the old count)",
+                                 int(rrc));
+                            postAmmoResult(it.h, ARM_ARM, rrc, backInHand ? WPN_ARMED : WPN_UNKNOWN, hashOut,
+                                           rrc == KEROSENE_OK ? 1 : 0, itemEpoch, hashOutGiven, 0, false, it.seq);
+                        }
+                        continue;
                     }
                     int32_t rc = KEROSENE_OK;
                     int w = WPN_UNKNOWN;
                     bool gaveRan = false;
+                    bool giveLanded = false;  // lane 1: the upgrade item's new-gun give really landed
+                    const int upSideSlotN = pickWeaponIndex(kTierWeapons[0], 2);
+                    const uint32_t upSideHashN = upSideSlotN >= 0 ? kTierWeapons[0][upSideSlotN] : 0u;
                     if ((g_escalation || it.aircrew) && hasGiveWeapon()) {
                         bool gave = false;
                         // 0.5.13 (A): the tier current at processing time (g_escTier), not a tier captured when the
@@ -3720,6 +3904,7 @@ void armJob(void* user) {
                         gaveRan = true;
                         if (gave) {
                             w = WPN_ARMED;  // a gun landed
+                            giveLanded = gh != 0 && gh != upSideHashN;
                         } else {
                             const int st = workerWeaponState(it.h, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, it.gunHash);
                             if (st == WW_ARMED) w = WPN_ARMED;
@@ -3737,13 +3922,20 @@ void armJob(void* user) {
                         // capped on the primary; never the T0 fallback while the heavy give is the first try.
                         gaveRan = true;
                         w = armHeavyGive(it.h, it.type, "heavy give", &gh);
+                        giveLanded = w == WPN_ARMED && gh != 0;
                     } else {
                         if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());  // escalation-off fallback: cap weapon 0
                         w = ensureWorkerWeapon(it.h, it.type, warAmmoOn() ? rc : KEROSENE_UNSUPPORTED, "arm", true, true, &gh,
                                                it.gunHash, itemEpoch, upgrade);
                     }
-                    // 0.5.13 re-review low: only a final verdict counts (a deferred recheck reports when it ends).
-                    const int outcome = !upgrade ? 0 : (w == WPN_RECHECK ? 0 : (w == WPN_ARMED ? 2 : 3));
+                    // 0.5.13 lane 1: only a final verdict counts; an upgrade is counted as upgraded (2) only when
+                    // the new gun give really landed, an armed fighter otherwise kept (1), anything else dropped (3).
+                    int outcome = 0;
+                    if (upgrade) {
+                        if (w == WPN_RECHECK) outcome = 0;
+                        else if (w == WPN_ARMED) outcome = giveLanded ? 2 : 1;
+                        else outcome = 3;
+                    }
                     postAmmoResult(it.h, ARM_ARM, rc, w, gh, outcome, itemEpoch, gaveRan && w != WPN_UNKNOWN, 0, false,
                                    it.seq);
                 }
@@ -3820,6 +4012,12 @@ void pumpArmQueue() {
         g_armPending.insert(g_armPending.begin(), ctx->items.begin(), ctx->items.end());
         delete ctx;
         return;
+    }
+    // 0.5.13 lane 1: upgrade items now in flight count as unresolved for their fighter until the result is drained.
+    {
+        std::lock_guard<std::mutex> lock(g_armMutex);
+        for (const ArmItem& it : ctx->items)
+            if (it.keepRounds && it.kind == ARM_ARM) noteUpgradeActiveLocked(it.h, it.seq);
     }
     if (usedUpgrade) g_upgradeNextAt = steadyNowSeconds() + kUpgradeGapS;
     g_armBusyEpoch.store(ctx->epoch);
@@ -10355,6 +10553,7 @@ void startWar() {
     {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
+        g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);  // 0.5.13 review low: an older war's job cannot own (or clear) this war's busy flag
@@ -10672,6 +10871,7 @@ void stopWar(const char* reason) {
     {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
+        g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);
@@ -10802,8 +11002,8 @@ void stopWar(const char* reason) {
     // 0.5.3: per-war snapshot (g_warEscalation), not the live menu toggle: W5 had escalation on during the war,
     // was switched off before stopping, and lost its escalation summary line.
     if (g_warEscalation) {
-        // 0.5.13 review M2: "upgrades" counts fighters re-armed to the new tier; fighters left on their old tracked
-        // gun under Finite Ammo are reported separately as "kept".
+        // 0.5.13 review M2: "upgrades" counts fighters that got the new tier loadout from a landed give; fighters
+        // that kept their old tracked gun (give failed or skipped) are reported separately as "kept".
         logf(KEROSENE_LOG_INFO, "escalation: max tier %d, upgrades %d, kept old gun %d, weapon gives %d ok/%d failed",
              maxTier, upgrades, g_upgradeKept.load(), weaponOk, weaponFailed);
         // 0.5.13 gear-weapons: per-war T4 primary mix actually landed, by weapon kind (one line per war, not per
@@ -12243,10 +12443,17 @@ void updateEscalation() {
         int n = 0;
         for (Fighter& f : g_fighters) {
             if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop || f.allyAssist) continue;  // 0.5.6: truce police keep their own loadout
+            // 0.5.13 lane 1: launcher roles keep their launcher; a dry / melee / When Empty fighter is owned by
+            // the empty-fighter pass and is never re-armed by an upgrade.
+            if (f.aaRole || f.buster || f.launcherHash != 0) continue;
+            if (f.ammoEmptyAction != -1 || f.ammoMeleeGiven || f.ammoMeleePending || f.ammoMeleeRetry ||
+                f.meleeFallback || f.unarmed)
+                continue;
             // 0.5.13 L2: an empty fighter walking back to its anchor (When Empty Retreat/Resupply) is already
-            // being handled by the empty pass - re-arming it here would pull it out of that walk; and the
-            // keepRounds flag makes the worker leave a still-tracked finite gun and its remaining rounds alone.
+            // being handled by the empty pass.
             if (ammoWalkingBack(f)) continue;
+            // lane 1: an upgrade item still in flight already gives the latest tier; queue nothing twice for him.
+            if (isUpgradeActive(f.h)) continue;
             queueArm(f.h, f.type, true, f.gunHash);
             ++n;
         }
@@ -16482,6 +16689,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
         // 0.5.13 review low: no pending arm/upgrade work survives a re-init.
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
+        g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);
@@ -16700,6 +16908,7 @@ void addonShutdown() {
         // 0.5.13 review low: pending arm/upgrade work is dropped at shutdown too.
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
+        g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
     }
     g_armBusy = false;
     g_armBusyEpoch.store(0);
