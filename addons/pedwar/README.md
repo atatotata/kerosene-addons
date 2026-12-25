@@ -748,8 +748,15 @@ enforcement. The aim is assistance for the player character, not a police factio
   backup episode starting, or the feature being switched off. Clean up removes ally blips, untracks finite ammo
   and despawns the allies in one worker job (direct fallback if the job cannot be queued), resets the ally side
   relations and logs `ally assist: ended (...)`. Summary counters: calls, spawned, short, law seen, engaged.
+  With a host returning `KEROSENE_NOT_FOUND` (no safe spawn point), the model is not blacklisted: a later stage
+  keeps allies already spawned and logs the shortfall once; if none is alive the encounter ends without the 30 s
+  cooldown and notes "Ped War: no safe place to spawn allies here. Move outside or to open ground and try again."
+  Older hosts never return it, so behaviour there is unchanged. War deployment/reinforcement jobs pause on it and
+  leave the rest to later waves.
 - **Logs**: `ally assist: called ...`, `ally: active ...` every 5 s while running, `ally: offer ...`,
-  `ally assist: ended (...)`; telemetry is unchanged when the feature is off.
+  `ally assist: ended (...)`; per-ally breadcrumbs `ally spawn: gen G idx I: ...` (spawn call, result and actual
+  position with height difference from the player, arm verdict/gun hash, adoption) are Info lines on the ally path
+  only; telemetry is unchanged when the feature is off.
 
 - **Standalone and clocks**: with no war running the pass polls allies every 0.5 s and runs corpse cleanup itself, and the ally encounter uses its own monotonic clock (not `g_elapsed`, which a war start resets). A war start ends an active encounter first (Stop War too, before its idle early return). Auto-offer refreshes the player handle standalone. An encounter also ends when every stage finished, nothing is in flight and no ally is alive (clear note if nothing could spawn). Ally blips use the companion/teal style. In-flight ally peds count against `spawnRoom` for every spawn.
 

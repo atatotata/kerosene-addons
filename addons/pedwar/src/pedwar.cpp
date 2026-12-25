@@ -520,6 +520,7 @@ int ammoMeleeTries = 0;
     int forgetRetries = 0;   // ped_forget_player BAD_ARG (unsafe moment) retries for the current correction
     // 0.5.13 ally assist: a locally called ally Fighter (own side, never recruited/relocated/ordered by the war passes).
     bool allyAssist = false;
+    int allyIdx = -1;  // ally spawn attempt index (0.5.13 breadcrumbs)
     uint32_t allySide = 0;
     // 0.5.13 final review M-B: repair budget for automatic no-weapon gun handouts (maybeQueueRepair): episodes
     // used, earliest time the next episode may be queued (exponential back-off), and the stop flag set when the
@@ -1534,7 +1535,7 @@ int g_airWavesSent = 0;
 void refreshStartLabel();
 void stopWar(const char* reason);
 // 0.5.13 ally assist (player-defence standoff): entry points defined with the ally module before buildMenus.
-void endAllyAssist(const char* why);
+void endAllyAssist(const char* why, bool cooldown = true);
 void registerAllyHotkey();
 void allyOnShutdown();
 // 0.5.13 manhunt toggle (defined with the manhunt module before buildMenus); early declarations for callers above.
@@ -4257,6 +4258,8 @@ struct SpawnSide {
     uint32_t holdout = 0;  // holdout side while a truce holdout applies, else 0
     int holdoutPct = 0;    // truce holdout percentage at post time (0 = never roll)
     unsigned allyGen = 0;  // 0 = war spawn (needs !g_cancelSpawn); else the ally generation (needs that gen alive)
+    int allyIndex = -1;    // ally stage attempt index for the bounded spawn breadcrumbs (-1 = war spawn)
+    KeroVec3 playerPos{};  // UI-side player snapshot for the ally breadcrumb height difference
 };
 SpawnSide spawnSideFor(int faction) {
     SpawnSide s;
@@ -4307,14 +4310,36 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
             if (enemy >= 0) setSpawnCoverHint(q, true, anchors[enemy]);
         }
         KeroHandle h = KEROSENE_HANDLE_NONE;
+        // 0.5.13 ally breadcrumbs (worker-safe Info lines, ally path only): the last step reached before a crash.
+        const bool allyTrace = ss.allyGen != 0;
+        if (allyTrace)
+            logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: spawn %s at %.1f %.1f %.1f", ss.allyGen, ss.allyIndex, name,
+                 double(q.centre.x), double(q.centre.y), double(q.centre.z));
         const int32_t rc = g_api->spawn_ped_placed(g_api->context, modelKey(name), &q, rndAngle(), &h);
         if (rc == KEROSENE_LIMIT) return rc;  // the cap is not a model problem: stop the wave, do not retry
+        if (rc == KEROSENE_NOT_FOUND) {       // no safe place here: not a model problem, do not try other models
+            if (allyTrace)
+                logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s rc %d no safe point", ss.allyGen, ss.allyIndex, name,
+                     int(rc));
+            return rc;
+        }
         if (rc != KEROSENE_OK || !handleValid(h)) {
             lastRc = rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
+            if (allyTrace)
+                logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s spawn failed rc %d", ss.allyGen, ss.allyIndex, name,
+                     int(rc));
             if (handleValid(h)) g_api->despawn(g_api->context, h);
             noteModelBlacklisted(name);
             continue;
         }
+        // Read the real position: the query is a request, placement decides where the ped actually stands.
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        const KeroVec3 spawnedAt = (g_api->ped_info(g_api->context, h, &info) == KEROSENE_OK) ? info.pos : q.centre;
+        if (allyTrace)
+            logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s ok rc %d at %.1f %.1f %.1f, dz %.1f m from player",
+                 ss.allyGen, ss.allyIndex, name, int(rc), double(spawnedAt.x), double(spawnedAt.y), double(spawnedAt.z),
+                 double(spawnedAt.z - ss.playerPos.z));
         // 0.5.13 review 1: the ped gets its army side right after spawn, so it never sits in the game's default
         // group until configureFighter (up to one UI tick). Snapshot side from the job context; epoch/cancel guarded.
         const bool holdoutRoll = ss.holdoutPct > 0 && ss.holdout != 0 && int(rnd() % 100u) < ss.holdoutPct;
@@ -4328,7 +4353,11 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         // WPN_ARMED leave both flags false: normal fight orders.
         int armStatus = WPN_NOT_CHECKED;
         uint32_t armGun = 0;
+        if (allyTrace) logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s arming", ss.allyGen, ss.allyIndex, name);
         if (plan.type != FT_ANIMAL) armStatus = armSpawnedFighter(h, plan.type, &armGun);
+        if (allyTrace)
+            logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s armed verdict %d gun %08X", ss.allyGen, ss.allyIndex,
+                 name, armStatus, unsigned(armGun));
         Fighter f{};
         f.h = h;
         f.faction = faction;
@@ -4344,10 +4373,8 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         f.configured = false;
         f.accuracy = randomAccuracy();
         f.hp = 100.f;
-        // Read the real position: the query is a request, placement decides where the ped actually stands.
-        KeroPedInfoV1 info{};
-        info.size = sizeof info;
-        f.pos = (g_api->ped_info(g_api->context, h, &info) == KEROSENE_OK) ? info.pos : q.centre;
+        f.pos = spawnedAt;
+        f.allyIdx = ss.allyIndex;
         // Addon-side separation telemetry, independent of any engine-side min_separation support.
         {
             std::lock_guard<std::mutex> lock(g_spawnPosMutex);
@@ -4528,6 +4555,12 @@ void startJob(void* user) {
                 stopped = true;
                 break;
             }
+            if (rc == KEROSENE_NOT_FOUND) {
+                // No safe place here: keep the rest of the deployment for later instead of failing the war.
+                logLine(KEROSENE_LOG_WARNING, "spawn: no safe place here; deployment paused and the rest left to later waves");
+                stopped = true;
+                break;
+            }
             if (rc == KEROSENE_OK) {
                 ++inBatch;
                 ++ctx->made;
@@ -4539,6 +4572,11 @@ void startJob(void* user) {
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
+                stopped = true;
+                break;
+            }
+            if (rc == KEROSENE_NOT_FOUND) {
+                logLine(KEROSENE_LOG_WARNING, "spawn: no safe place here; deployment paused and the rest left to later waves");
                 stopped = true;
                 break;
             }
@@ -4602,6 +4640,12 @@ void waveJob(void* user) {
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
+            stopped = true;
+            break;
+        }
+        if (rc == KEROSENE_NOT_FOUND) {
+            // No safe place here: drop the rest of this wave (reserve released below); the next wave tries again.
+            logLine(KEROSENE_LOG_WARNING, "spawn: no safe place here; reinforcement wave ended early");
             stopped = true;
             break;
         }
@@ -13706,6 +13750,7 @@ struct AllySpawnResult {
     unsigned gen = 0;
     bool areaValid = false;
     float areaCx = 0.f, areaCy = 0.f, areaR = 0.f;
+    bool noSafe = false;  // the host returned KEROSENE_NOT_FOUND: no safe place to spawn the rest of this stage
 };
 struct AllyCleanCtx {
     std::vector<KeroHandle> handles;
@@ -13714,6 +13759,7 @@ struct AllyCleanCtx {
 std::mutex g_allyQMutex;
 std::deque<AllySpawnResult> g_allySpawnedQ;
 bool g_allyRoomWarned = false;
+bool g_allyNoSafeNoted = false;
 double g_allyPollTimer = 0.0;
 bool g_allyActive = false;
 uint32_t g_allySide = 0;
@@ -13778,10 +13824,17 @@ void allySpawnJob(void* user) {
     plan.models = names;
     plan.modelCount = ctx->modelCount;
     std::vector<Fighter> out;
+    bool noSafe = false;
     if (plan.modelCount > 0) {
         for (int i = 0; i < ctx->count; ++i) {
+            SpawnSide ss = ctx->ss;
+            ss.allyIndex = i;  // breadcrumb tag; playerPos was snapshotted on the UI side
             const int32_t rc = spawnOne(plan, i, ctx->planIdx, ctx->anchor, 1.f, 5.f, ctx->anchors, ctx->epoch,
-                                        false, ctx->ss, out);
+                                        false, ss, out);
+            if (rc == KEROSENE_NOT_FOUND) {
+                noSafe = true;
+                break;
+            }
             if (rc == KEROSENE_LIMIT) break;
         }
     }
@@ -13807,6 +13860,7 @@ void allySpawnJob(void* user) {
         r.areaCx = ctx->areaCx;
         r.areaCy = ctx->areaCy;
         r.areaR = ctx->areaR;
+        r.noSafe = noSafe;
         g_allySpawnedQ.push_back(std::move(r));
     }
     delete ctx;
@@ -14221,6 +14275,7 @@ void allySpawnStage(const KeroVec3& pp) {
     c->ss.holdout = 0;
     c->ss.holdoutPct = 0;
     c->ss.allyGen = g_allyGen.load();  // review 6: early side allowed on the worker when no war is cancel-flagged
+    c->ss.playerPos = pp;  // UI-side player snapshot for the ally spawn breadcrumb height difference
     c->count = cnt;
     g_allyInFlight.fetch_add(cnt);
     if (g_api->post_job(g_api->context, "Ped War: ally spawn", allySpawnJob, c) != KEROSENE_OK) {
@@ -14255,7 +14310,7 @@ void allyRetargetAll() {
     g_allyEngaged = engaged;
 }
 void allyDrainSpawnResults(bool adopt);
-void endAllyAssist(const char* why) {
+void endAllyAssist(const char* why, bool cooldown) {
     if (!g_allyActive) return;
     ++g_allyGen;  // in-flight spawn results from this encounter are stale from now on and drained into cleanup
     g_allyActive = false;
@@ -14281,7 +14336,7 @@ void endAllyAssist(const char* why) {
     g_allyStage = 0;
     g_allyOfferHold = 0.0;
     g_allyOfferOkAt = 0.0;
-    g_allyCooldownUntil = g_allyNow + kAllyCooldownS;
+    if (cooldown) g_allyCooldownUntil = g_allyNow + kAllyCooldownS;
     g_allyFinite = false;
     ++g_allyEnds;
     logf(KEROSENE_LOG_INFO, "ally assist: ended (%s) after %.0f s: calls total %d, this encounter spawned %d (short %d), law seen %d, last engaged %d, allies cleaned %d",
@@ -14322,6 +14377,23 @@ void allyDrainSpawnResults(bool adopt) {
             continue;
         }
         allyAdoptSpawnBatch(r.fs, r.areaValid, r.areaCx, r.areaCy, r.areaR);
+        if (r.noSafe) {
+            if (allyAliveCount() == 0) {
+                // Nothing came from any stage because there was no safe place: end through the normal path with
+                // relations and counters restored, but no cooldown so the player can retry once outside/on open ground.
+                logf(KEROSENE_LOG_WARNING,
+                     "ally: no safe spawn point here (gen %u, stage %d); ending with %d spawned, %d short", r.gen,
+                     g_allyStage, g_allySpawned, g_allyShort);
+                note("Ped War: no safe place to spawn allies here. Move outside or to open ground and try again.");
+                endAllyAssist("no safe spawn point", false);
+                continue;
+            }
+            if (!g_allyNoSafeNoted) {
+                g_allyNoSafeNoted = true;
+                logLine(KEROSENE_LOG_WARNING,
+                        "ally: no safe spawn point for the remaining allies; keeping those already spawned");
+            }
+        }
     }
 }
 void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid, float acx, float acy, float ar) {
@@ -14354,6 +14426,8 @@ void allyAdoptSpawnBatch(std::vector<Fighter>& got, bool areaValid, float acx, f
         if (g_allyFinite && !g_warFiniteAmmo && hasAmmoGet() && hasAmmoSet()) {
             if (applyFiniteAmmo(f.h, ammoBudget(), 0) == KEROSENE_OK) f.ammoFinite = true;
         }
+        logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: adopted at %.1f %.1f %.1f, configured %d",
+             g_allyGen.load(), f.allyIdx, double(f.pos.x), double(f.pos.y), double(f.pos.z), int(f.configured));
         ++g_allySpawned;
     }
     allyRetargetAll();
@@ -14395,6 +14469,7 @@ void startAllyAssist(const char* how) {
     else { g_allyStages[0] = 2; g_allyStages[1] = 2; g_allyStages[2] = 3; }
     ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
+    g_allyNoSafeNoted = false;
     g_allySpawned = 0;  // 0.5.13 review 7: per-encounter counters
     g_allyShort = 0;
     g_allyLawSeen = 0;

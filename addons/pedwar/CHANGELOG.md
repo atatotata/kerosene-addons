@@ -74,6 +74,17 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ### Fixed
 
+- **No safe spawn point from Kerosene `spawn_ped_placed` (0.5.13-dev, compiled only, not tested ingame; needs a
+  future host that returns `KEROSENE_NOT_FOUND` for placement)**: `KEROSENE_NOT_FOUND` now returns from `spawnOne`
+  without blacklisting the model and without trying other models; deployment/animal/reinforcement jobs treat it as
+  "nothing safe here" (stop that job, release its reserve, war keeps running; the next wave tries again), and the
+  ally encounter carries it through `AllySpawnResult`: if no ally is alive when it arrives the encounter ends through
+  `endAllyAssist` (relations restored, counters balanced) without the 30 s cooldown and shows "Ped War: no safe
+  place to spawn allies here. Move outside or to open ground and try again."; if allies already exist they are kept
+  and the shortfall counted, logged once. Hosts that never return `KEROSENE_NOT_FOUND` behave exactly as before.
+- **Ally spawn breadcrumbs (0.5.13-dev, compiled only)**: ally spawns only log `ally spawn: gen G idx I: ...` Info
+  lines before the spawn call, after it (rc, actual position, height difference from the UI-side player snapshot),
+  before/after arming (verdict, gun hash) and after adoption (`configured`), at most five per ally.
 - **Combined build review fixes (0.5.13-dev, not verified in game)**: the ally police scan lists up to 192 nearby peds instead of 64, so civilians and fighters no longer crowd out police further away; auto-offer confirms 4 s after its first match instead of a full 10 s idle interval later; with Manhunt on, only police within 70 m decide which side allies spawn on; unarmed allies keep hunting; fighters told to hold when Manhunt is turned off hold at their current position.
 
 - **Review follow-up (0.5.13-dev, build-validated only, not verified in-game)**: seated aircraft passengers get the normal non-finite give amounts (300/60) on every give path incl. rechecks while still uncapped and T2-capped (noWeaponFallback too); rappel still gives the ordinary capped, tracked ground loadout; a dead passenger is unmarked from the seat list and cleanupAircraft clears it. Launcher re-equip: the pending-flag check now precedes the total cap so the 8th re-equip can finish. An in-combat passenger on an unchanged target is re-ordered every 15 s (staggered per passenger, kAirCombatRefreshS). Search-circle placement: rotate/shorten search skips candidates within 8 m of any current law target, falling back to the farthest-from-centroid choice with a logged reason if none is clear; docs/tooltip/INSTALL now say the option "tries to" keep allies inside (the host does not strictly enforce max_radius) and point to the inside/outside counts in the log.
