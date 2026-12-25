@@ -512,6 +512,8 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
 - Humans get the Heavy weapon loadout and Assault (chase) combat by default: advance, chase on foot, never
   flee. The nearest enemy is refreshed every 3 s. Stand and Cover map to `KEROSENE_COMBAT_STAND` and
   `KEROSENE_COMBAT_COVER_HOLD`. Per-ped accuracy is randomised: 60-75 for Assault and Cover, 45-55 for Stand.
+  At escalation tier 4 gang-type factions get higher accuracy instead (75-88 Assault/Cover, 60-70 Stand; see
+  [Escalation](#escalation) and the note there: more accurate gangs are more dangerous to the player when hostile).
 - Animals use `ped_go_to` toward the prey and `ped_fight` inside 6 m. Flee is never used.
 - Stalemate push: if 15 s pass without a death and total HP drops less than 5% over that window, half of each
   faction is sent 60% of the way toward the nearest enemy faction's centroid and then told to fight; pushes are
@@ -984,6 +986,35 @@ upgrade batches paced 3 at a time 0.5 s apart) and logs how many were queued. Wi
 tracked gun is still tracked keeps that old gun (holstered or not) and is reported as kept, not upgraded; new
 spawns and no-weapon repairs get the new tier. The war summary reports `upgrades N, kept old gun K` from the
 worker results.
+
+**Gang accuracy at tier 4** (0.5.13-dev, build-validated only, not verified in game): at escalation tier 4
+gang-type factions (`FT_GANG`) roll higher accuracy, 75-88 for Assault/Cover and 60-70 for Stand (named
+constants, every applied value clamped to 0-100). **This makes more accurate gangs also more dangerous to the
+player when a gang is hostile.** Every other faction type, and every gang below tier 4 or with Escalation off,
+keeps the base ranges (60-75 / 45-55). The range follows the ped's owning faction type, not the spawn path: foot
+waves and relocates (`spawnOne`, `plan.type`), car crews and converted car crew (`carCrewType`), aircraft crews
+and rappelled passengers (`a.type`), transport/boat crews and landed or dropped crew (`t.theme`), moving-skirmish
+crews and converted crew (`carCrewType`), and ambient gang recruits (`g_plans[faction].type`). Police, wanted
+cops, truce police, locals, animals and the player's ally-assist spawns are never boosted (ally spawns pass no
+faction type). Living gang fighters already alive when the tier reaches 4 mid-war are raised by a UI-fiber sweep
+(`gangAccuracyBoostPass`, right after `updateEscalation`; `ped_accuracy` is a UI-fiber call, runs only while a
+war is active): at most 4 eligible fighters examined per tick, where a `ped_info` check and a `ped_accuracy` call
+each use one slot of that budget, so dead, gone or released peds cannot cause a long run of calls in one tick.
+A fighter is raised on a successful `ped_accuracy` (`Fighter::accuracyBoosted`); a failed call counts in
+`ped_accuracy failed`, leaves his accuracy at the value that was really applied, and is retried at most once
+(2 attempts per fighter per war). Independent of **Upgrade existing fighters** (that setting is about guns).
+Seated crews are not in the fighter list; when a crew member later leaves the seat and becomes a fighter, the
+conversion rolls at the tier current at that moment, so at tier 4 he gets the boosted range then. If the tier
+falls below 4 during a war (Escalation switched off or Start tier lowered) the sweep pauses and new spawns roll
+base again: fighters already raised keep the boosted value for the rest of the war, the rest keep their base roll
+and are picked up if the tier returns to 4. The sweep state resets at war start and war stop, so nothing carries
+over into the next war (the escalation tier itself is not touched at war stop). A war that starts at tier 4 (only
+reachable if a saved config allows Start tier 4; the menu clamps Start tier to 0-2) needs no sweep: its spawns
+roll the boosted ranges directly. When the sweep first runs out of work it logs one line, `accuracy boost: tier 4
+raised N living gang fighter(s) to 75-88 (Assault/Cover) / 60-70 (Stand); F call(s) failed`, where N and F are
+that first completed sweep's successes and failures; fighters raised by a later returning tier in the same war
+are not added to that line and no second line is written. The sweep's `ped_accuracy` results count in the
+existing `ped_accuracy ok/failed` summary counters.
 
 Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
 
@@ -1656,6 +1687,10 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Escalation (0.3.0): `pedwar: escalation tier N (weapons X, vehicles Y)` on each tier change, plus
   `pedwar: escalation upgrade: queued N fighters for tier T (re-arming N at a time, 0.5 s apart; new spawns,
   resupply and no-weapon repairs go first)` when existing fighters are upgraded (0.5.13-dev: paced, coalesced).
+  Tier-4 gang accuracy (0.5.13-dev): one `accuracy boost: tier 4 raised N living gang fighter(s) to 75-88
+  (Assault/Cover) / 60-70 (Stand); F call(s) failed` line when the mid-war sweep first runs out of work (not one
+  line per ped); N and F are that first completed sweep's successes and failures (later returning-tier raises are
+  not added; `ped_accuracy ok/failed` in the summary counts every call).
   The war summary adds `kept old gun K` for finite-ammo fighters left on their old tracked gun; unconfirmed
   tracked-gun re-equips log `tracked gun H was not in hand; re-equipped it (confirmed in hand; the give hands
   back one round outside the tracker)` (rate limited) or `tracked gun H could not be re-equipped; repairing to

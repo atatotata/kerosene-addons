@@ -425,6 +425,8 @@ struct Fighter {
     bool despawned = false;
     double deadSince = -1.0;
     int accuracy = -1;
+    bool accuracyBoosted = false;  // 0.5.13 gear accuracy: already given the tier-4 gang accuracy (on success only)
+    int accuracyBoostTries = 0;    // 0.5.13 gear accuracy: failed ped_accuracy attempts from the mid-war sweep
     int blip = 0;
     float hp = 0.f;
     KeroVec3 pos{};
@@ -1345,6 +1347,13 @@ std::atomic<int> g_escTier{-1};
 // current weapons/vehicles tier, -1 before the first tick
 int g_escTierLogged = -1;
 // last tier written to the log
+// 0.5.13 gear accuracy: tier-4 gang accuracy boost for fighters already alive when the tier reaches 4. UI fiber
+// only; reset at war start and war stop so nothing carries over into the next war.
+constexpr int kGangAccuracyBoostPerTick = 4;  // eligible fighters examined per UI tick (spread, never a whole wave at once)
+constexpr int kGangAccuracyBoostMaxTries = 2;  // mid-war sweep attempts per fighter (1 retry after a failed ped_accuracy)
+int g_gangAccBoosted = 0;    // living fighters the sweep raised this war (for the one log line)
+int g_gangAccFailed = 0;     // sweep ped_accuracy calls that failed this war (for the one log line)
+bool g_gangAccLogged = false;  // this war's single boost log line has been written
 std::atomic<int> g_weaponOk{0}, g_weaponFailed{0};
 // 0.5.12 no-weapon fallback counters (worker writes, summary reads): arm checks that found no weapon in hand,
 // melee fallback bats given, and fallback gives that failed (the fighter stays unarmed).
@@ -4270,10 +4279,30 @@ int32_t combatPreset() {
     return KEROSENE_COMBAT_CHASE;  // assault: WillAdvance, keeps the target, no flee
 }
 
-// Per-ped accuracy: Assault and Cover fire 60-75, Stand holds at 45-55.
-int randomAccuracy() {
-    if (g_combatStyle == 1) return 45 + int(rnd() % 11u);
-    return 60 + int(rnd() % 16u);
+// Per-ped accuracy: Assault and Cover fire 60-75, Stand holds at 45-55. 0.5.13 gear accuracy: gang-type
+// factions (FT_GANG) at escalation tier 4 get the boosted ranges (Assault/Cover 75-88, Stand 60-70) instead;
+// law, locals, animals, the player's allies and every gang below tier 4 (or with Escalation off, g_escTier < 0)
+// keep the base ranges. Every applied value is clamped to 0-100.
+constexpr int kGangBoostTier = 4;
+constexpr int kAccAssaultMin = 60, kAccAssaultMax = 75;
+constexpr int kAccStandMin = 45, kAccStandMax = 55;
+constexpr int kGangBoostAssaultMin = 75, kGangBoostAssaultMax = 88;
+constexpr int kGangBoostStandMin = 60, kGangBoostStandMax = 70;
+int accuracyRoll(int lo, int hi) { return clampInt(lo + int(rnd() % unsigned(hi - lo + 1)), 0, 100); }
+int boostedGangAccuracyRoll() {
+    if (g_combatStyle == 1) return accuracyRoll(kGangBoostStandMin, kGangBoostStandMax);
+    return accuracyRoll(kGangBoostAssaultMin, kGangBoostAssaultMax);
+}
+// factionType is the FT_* of the ped's owning faction (carCrewType for the standalone police side and anything
+// outside the plans); -1 means "not a war faction" (ally assist spawns). *boosted (optional) reports whether the
+// roll was the tier-4 gang range, so a Fighter remembers it was already boosted.
+bool gangAccuracyBoostFor(int factionType) { return factionType == FT_GANG && g_escTier.load() >= kGangBoostTier; }
+int randomAccuracy(int factionType, bool* boosted = nullptr) {
+    const bool boost = gangAccuracyBoostFor(factionType);
+    if (boosted) *boosted = boost;
+    if (boost) return boostedGangAccuracyRoll();
+    if (g_combatStyle == 1) return accuracyRoll(kAccStandMin, kAccStandMax);
+    return accuracyRoll(kAccAssaultMin, kAccAssaultMax);
 }
 
 // ---- sides --------------------------------------------------------------------------------------
@@ -4651,7 +4680,7 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         f.gunHash = armGun;  // 0.5.13 (A): primary the give loadout landed (0 = none)
         f.alive = true;
         f.configured = false;
-        f.accuracy = randomAccuracy();
+        f.accuracy = randomAccuracy(allyTrace ? -1 : plan.type, &f.accuracyBoosted);  // ally spawns are never boosted
         f.hp = 100.f;
         f.pos = spawnedAt;
         f.allyIdx = ss.allyIndex;
@@ -5953,7 +5982,7 @@ void convertCarCrew(CarRun& c) {
         f.buster = rollingBusterFor(c.faction);  // 0.5.8 vehicle-buster roll
         f.alive = true;
         f.configured = false;
-        f.accuracy = randomAccuracy();
+        f.accuracy = randomAccuracy(f.type, &f.accuracyBoosted);
         f.hp = float(info.health);
         f.pos = info.pos;
         configureFighter(f);
@@ -6055,7 +6084,7 @@ void drainCars() {
             const uint32_t side = fighterSideFor(c.faction, c.crewHoldout[i]);
             if (side) g_api->ped_set_side(g_api->context, c.crew[i], side);
             g_api->ped_combat_style(g_api->context, c.crew[i], combatPreset());
-            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, c.crew[i], randomAccuracy());
+            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, c.crew[i], randomAccuracy(carCrewType(c.faction)));
             armOrQueue(c.crew[i], carCrewType(c.faction));
         }
         attachCarBlip(c);
@@ -6612,7 +6641,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         f.buster = rollingBusterFor(a.faction);  // 0.5.8 vehicle-buster roll
         f.alive = true;
         f.configured = false;
-        f.accuracy = randomAccuracy();
+        f.accuracy = randomAccuracy(f.type, &f.accuracyBoosted);
         f.hp = float(info.health);
         f.pos = info.pos;
         configureFighter(f);
@@ -6954,7 +6983,7 @@ void drainAircraft() {
                 airSeatMark(a.crew[i], true);  // seated: uncapped ammo after every arm step (review 1)
                 a.crewSeatCombat[i] = airSetSeatCombat(a.crew[i], 1, a.index);
             }
-            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy());
+            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy(a.type));
             if (i == launcherSeat) {
                 // 0.5.13 aircraft launchers: this passenger gets the explicitly tracked launcher INSTEAD of the
                 // T2 seat gun (never both: the two arm paths must not overwrite each other). If the arm item
@@ -7778,7 +7807,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
         f.buster = rollingBusterFor(t.faction);  // 0.5.8 vehicle-buster roll
         f.alive = true;
         f.configured = false;
-        f.accuracy = randomAccuracy();
+        f.accuracy = randomAccuracy(f.type, &f.accuracyBoosted);
         f.hp = float(info.health);
         f.pos = info.pos;
         configureFighter(f);
@@ -7989,7 +8018,7 @@ void drainTransports() {
             const uint32_t side = fighterSideFor(t.faction, t.crewHoldout[i]);
             if (side) g_api->ped_set_side(g_api->context, t.crew[i], side);
             g_api->ped_combat_style(g_api->context, t.crew[i], combatPreset());
-            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, t.crew[i], randomAccuracy());
+            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, t.crew[i], randomAccuracy(t.theme));
             armOrQueue(t.crew[i], r.theme);
         }
         if (r.type == TR_BOAT) {
@@ -8362,7 +8391,7 @@ void convertMovingCrew(MovingSkirmish& s) {
             f.buster = rollingBusterFor(s.faction[c]);  // 0.5.8 vehicle-buster roll
             f.alive = true;
             f.configured = false;
-            f.accuracy = randomAccuracy();
+            f.accuracy = randomAccuracy(f.type, &f.accuracyBoosted);
             f.hp = float(info.health);
             f.pos = info.pos;
             configureFighter(f);
@@ -8800,7 +8829,7 @@ void drainMoving() {
                 const uint32_t side = fighterSideFor(s.faction[c], false);
                 if (side) g_api->ped_set_side(g_api->context, s.crew[c][i], side);
                 g_api->ped_combat_style(g_api->context, s.crew[c][i], combatPreset());
-                if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, s.crew[c][i], randomAccuracy());
+                if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, s.crew[c][i], randomAccuracy(carCrewType(s.faction[c])));
                 armOrQueue(s.crew[c][i], carCrewType(s.faction[c]));
             }
             attachMovingBlip(s, c);
@@ -10319,6 +10348,10 @@ void startWar() {
     invalidateTransportPlaces();
     g_escTier = g_escalation ? std::min(g_warEscMaxTier, g_escStartTier) : -1;
     g_escTierLogged = -1;
+    // 0.5.13 gear accuracy: fresh tier-4 gang boost state for this war (nothing carries over).
+    g_gangAccBoosted = 0;
+    g_gangAccFailed = 0;
+    g_gangAccLogged = false;
     {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
@@ -10629,6 +10662,11 @@ void stopWar(const char* reason) {
     g_cancelSpawn = true;
     ++g_warEpoch;
     resetWaveReserve(g_warEpoch.load());  // 0.5.13 review M1: queued waves/relocates will drop on their epoch check
+    // 0.5.13 gear accuracy: drop the tier-4 gang boost state at war stop (the next war starts clean). g_escTier
+    // is deliberately left alone here (it is not this lane's state; startWar sets it afresh).
+    g_gangAccBoosted = 0;
+    g_gangAccFailed = 0;
+    g_gangAccLogged = false;
     // 0.5.13 review low: drop pending arm/upgrade work at war stop (not only at start); an arm job still in flight
     // belongs to the old epoch, so its results are ignored and it cannot clear the next war's busy flag.
     {
@@ -12222,6 +12260,61 @@ void updateEscalation() {
     }
 }
 
+// 0.5.13 gear accuracy: raise living gang fighters to the tier-4 ranges when the tier reaches 4 mid-war (new
+// spawns at tier 4 already roll the boosted ranges in randomAccuracy and carry f.accuracyBoosted). UI fiber only
+// (ped_accuracy is a UI-fiber call) and only while a war runs. Each tick examines at most
+// kGangAccuracyBoostPerTick eligible fighters: every examination uses one slot of that budget, whether it ends at
+// the ped_info read (dead/gone ped) or goes on to ped_accuracy, so gone peds cannot cause an unbounded run of
+// calls in one tick. Dead, gone and released peds are skipped (f.alive, f.despawned, handleValid, and a live
+// ped_info read before the call). A ped_accuracy failure counts in g_accuracyFailed, leaves f.accuracy at the
+// value actually applied, and is retried at most kGangAccuracyBoostMaxTries - 1 more times (2 attempts per
+// fighter per war); a fighter is marked boosted only when ped_accuracy returns OK. Independent of "Upgrade
+// existing fighters" (that setting is about guns). If the tier falls below 4 the sweep pauses: fighters already
+// raised keep the boosted value for the rest of the war, the rest stay on their base roll and are picked up if
+// the tier returns to 4 (fighters spawned while below 4 included). One log line per war when the sweep first
+// runs out of work; it reports that first completed sweep's successes and failures (fighters raised by a later
+// returning tier are not added to it).
+bool gangAccuracyBoostEligible(const Fighter& f) {
+    return f.type == FT_GANG && !f.animal && !f.truceCop && !f.wantedCop && !f.allyAssist && !f.accuracyBoosted &&
+           f.accuracyBoostTries < kGangAccuracyBoostMaxTries && f.alive && !f.despawned && handleValid(f.h);
+}
+void gangAccuracyBoostPass() {
+    if (!g_warActive || !g_api || !hasPedAccuracy()) return;
+    if (!gangAccuracyBoostFor(FT_GANG)) return;  // Escalation off or tier below 4: nothing to do
+    int done = 0;
+    bool more = false;
+    for (Fighter& f : g_fighters) {
+        if (!gangAccuracyBoostEligible(f)) continue;
+        if (done >= kGangAccuracyBoostPerTick) {
+            more = true;  // an eligible living gang fighter is left for the next tick
+            break;
+        }
+        ++done;  // every examined fighter uses one slot of this tick's budget (ped_info failure included)
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, f.h, &info) != KEROSENE_OK || !info.alive) continue;  // dead/gone: poll clears it
+        const int value = clampInt(boostedGangAccuracyRoll(), 0, 100);
+        if (g_api->ped_accuracy(g_api->context, f.h, value) == KEROSENE_OK) {
+            ++g_accuracyOk;
+            f.accuracy = value;
+            f.accuracyBoosted = true;  // once per fighter, on success only
+            ++g_gangAccBoosted;
+        } else {
+            ++g_accuracyFailed;
+            ++g_gangAccFailed;
+            ++f.accuracyBoostTries;  // bounded retry; f.accuracy stays the value that was really applied
+        }
+    }
+    if (!more && !g_gangAccLogged && (g_gangAccBoosted > 0 || g_gangAccFailed > 0)) {
+        g_gangAccLogged = true;
+        logf(KEROSENE_LOG_INFO,
+             "accuracy boost: tier %d raised %d living gang fighter(s) to %d-%d (Assault/Cover) / %d-%d (Stand); "
+             "%d call(s) failed",
+             kGangBoostTier, g_gangAccBoosted, kGangBoostAssaultMin, kGangBoostAssaultMax, kGangBoostStandMin,
+             kGangBoostStandMax, g_gangAccFailed);
+    }
+}
+
 // ---- ambient recruits (0.5.0) ---------------------------------------------------------------------
 // Adopt nearby gang and law peds into the war. Core and always on during a war while the cap is above zero; the
 // cap is the only off switch. Adopted peds are released with ped_release, never despawned.
@@ -12670,7 +12763,7 @@ int adoptTrucePolice(const KeroHandle* ambient, int count) {
         f.type = FT_LAW;
         f.alive = true;
         f.configured = false;
-        f.accuracy = randomAccuracy();
+        f.accuracy = randomAccuracy(f.type);
         f.hp = float(info.health);
         f.pos = info.pos;
         f.inVehicle = info.in_vehicle != 0;  // 0.5.9: may be a cop still riding in a patrol car
@@ -13158,7 +13251,7 @@ int adoptWantedPolice(const KeroVec3& at, int want) {
         f.type = FT_LAW;
         f.alive = true;
         f.configured = false;
-        f.accuracy = randomAccuracy();
+        f.accuracy = randomAccuracy(f.type);
         f.hp = float(info.health);
         f.pos = info.pos;
         f.inVehicle = info.in_vehicle != 0;
@@ -13731,6 +13824,8 @@ void recruitPass() {
         // it on the holdout side for the ped_set_side calls below, and configureFighter re-applies the same side.
         const bool hold = g_truceActive && g_warPoliceTruce && isPartnerFaction(faction) && truceRollHoldout();
         const uint32_t side = fighterSideFor(faction, hold);
+        // 0.5.13 gear accuracy: the recruit's plan type decides the accuracy range (law and local recruits stay base).
+        const int recType = faction < g_planCount ? g_plans[faction].type : FT_LAW;
 
         bool adopted = false;
         if (adoptable) {
@@ -13750,9 +13845,9 @@ void recruitPass() {
             adopted = true;
             g_api->ped_set_side(g_api->context, near[i], side);
             g_api->ped_combat_style(g_api->context, near[i], combatPreset());
-            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, near[i], randomAccuracy());
-            if (!(info.flags & KEROSENE_PEDFLAG_ARMED)) armOrQueue(near[i], faction < g_planCount ? g_plans[faction].type : FT_LAW);
-            else if (warAmmoOn()) queueAmmoOnly(near[i], faction < g_planCount ? g_plans[faction].type : FT_LAW);  // armed: cap the rounds in hand only, keep its weapons
+            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, near[i], randomAccuracy(recType));
+            if (!(info.flags & KEROSENE_PEDFLAG_ARMED)) armOrQueue(near[i], recType);
+            else if (warAmmoOn()) queueAmmoOnly(near[i], recType);  // armed: cap the rounds in hand only, keep its weapons
         } else {
             // Limited fallback (no ped_adopt). Skip peds another addon appears to own: a side that is no longer the
             // ped's home group means someone else changed it. PLAYER and BODYGUARD were skipped above.
@@ -13768,10 +13863,10 @@ void recruitPass() {
         Fighter f{};
         f.h = near[i];
         f.faction = faction;
-        f.type = faction < g_planCount ? g_plans[faction].type : FT_LAW;
+        f.type = recType;
         f.alive = true;
         f.configured = adopted;
-        f.accuracy = randomAccuracy();
+        f.accuracy = randomAccuracy(f.type, &f.accuracyBoosted);
         f.hp = float(info.health);
         f.pos = info.pos;
         f.recruit = true;
@@ -14100,6 +14195,7 @@ void tickWar(double dt) {
 
     updateMoving(dt);  // 0.5.7: rolling detection, skirmish lifecycle and spawn posts (before the wave gates)
     updateEscalation();
+    gangAccuracyBoostPass();  // 0.5.13 gear accuracy: tier-4 gang accuracy for fighters already alive (<= 4 per tick)
     pumpArmQueue();
     updateWaves(dt);
     updateCarWaves(dt);
