@@ -704,8 +704,36 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 - **Limits / cost**: work is sliced (at most 2 war hunters + 1 ally hunter per tick, round robin, one O(n) claim scan
   per tick while serving). Toggle off, truce end, war stop, ally end and shutdown clear hunt state and normal orders
   resume immediately.
+- **Idle in combat (0.5.13-dev, build-validated only, not verified in game)**: a hunting fighter (or ally) in
+  Manhunt could be flagged `KEROSENE_PEDFLAG_IN_COMBAT` (`IS_PED_IN_COMBAT(ped, 0)`) and still stand there without
+  fighting, e.g. his target is on another floor; the old check reset the stall timer on every `IN_COMBAT` tick, so
+  the close-in/re-task logic never fired. Now a mode 1 hunter who moves no more than 3 m over a window of 6 s while
+  `IN_COMBAT` is set, with no fighting evidence, is flagged idle-in-combat: first he closes in once on the target
+  (the same 12 m point at his own height as the old close-in; arrival or the existing 10 s close-in cap ends it and
+  re-issues `ped_fight`), and if he is still idle on that target after that, he drops it (16 s avoid window, new
+  order paced 8 s) and takes another reachable target, preferring one at a similar height (selection cost adds 4
+  per metre of height difference beyond 3 m). Evidence used, from what the addon API really offers: **tracked
+  rounds falling** (`ped_ammo_get`; Kerosene's own shot count, only while the ped is tracked with `ped_ammo_set`,
+  i.e. Finite Ammo on or Ally finite ammo) is strong evidence and restarts the window - a ped who is really
+  shooting is never re-tasked; **target health falling** (`ped_info` health for ambient law / ally targets, the
+  polled health of a war enemy Fighter) and **the target moving more than 5 m** are weak evidence (someone else can
+  lower the health, the target can move on its own) and restart the window at most twice per window. There is no
+  shooting flag and no ped-to-ped line-of-sight call in the bundled header, and `ARMED` only says a weapon is
+  carried; so without a readable tracked round count the window is longer (12 s) and only the weak signals
+  apply - a ped whose shots cannot be seen is left alone longer. Sampling is bounded: one `ped_ammo_get` (tracked
+  peds only) and one `ped_info` (ambient/ally targets only) per suspect every 2 s, plus one at window expiry, and
+  only on the hunters the existing round-robin slice visits (at most 2 war + 1 ally per tick). Caps: 1 close-in per
+  target, 4 idle actions per ped per hunt (war truce hunt / ally call), at least 12 s between two actions; after
+  the cap the ped is counted as idle but not re-tasked until the state resets. Unchanged: animals, launcher roles,
+  unarmed/melee/When Empty (retreat/resupply), seated crew, pending re-issues, open retaliation windows, the police
+  truce rule between gangs, and the existing order pacing are respected because the check runs only inside the
+  existing hunter path. State resets at war start/stop, truce hunt clear, toggle off, ally call end, and (per-target
+  fields) on every target change. The 10 s log line gains `idle-in-combat N, close-ins N, target switches N`
+  (`idle-in-combat` = peds currently flagged; close-ins/switches are cumulative since the hunt state was cleared).
+  Whether real fights in game resolve the reported symptom (allies and war fighters idling after an ally call at
+  the crash spot) is not verified in game; build-validated only.
 - **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
-  avg dist D m, orders N`, and a summary line on war stop and ally end.
+  avg dist D m, orders N, idle-in-combat I, close-ins C, target switches W`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
