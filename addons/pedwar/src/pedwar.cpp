@@ -14998,6 +14998,7 @@ std::mutex g_allyQMutex;
 std::deque<AllySpawnResult> g_allySpawnedQ;
 bool g_allyRoomWarned = false;
 bool g_allyNoSafeNoted = false;
+bool g_allyNoSafeSeen = false;  // a stage answered NOT_FOUND this encounter (kept: a call retries before it ends)
 double g_allyPollTimer = 0.0;
 bool g_allyActive = false;
 uint32_t g_allySide = 0;
@@ -15636,19 +15637,18 @@ void allyDrainSpawnResults(bool adopt) {
         }
         allyAdoptSpawnBatch(r.fs, r.areaValid, r.areaCx, r.areaCy, r.areaR);
         if (r.noSafe) {
+            g_allyNoSafeSeen = true;
+            // 0.5.13 indoor allies: one NOT_FOUND no longer ends the encounter by itself. Planned stages still run
+            // and the missing peds of this stage are queued as bounded retry stages, like any partial NOT_FOUND
+            // (a walking player or a host state change can interrupt one search without the place being hopeless).
+            // allyAssistPass ends the encounter with the "no safe place" note and no cooldown only once every
+            // planned and retry stage is used up with zero allies spawned.
             if (g_allySpawned == 0) {
-                // No ally has spawned this encounter and none can here: end through the normal path with
-                // relations and counters restored, but no cooldown so the player can retry once outside/on open
-                // ground. If earlier stages did spawn allies (even if they have since died), fall through and keep
-                // the encounter and any in-flight stages running.
                 logf(KEROSENE_LOG_WARNING,
-                     "ally: no safe spawn point here (gen %u, stage %d); ending with %d spawned, %d short", r.gen,
-                     g_allyStage, g_allySpawned, g_allyShort);
-                note("Ped War: no safe place to spawn allies here. Move outside or to open ground and try again.");
-                endAllyAssist("no safe spawn point", false);
-                continue;
-            }
-            if (!g_allyNoSafeNoted) {
+                     "ally: no safe spawn point here (gen %u, stage %d of %d): %d spawned, %d short; %d stage(s) and %d retry stage(s) left",
+                     r.gen, g_allyStage, g_allyStageTotal, g_allySpawned, g_allyShort,
+                     std::max(0, g_allyStageTotal - g_allyStage), g_allyRetryStagesLeft);
+            } else if (!g_allyNoSafeNoted) {
                 g_allyNoSafeNoted = true;
                 logLine(KEROSENE_LOG_WARNING,
                         "ally: no safe spawn point for the remaining allies; keeping those already spawned");
@@ -15671,11 +15671,11 @@ void allyDrainSpawnResults(bool adopt) {
                 }
                 if (queued > 0)
                     logf(KEROSENE_LOG_INFO,
-                         "ally: partial no-safe at stage %d (asked %d, spawned %d, missing %d): retrying %d in %d later stage(s), %d left short",
+                         "ally: no-safe at stage %d (asked %d, spawned %d, missing %d): retrying %d in %d later stage(s), %d left short",
                          g_allyStage, r.asked, int(r.fs.size()), missing, missing - todo, queued, todo);
                 else
                     logf(KEROSENE_LOG_INFO,
-                         "ally: partial no-safe at stage %d (asked %d, spawned %d, missing %d): retry stages used up, %d short",
+                         "ally: no-safe at stage %d (asked %d, spawned %d, missing %d): retry stages used up, %d short",
                          g_allyStage, r.asked, int(r.fs.size()), missing, todo);
             }
         }
@@ -15790,6 +15790,7 @@ void startAllyAssist(const char* how) {
         }
         g_allyStageTotal = stageTotal;
         g_allyRetryStagesLeft = kAllyRetryStages;
+    g_allyNoSafeSeen = false;
     }
     ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
@@ -15949,9 +15950,18 @@ void allyAssistPass(double dt, IdleTickMs* ms) {
     // 0.5.13 review 4: every stage done, nothing in flight and no living ally -> end (clear note if none spawned).
     if (g_allyStage >= g_allyStageTotal && g_allyInFlight.load() <= 0 && allyAliveCount() == 0) {
         if (g_allySpawned <= 0) {
-            logLine(KEROSENE_LOG_WARNING, "ally assist: no allies could be spawned (room or spawn failure); ending.");
-            note("Ped War: no room or the spawn failed - no allies came.");
-            endAllyAssist("nothing spawned");
+            if (g_allyNoSafeSeen) {
+                // Every planned stage and retry stage was used up with zero allies: the no-safe end, through the
+                // normal path with relations and counters restored, and no cooldown so a retry is possible at once.
+                logLine(KEROSENE_LOG_WARNING,
+                        "ally assist: no safe spawn point after every stage and retry; ending with 0 spawned.");
+                note("Ped War: no safe place to spawn allies here. Move outside or to open ground and try again.");
+                endAllyAssist("no safe spawn point", false);
+            } else {
+                logLine(KEROSENE_LOG_WARNING, "ally assist: no allies could be spawned (room or spawn failure); ending.");
+                note("Ped War: no room or the spawn failed - no allies came.");
+                endAllyAssist("nothing spawned");
+            }
         } else {
             endAllyAssist("all allies down");
         }

@@ -92,7 +92,9 @@ and safety caps are all menu settings and are saved between sessions.
   cover` is scored on the indoor candidates too. A small room fits fewer fighters: when 24 do not fit, fewer are
   placed in that batch and later waves or relocate passes top up when there is room (no stacking, no endless retry).
   `Call local allies` asks the host not to use the street fallback (`KEROSENE_SPAWN_NO_STREET_FALLBACK`), so allies
-  are placed on your floor or the call reports "no safe spawn point" when nothing indoors has room. Car waves, boats
+  are placed on your floor or the host answers `KEROSENE_NOT_FOUND`. One such answer does not end the call any more:
+  the remaining planned stages and the bounded retries still run, and the call ends with "no safe spawn point" (no
+  cooldown) only when every stage and retry is used up with zero allies. Car waves, boats
   and aircraft crews are not indoor spawns: cars keep to roads and vehicle nodes, boats to water and aircraft to air
   spawns. On an older host the flag is ignored and things work as before.
 - **Wanted backup and vehicle busters (0.5.8-dev, off by default; any partner since 0.5.13-dev)** - in any war with at least one partner faction, police that come for
@@ -770,7 +772,9 @@ enforcement. The aim is assistance for the player character, not a police factio
   slots. If the room is smaller than the chosen number, what fits spawns, a corner note says so once per encounter
   ("Ped War: room for only A of B allies this stage (ped cap C); spawning what fits.") and the log warns once; a stage
   with no room posts no job and leaves no reservation. Blips: the host cap is 64 per addon and 40 war peds + 20 allies
-  is 60, so the default fits; with Max total peds raised far above 44 a missing blip is skipped, the ped still spawns.
+  is 60, so the default fits; vehicle and aircraft blips (faction-colour cars, crewed aircraft, transport) draw from
+  the same 64, and with Max total peds raised far above 44 a missing blip (ped, vehicle or aircraft) is skipped while
+  its owner still spawns.
   Large calls (10/15/20) trim the Info breadcrumbs to the before-spawn and before-arming lines per ally plus one
   adoption summary per batch (armed/melee/unarmed counts), because 5 lines x 20 allies would exceed the default 40
   log lines per 10 s (about 50 lines for a full 20 call).
@@ -795,12 +799,15 @@ enforcement. The aim is assistance for the player character, not a police factio
   and despawns the allies in one worker job (direct fallback if the job cannot be queued), resets the ally side
   relations and logs `ally assist: ended (...)`. Summary counters: calls, spawned, short, law seen, engaged.
   With a host returning `KEROSENE_NOT_FOUND` (no safe spawn point), the model is not blacklisted: the allies
-  already spawned are kept and the shortfall is logged once; if no ally has been spawned in the encounter yet the
-  encounter ends without the 30 s cooldown and notes "Ped War: no safe place to spawn allies here. Move outside or
-  to open ground and try again." (allies that spawned earlier and died keep the normal ending and in-flight stages).
-  Large calls retry a partial NOT_FOUND in a bounded way: the peds missing from that stage are queued as at most
-  two extra stages (groups of at most 3) at the same 1.5 s cadence; a retry result that still fails is counted as
-  short once and stops when the two retry stages are used, so 5 spawned of 20 is not silently the end of the call.
+  already spawned are kept and the shortfall is logged once. One NOT_FOUND no longer ends the call by itself: the
+  remaining planned stages still run and the peds missing from that stage (all of them when none has spawned yet)
+  are queued as bounded retry stages at the same 1.5 s cadence, groups of at most 3, at most two retry stages per
+  encounter (`kAllyRetryStages`). The call ends with the note "Ped War: no safe place to spawn allies here. Move
+  outside or to open ground and try again.", reason "no safe spawn point" and no 30 s cooldown only once every
+  planned and retry stage is used up with zero allies spawned; a retry result that still fails is counted as short
+  once, so 5 spawned of 20 is not silently the end of the call, and a call that never got anyone in still ends
+  clean after at most its planned stages plus two retries (fits the 180 s timeout). A host that returns
+  `KEROSENE_NOT_ACTIVE` (addon stopping) or `KEROSENE_ERROR` is handled as before (model retry / blacklist).
   Older hosts never return it: their spawn paths are as before, while ally spawns still emit the Info breadcrumbs
   and read `ped_info` before arming. Initial deployment tries the factions round-robin, one attempt per turn in
   each 3-ped job, so a blocked anchor on one side cannot spend the whole batch while the other side waits; when a
@@ -847,7 +854,8 @@ enforcement. The aim is assistance for the player character, not a police factio
   per-addon owned-ped limit (Kerosene Max World Peds, default 48; Max total peds default 40, both configurable up to
   512) through `spawnRoom`, so 20 allies need at least 20 free slots against that cap and war reserves; the default
   cap of 40 fits 20 allies standalone and fits them beside a war only as far as the war leaves room. The host blip
-  limit is 64 per addon (40 + 20 = 60 at the default), so above 44 war peds an ally can spawn without a blip. The
+  limit is 64 per addon (40 + 20 = 60 at the default), and vehicle and aircraft blips come out of the same 64, so
+  above 44 war peds an ally, car or aircraft can spawn without a blip. The
   trimmed breadcrumbs still write two lines per ally, so a full 20 call is about 50 log lines in 10 s (fits the
   default 40 per 10 s only partly; raise addon_log_lines or expect some summary lines to be cut).
 - The API exposes no interior/outdoor, aiming or weapon-drawn signal: "surrounded" is inferred from distance,

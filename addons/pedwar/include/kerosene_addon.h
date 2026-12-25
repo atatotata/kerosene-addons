@@ -1185,12 +1185,15 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_SPAWN_USE_PLACEMENT is set, otherwise it spawns at query->centre (a null query means the player);
      * it is spawn_ped with placement, returns KEROSENE_NOT_FOUND the same way without spawning anything, and
      * checks its fallback nudge with the same rule.
-     * Fork minor 20: with AVOID_ROOF and the player under a roof (interior id or the roof test), a foot query first
-     * looks for the player's own floor inside the building: the requested ring, then rings around the player out to
-     * the ring's reach (at least avoid_player away), then for a war (KEROSENE_SPAWN_NO_STREET_FALLBACK clear)
-     * confirmed street-level points outside within 60 m of the player; with the flag set (ally calls) the street
-     * fallback is skipped. Methods: "indoor floor", "indoor floor+cover", "indoor floor (open)", "indoor floor
-     * (near player)", "street fallback", "street fallback (open)". Outdoor queries are unchanged. */
+     * Fork minor 20: with AVOID_ROOF and the player under a roof, a foot query looks for the player's own floor
+     * inside the building: the requested ring, then near-player steps with falling clearance, then for a war
+     * (KEROSENE_SPAWN_NO_STREET_FALLBACK clear) confirmed street-level points outside within 60 m of the player;
+     * with the flag set (ally calls) the street fallback is skipped. Methods: "indoor floor", "indoor floor+cover",
+     * "indoor floor (open)", "indoor floor (near player, N m clear)", "level floor in view" (a confirmed floor at
+     * the player's level with a clear line from him; KEROSENE_SPAWN_NO_STREET_FALLBACK only), "street fallback",
+     * "street fallback (open)". KEROSENE_NOT_ACTIVE if the addon was deactivated during the search; a search
+     * interrupted by the player changing floor or building returns KEROSENE_NOT_FOUND and logs an "interrupted"
+     * line instead of "no safe spawn point". Outdoor queries are unchanged. */
     int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
     int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
                                              KeroHandle* out);
