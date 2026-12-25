@@ -5601,7 +5601,7 @@ uint64_t carModelKey(int type, const char* name) {
 const char* const kPoliceCarsT0[] = {"lowline", "stanierg2"};
 const char* const kPoliceCarsT1[] = {"buffalo6", "granger"};
 const char* const kPoliceCarsT2[] = {"riot", "apc"};
-const char* const kPoliceCarsT3[] = {"patriot", "brigade", "stockade"};
+const char* const kPoliceCarsT3[] = {"patriot3", "brigade", "stockade"};
 const char* const kGangCarsT0[] = {"emperor", "primo", "stanier"};
 const char* const kGangCarsT1[] = {"buccaneer", "tulip", "dominator"};
 const char* const kGangCarsT2[] = {"burrito", "rumpo"};
@@ -5613,7 +5613,7 @@ const char* const kGangCarsT2[] = {"burrito", "rumpo"};
 const char* const kGangArmouredCarsT4[] = {"apc", "brigade", "stockade"};
 const char* const kLocalCarsT0[] = {"minivan"};
 const char* const kLocalCarsT1[] = {"baller2"};
-// "policebuzzard" is not a model in this game (the host refused every spawn). The catalogue's Police Buzzard is the
+// "policebuzzard" is not in Kerosene's model catalogue (the host refused every spawn). The catalogue's Police Buzzard is the
 // plain buzzard key plus a police preset, which the addon API cannot apply, so police fly the polmav only.
 const char* const kPoliceAirModels[] = {"polmav"};
 const char* const kGangAirModels[] = {"maverick"};
