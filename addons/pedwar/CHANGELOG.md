@@ -102,10 +102,13 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 ### Fixed
 
 - **Police helicopter waves that never arrived (0.5.13-dev, build-validated only, not verified in game)**: after
-  the first police helicopter the next model was `policebuzzard`, which is not a model in this game, so the host
+  the first police helicopter the next model was `policebuzzard`, which is not in Kerosene's model catalogue, so the host
   refused it (rc 2). The model rotation only advances when an aircraft spawns, so every later police aircraft wave
   of that war asked for it again and was lost. Police now always use `polmav`, which has spawned in logged wars. The
   catalogue's Police Buzzard is the plain `buzzard` plus a police preset the addon API cannot apply.
+- **Police Patriot car model (0.5.13-dev, build-validated only, not verified in game)**: the tier 3+ police car table
+  named `patriot`, which is not in Kerosene's vehicle list; the listed model is `patriot3` (Patriot 1992). No spawn
+  attempt of the old name was found in the logs that were checked, so the failure was not observed.
 - **No-safe wave cooldown and stale deploy mask (0.5.13-dev, build-validated only, not verified in game)**: a
   reinforcement wave that had already spawned peds and only had its last attempt answered `KEROSENE_NOT_FOUND` (no
   alternative anchor left) no longer cools its faction's anchor for 90 s; the trailing no-safe case now requires that

@@ -1042,7 +1042,7 @@ Car waves draw from the faction's current tier, falling back to a lower tier's l
 - **Gangs** — T0 emperor/primo/stanier, T1 buccaneer/tulip/dominator, T2-3 burrito/rumpo; car waves at T4
   (and the transport fallback) draw from the armoured table `apc`/`brigade`/`stockade` instead (see below).
   Moving-war skirmishes stay on burrito/rumpo.
-- **Police** — T0 lowline/stanierg2, T1 buffalo6/granger, T2 riot/apc, T3 patriot/brigade/stockade; one rhino
+- **Police** — T0 lowline/stanierg2, T1 buffalo6/granger, T2 riot/apc, T3 patriot3/brigade/stockade; one rhino
   at most per war, T4 only
 - **Locals** — T0 minivan, T1+ baller2
 
