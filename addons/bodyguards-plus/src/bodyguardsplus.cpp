@@ -512,6 +512,9 @@ constexpr int kTurnsToBanish = 3;
 constexpr int kGangCombatRange = 20;
 constexpr float kPursueTimeout = 30.f, kPursueStall = 6.f, kPursueLogGap = 5.f;
 constexpr float kPursueRetryAfter = 2.f, kPursueNoCombatAfter = 6.f;
+// 0.1.20: a chase that reached its target stays a close fight out to kGangLeaveRange (no flip back to following at
+// 20 m), and one in which nobody fights for kPursueIdleEnd s is given up. Both untested guesses.
+constexpr float kGangLeaveRange = 30.f, kPursueIdleEnd = 15.f, kChaseLogGap = 3.f;
 constexpr float kPursueCooldown = 30.f, kPursueCooldown2 = 90.f, kPursueCooldown3 = 300.f;
 constexpr int kDefaultWeaponSet = 1;
 constexpr int kWeaponNone = -1;
@@ -1149,6 +1152,9 @@ struct Guard {
     double wpAt = 0, stationAt = 0, stationLogAt = 0;
     double climbAt = 0, climbEpisodeAt = 0, climbLogAt = 0, climbApplyAt = 0;
     double armAt = 0, unarmedLogAt = 0;
+    double pursueFoughtAt = 0;     // 0.1.20: last time a shot or damage was seen (or the close phase began)
+    double chaseLogAt = 0;         // 0.1.20: chase diagnostics, one line per kChaseLogGap
+    int gunMask = 0, gunMaskSet = -1;  // 0.1.20: set guns seen on this guard at the last look, and for which set
     double rearmFailLogAt = -1e9;  // 0.1.13: last "still unarmed after re-arm" log for this guard (10 s throttle, worker job)
     // 0.1.19: automatic re-arm pacing. repairTries counts the automatic repair jobs queued for this guard
     // since it was last stable; a gun lost again right after a give would otherwise make the watchdog
@@ -2095,7 +2101,7 @@ void endPursuit(Guard& g, const char* reason, double now, bool keepTarget = fals
     // old always-remember rule put every target on a squad 30-90 s cooldown the moment it fired a shot
     // (0.1.6 field log: 51 "(ended)" stops, 6 "cooling down (89 s left)" lines).
     const bool chaseFailure = reason && (!strcmp(reason, "stalled") || !strcmp(reason, "timed out") ||
-                                        !strcmp(reason, "out of range"));
+                                        !strcmp(reason, "out of range") || !strcmp(reason, "no combat"));
     if (chaseFailure) {
         const bool noCombat = strstr(reason, "combat") != nullptr;
         rememberPursuit(g.pursue, g.ped, now, !noCombat, g.pursueKind);
@@ -2106,6 +2112,7 @@ void endPursuit(Guard& g, const char* reason, double now, bool keepTarget = fals
     g.taskedAt = 0;
     g.pursueRetried = g.pursueProvoked = false;
     g.pursueFightAt = 0;
+    g.pursueFoughtAt = 0;
     g.pursueLastDist = 0;
     g.pursueHp = 0;
     g.pursueHurtAt = 0;
@@ -2213,6 +2220,8 @@ bool beginPursuit(Guard& g, const Cand& c, double now) {
     g.pursueAt = g.pursueProgressAt = now;
     g.pursueLogAt = 0;
     g.pursueFightAt = 0;
+    g.pursueFoughtAt = 0;
+    g.chaseLogAt = now;
     g.pursueRetried = g.pursueProvoked = false;
     g.pursueLastDist = c.d;
     g.pursueHp = health(c.ped);
@@ -2231,6 +2240,33 @@ void provokeTarget(const Entity& p, const Entity& guard, double) {
 }
 
 void timelineFollow(Guard& g, const Entity& target, float behind, double now);
+
+// 0.1.20 diagnostics: say when a set gun leaves a guard's body and what it was doing (12/24 log: the long gun was gone
+// ~10 s after a confirmed give, cause unknown). Read only.
+void watchGuns(Guard& g) {
+    const int set = weaponSet();
+    if (set < 0 || set >= kSetCount) {
+        g.gunMaskSet = -1;
+        return;
+    }
+    int mask = 0;
+    for (int i = 0; i < 3; ++i)
+        if (kSetWeapons[set][i] && hasWeapon(g.ped, kSetWeapons[set][i])) mask |= 1 << i;
+    if (g.gunMaskSet == set) {
+        for (int i = 0; i < 3; ++i) {
+            if (!(g.gunMask & (1 << i)) || (mask & (1 << i))) continue;
+            const Entity t = g.pursueActive ? g.pursue : g.target;
+            const float d = t.valid() ? dist(coords(g.ped), coords(t)) : -1.f;
+            klog(1, "gun lost: %s no longer has %08X; now holding %08X, %s phase %d, target %.0f m, in combat %d, ragdoll %d, hp %d, arm job %s",
+                 g.name.c_str(), unsigned(kSetWeapons[set][i]), unsigned(heldWeapon(g.ped)),
+                 g.pursueActive ? "chasing" : g.target.valid() ? "fighting" : "following", g.pursuePhase, d,
+                 t.valid() && inCombatWith(g.ped, t) ? 1 : 0, isRagdoll(g.ped) ? 1 : 0, health(g.ped),
+                 g_armInFlight ? "running" : "idle");
+        }
+    }
+    g.gunMask = mask;
+    g.gunMaskSet = set;
+}
 
 void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, Entity gv) {
     if (!g.pursueActive) return;
@@ -2267,17 +2303,40 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
     // Every fighter engages inside kGangCombatRange: melee guards included. The phase-1 follow had to
     // close to 2.5 m within kPursueStall, and a moving war fighter never let it - "stalled" at 6-11 m,
     // every time (0.1.6 field log). Inside 20 m the game's combat AI closes the last metres itself.
-    const float engageRange = float(kGangCombatRange);
+    const float engageRange = g.pursuePhase == 2 ? kGangLeaveRange : float(kGangCombatRange);
+    const bool fighting = inCombatWith(g.ped, p);
+    const bool guardShooting = isShooting(g.ped);
+    if (now - g.chaseLogAt >= kChaseLogGap) {
+        g.chaseLogAt = now;
+        const uint32_t held = heldWeapon(g.ped);
+        klog(0, "chase: %s phase %d, %.0f m, guard in combat %d shooting %d, target in combat %d shooting %d hp %d, holding %08X, set %s",
+             g.name.c_str(), g.pursuePhase, gd, fighting ? 1 : 0, guardShooting ? 1 : 0, inCombatWith(p, g.ped) ? 1 : 0,
+             isShooting(p) ? 1 : 0, hp, unsigned(held),
+             weaponSet() >= 0 && weaponSet() < kSetCount ? (setComplete(g.ped, weaponSet()) ? "complete" : "incomplete") : "-");
+    }
     if (gd <= engageRange || engaged) {
+        // Only shots and damage count as fighting: the in-combat flags can stay on while both just stand there.
+        const bool blows = guardShooting || isShooting(p) || now - g.pursueHurtAt < 2.0;
+        if (g.pursuePhase != 2 || g.pursueFoughtAt == 0 || blows) g.pursueFoughtAt = now;
         g.pursuePhase = 2;
-        if (!same(g.target, p) || now - g.pursueFightAt > kPursueNoCombatAfter ||
-            (now - g.pursueFightAt > kPursueRetryAfter && !g.pursueRetried)) {
-            if (!inCombatWith(p, g.ped) && now - g.pursueFightAt > kPursueRetryAfter) g.pursueRetried = true;
+        // 0.1.20: the chase clocks restart from here. They used to keep running through the close phase, so a target
+        // stepping back out of range ended the chase ("stalled" / "timed out") on that very tick.
+        g.pursueAt = g.pursueProgressAt = now;
+        g.pursueLastDist = gd;
+        if (now - g.pursueFoughtAt > kPursueIdleEnd) {
+            endPursuit(g, "no combat", now);
+            return;
+        }
+        // 0.1.20: a guard that is fighting is left alone; it used to get a new combat task every 6 s mid-fight.
+        const bool retask = !fighting || now - g.pursueFoughtAt > kPursueNoCombatAfter;
+        if (!same(g.target, p) || g.pursueFightAt == 0 || (retask && now - g.pursueFightAt > kPursueNoCombatAfter) ||
+            (retask && now - g.pursueFightAt > kPursueRetryAfter && !g.pursueRetried)) {
+            if (g.pursueFightAt != 0 && now - g.pursueFightAt > kPursueRetryAfter) g.pursueRetried = true;
             g.target = p;
             g.taskedAt = now;
             g.pursueFightAt = now;
             taskFight(g.ped, p);
-            applyStyle(g.ped, meleeFighter(g.ped) ? kChaseStyle : kStandStyle);
+            applyStyle(g.ped, kChaseStyle);  // 0.1.20: guns too; stand-and-fight kept them from closing in
         }
         if (!engaged && !g.pursueProvoked) {
             provokeTarget(p, g.ped, now);
@@ -2286,6 +2345,7 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
         return;
     }
     // phase 1: chase
+    g.pursuePhase = 1;
     if (gd < g.pursueLastDist - 0.5f) g.pursueProgressAt = now;
     g.pursueLastDist = gd;
     if (now - g.pursueAt > kPursueTimeout) {
@@ -2670,7 +2730,9 @@ void regroup() {
         // Standing down: nothing at all this pass (harden/makeOurs/member/brace/arm/melee/strip would all
         // cancel the bleed-out and stand it up). think() sets and logs the latch once per wound.
         if (g.standDown) continue;
-        if (g_foes.empty()) harden(g.ped);
+        // 0.1.20: not while it chases (same rule as Kerosene's own bodyguards): this put stand-and-fight back on a
+        // pursuing guard every 2 s.
+        if (g_foes.empty() && !g.pursueActive) harden(g.ped);
         makeOurs(g.ped);
         if (g_now - g.climbApplyAt > 0.5) {
             applyClimb(g.ped);
@@ -3125,6 +3187,7 @@ void think(double now) {
         // so skip the guard entirely; regroup() skips it too.
         if (g.standDown) continue;
         guardTimer.go = true;  // past the skips above: this guard's time counts as slowest candidate
+        watchGuns(g);
         const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
         const Vector3 at = coords(g.ped);
 
@@ -3278,7 +3341,9 @@ void think(double now) {
                 }
                 if (best.valid() && (!same(g.target, best) || now - g.taskedAt > kPursueNoCombatAfter)) {
                     const bool pursuing = g.pursueActive && same(g.pursue, best);
-                    fight(g, best, now, true, pursuing);
+                    // 0.1.20: clear its tasks only for a new target. The 6 s re-task of the same one used to wipe
+                    // the running fight (CLEAR_PED_TASKS_IMMEDIATELY) each time.
+                    fight(g, best, now, !same(g.target, best), pursuing);
                     // 0.1.17: direct-fight logging (the foe path used to be silent). Same cadence as the
                     // retask above, so at most one line per guard change / re-task gap.
                     {
@@ -4275,7 +4340,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.19");
+    snprintf(out->version, sizeof out->version, "0.1.20");
     return KEROSENE_OK;
 }
 
@@ -4303,7 +4368,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.19",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.20",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

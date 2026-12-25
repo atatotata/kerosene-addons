@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.19 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.20 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.14.5-alpha (addon ABI 1.2
@@ -86,6 +86,6 @@ Notes
   The addon does not heal it, and a reclaim from state.ini adopts a down guard without healing it. 0.1.8 removed
   the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.19 ready (...)".
+  "Bodyguards+ 0.1.20 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.

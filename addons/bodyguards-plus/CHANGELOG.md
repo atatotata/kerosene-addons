@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.20] - 2026-12-24
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Guards ran up to a target and walked away without fighting (likely cause, from the 12/24 log and the source).**
+  - The 2 s regroup pass put the stand-and-fight combat style back on a guard in the middle of a chase. It now leaves
+    chasing guards alone, as Kerosene's own bodyguards do.
+  - Guards with guns get the chase combat style in the close phase too, instead of standing still.
+  - A chasing guard that is exchanging blows with its target is no longer given a new combat task every 6 s, and the
+    direct-fight path no longer wipes the guard's tasks when it renews the order on the same target.
+  - The stall and time-out clocks restart in the close phase, and a close fight holds out to 30 m (it starts at 20 m),
+    so a target stepping back no longer ends the chase at once.
+
+### Changed
+
+- A chase with no shot and no damage seen for 15 s at close range ends as `stops pursuing (no combat)` and that target cools
+  down like any other failed chase.
+- New log lines: `chase: ...` every 3 s per chasing guard (distance, combat state, held weapon) and
+  `gun lost: ...` when a set gun leaves a guard. Why guards lose their long gun is still unknown; these are to find out.
+
 ## [0.1.19] - 2026-12-23
 
 Compiled only; not yet tested in game.
