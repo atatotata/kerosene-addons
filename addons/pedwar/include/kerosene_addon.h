@@ -11,7 +11,7 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.18, minor 18) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.19, minor 19) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
@@ -20,7 +20,8 @@
  * after wanted_state_get; 1.13 appends peds_near_wide after spawn_boat_crew_model; 1.14 appends ped_targets_player
  * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
  * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player; 1.17 appends
- * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat). Check KEROSENE_API_HAS(api, field)
+ * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat; 1.19 appends
+ * ped_remove_weapon_class after heat_area_get). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -35,7 +36,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 18u
+#define KEROSENE_ADDON_ABI_MINOR 19u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1171,8 +1172,12 @@ typedef struct KeroseneApiV1 {
 
     /* Placement (worker fiber). find_spawn_point samples rings around query->centre, asking the game for collision,
      * pavement/road nodes, roofs, line of sight and cover; it falls back to a ground snap. Returns KEROSENE_OK and
-     * fills out, or KEROSENE_ERROR. spawn_ped_placed finds a point first when KEROSENE_SPAWN_USE_PLACEMENT is set,
-     * otherwise it spawns at query->centre (a null query means the player); it is spawn_ped with placement. */
+     * fills out, KEROSENE_NOT_FOUND when AVOID_ROOF is set and the player is known but no ring fallback within 60 m
+     * of the player passed the roof/interior check (nothing placed, remembered or logged beyond a rate-limited
+     * "no safe spawn point" line), or KEROSENE_ERROR for other failures. spawn_ped_placed finds a point first when
+     * KEROSENE_SPAWN_USE_PLACEMENT is set, otherwise it spawns at query->centre (a null query means the player);
+     * it is spawn_ped with placement, returns KEROSENE_NOT_FOUND the same way without spawning anything, and
+     * checks its fallback nudge with the same rule. */
     int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
     int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
                                              KeroHandle* out);
@@ -1688,6 +1693,18 @@ typedef struct KeroseneApiV1 {
      * (flags KEROSENE_HEAT_AREA_UNSUPPORTED); KEROSENE_BAD_ARG (null out, or a non-zero size smaller than the
      * struct; nothing written); KEROSENE_NOT_ACTIVE. *out is otherwise zeroed except size and flags on failure. */
     int32_t(KEROSENE_CALL* heat_area_get)(void* ctx, KeroHeatAreaV1* out);
+    /* ped_remove_weapon_class (fork ABI 1.19, minor 19): appended after heat_area_get. WORKER FIBER ONLY (the same
+     * fiber rule as ped_give_weapon; the removal waits on the game like pedammo's strip does). Removes every weapon
+     * the ped carries in the game's carry class of weapon_hash (3 long gun, 2 handgun, 1 one-of-a-kind): the WHOLE
+     * class goes, not only that one gun, so a sidearm in another class (handgun vs long gun) stays, while a second
+     * long gun goes too. Built on the guarded _REMOVE_PED_WEAPONS_OF_TYPE path core uses to strip an empty gun
+     * (pedammo.cpp); nothing is dropped or stored, and only body-carried weapons are touched. The ped must be one
+     * this addon owns or spawned and alive. Whether the game's own removal behaves for every NPC ped in game is
+     * unverified. Returns KEROSENE_OK; KEROSENE_BAD_ARG when weapon_hash is 0 or its carry class is not one of the
+     * three (not limited, e.g. melee/throwables, or an unknown hash; nothing removed); KEROSENE_BAD_HANDLE (gone,
+     * dead, not a ped, or not this addon's ped); KEROSENE_WRONG_FIBER outside the worker fiber; KEROSENE_ERROR when
+     * the removal native is unavailable on this game build or faulted; KEROSENE_NOT_ACTIVE. */
+    int32_t(KEROSENE_CALL* ped_remove_weapon_class)(void* ctx, KeroHandle ped, uint32_t weapon_hash);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
