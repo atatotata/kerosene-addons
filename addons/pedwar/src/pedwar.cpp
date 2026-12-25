@@ -392,26 +392,32 @@ FactionPlan g_animalPlan;
 // ---- World API / addon state --------------------------------------------------------------------
 const KeroseneApiV1* g_api = nullptr;
 // ---- 0.5.13-dev perf spread: shared per-tick ped_info budget ---------------------------------------------
-// Every spread pass (fighter polling, truce scan, wanted adoption scan, recruit scan, aircraft crew reads,
-// aircraft driver watch, retarget hold reads) draws from ONE budget of host ped_info calls per UI tick, in
-// the priority order below. Each pass has a per-tick cap; the fixed caps add up to 22 of the 24, leaving 2:
-//   poll 6 + aircraft driver watch 2                     =  8  (P0, every war tick)
-//   truce scan/check/adopt 6                             = 14  (P1, while a truce scan/check/adopt job runs)
-//   wanted adoption scan 5                               = 19  (P1, while a wanted job runs; no truce active)
-//   recruit scan 2                                       = 21  (P2, while a recruit job runs)
-//   aircraft crew reads 1 (shared across aircraft)       = 22  (P3)
-//   retarget hold position reads + gang accuracy boost   = up to 2 left (P4; one-time/rare work)
-// The gang accuracy boost takes only what is left; a retarget hold with no budget left is deferred to the next
-// tick of its pass. NOT every UI-fiber ped_info call is on this budget (see "unbudgeted" below).
-// 24/tick at 30 ticks/s is 720 ped_info/s of capacity against a steady demand of about 500/s: 68 priority
-// fighters at 2/s = 136, up to 68 idle fighters at 0.5/s = 34, truce scan 128 + up to 8 truce cops checked at
-// 1/s = 136, wanted scan up to 128 at 1/s = 128, recruit 64 per 2 s = 32, aircraft 2*(4 crew + 1 watch) = 10.
-// At the stated caps every budgeted pass finishes in bounded ticks: poll 68 fighters at 0.5 s intervals with
-// 6/tick = 12 ticks (0.4 s at 30 ticks/s) per cycle, truce 128 at 6/tick = 22 ticks (<1 s), wanted 128 at
-// 5/tick = 26 ticks (<1 s), recruit 64 at 2/tick = 32 ticks (~1.1 s < 2 s), aircraft crew 4/s per aircraft
-// round robin (one seat every 0.75 s), watch 2/tick (at most 2 aircraft). Scans use handle-only peds_near
-// lists (nearHandles) and read fresh info from the budget; only findPlayer's old fallback nearSnapshot (up
-// to 16 handles) still reads ped_info directly.
+// Every spread pass draws from ONE budget of host ped_info calls per UI tick, in call order (poll first, then
+// the timed scan/check/adopt steps and configure, then in the untimed work holds/gang accuracy, then aircraft).
+// The per-pass caps below are MAXIMA a pass may take from the budget per tick; they are not reserved slots:
+// each pass takes only what is still left when its turn comes and may get fewer (or none) if earlier work
+// used the budget. The capped passes add up to 22 of the 24:
+//   poll 6 + aircraft driver watch 2 (shared per tick)    =  8
+//   truce scan/check/adopt 6                               = 14  (while a truce job runs)
+//   wanted adoption scan 5                                 = 19  (while a wanted job runs; no truce active)
+//   recruit scan 2                                         = 21  (while a recruit job runs)
+//   aircraft crew reads 1 (shared across aircraft)         = 22
+//   retarget hold position reads + gang accuracy boost     = only the 2 left (hold without budget deferred)
+// Aircraft reads are NOT reserved: updateAircraft runs after the timed passes, holds and accuracy, and takes
+// only what is left (at most 1 crew seat read and 2 driver watch reads per tick in total), so the "about 4
+// reads a second per aircraft" crew cadence and the 1 Hz driver watch hold only on ticks where leftover budget
+// reaches them; a busy tick simply has no aircraft read. A new fighter blocked by the queue waits for
+// configureStep (2 per tick, no ped_info): "one to six ticks" is for ordinary 3-fighter waves, a queue of N
+// takes ceil(N/2) ticks. NOT every UI-fiber ped_info call is on this budget (see below).
+// The 0.5 s priority-poll / 2 s idle-poll intervals are targets that hold only for modest counts: poll capacity
+// is 6 reads/tick = 180/s at 30 fps and 120/s at 20 fps (minus the idle read reserved while one is due). A
+// 68-priority war at 30 fps fits (136/s priority + 34/s idle <= 180/s); 70 priority + 10 idle at 20 fps needs
+// about 150/s, over capacity, so due fighters queue oldest-first and each is polled slightly later than its
+// target (around 0.6 s instead of 0.5 s), never skipped. Scans progress at their cap (truce 128 handles at
+// 6/tick = 22 ticks; wanted 128 at 5/tick = 26 ticks; recruit 64 at 2/tick = 32 ticks) when they get their cap
+// each tick, longer on ticks where poll or another job used the shared budget, and land in bounded work per
+// tick either way. Scans use handle-only peds_near lists (nearHandles) and read fresh info from the budget;
+// only findPlayer's old fallback nearSnapshot (up to 16 handles) still reads ped_info directly.
 // UI-fiber ped_info calls that do NOT draw from this budget: Manhunt (huntTargetPos/huntTargetHealth/
 // manhuntOne), the player read fallback in findPlayer (nearSnapshot 16 handles), car drain/convert/watch/
 // update, aircraft drain/rappel/seat-gun alive check, transport crew convert/update, moving-skirmish
@@ -684,6 +690,7 @@ bool findPlayer(KeroHandle* out);
 float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer);  // defined with retargetAll
 void retargetAll();  // 0.5.13 review M3: updateAntiAir re-tasks released gunners right away
+void retargetAllDeferred();  // 0.5.13-dev perf follow-up: restart after a running pass (periodic 3 s tick) or now
 Fighter* findFighterByHandle(const KeroHandle& h);  // 0.5.13-dev perf spread: stepped jobs look fighters up by handle
 void retargetStep();  // 0.5.13-dev perf spread: one budgeted step of the spread retarget pass
 int clearFighterTasks(Fighter& f, bool playerAlive);  // 0.5.13 ABI 1.15: ped_forget_player/ped_clear_tasks wrapper (non-const: forget OK resets hurtByPlayerLast)
@@ -10396,7 +10403,7 @@ void updateAntiAir() {
             if (g_api->ped_fight(g_api->context, f->h, pilot) == KEROSENE_OK) ++g_launcherAirOrders;
         }
     }
-    if (needRetask) retargetAll();  // 0.5.13 review M3: replace the ex-gunners' old orders now
+    if (needRetask) retargetAll();  // 0.5.13 review M3 + follow-up: role change -> replace the ex-gunners' old orders now
     g_aaGunners = liveGunners;
 }
 
@@ -10592,6 +10599,11 @@ struct RetargetJob {
     int noGunOrders = 0, noGunMelee = 0, noGunUnarmed = 0;
 };
 RetargetJob g_retargetJob;
+// 0.5.13-dev perf follow-up: a periodic retarget restart that arrived while a pass was running. The running
+// pass finishes the tail (never discarded), then starts exactly one fresh pass; cleared by retargetStep, by
+// resetSpreadJobs (war stop/start/shutdown) and never set without a running pass. bool, so repeated 3 s ticks
+// during a very slow pass (many fighters, low FPS) still start only one follow-up.
+bool g_retargetPending = false;
 
 // Abandon a truce job once. A start that already adopted cops (starting == true, truce not active yet) hands
 // them back here: nothing else owns them until truceBeginAfterAdopt flips the truce on, so without this they
@@ -10609,6 +10621,7 @@ void resetSpreadJobs() {
     g_wantedJob = WantedJob();
     g_recruitJob = RecruitJob();
     g_retargetJob = RetargetJob();
+    g_retargetPending = false;
     g_configureQueue.clear();
     g_pedInfoBudgetLeft = 0;
     g_truceLastRuleAt = 0.0;
@@ -11712,15 +11725,19 @@ bool targetPositionFor(const KeroHandle& target, KeroVec3& at) {
 // retargetStep(): a handle snapshot is taken once and kRetargetOrdersPerTick fighters are processed per tick
 // (the old pass could issue ped_fight/ped_go_to for every fighter in one tick). The 3 s cadence is unchanged;
 // a full 102-fighter pass now spans ceil(102/8) = 13 ticks (~0.43 s at 30 ticks/s), still far inside 3 s.
-// Any call while a spread pass is running restarts the pass from a fresh snapshot (callers are state changes:
-// role change, wanted alliance flip, manhunt off, anti-air gunner release, or the 3 s timer), so the newest
-// order set always wins. A fighter erased mid-pass is simply not found; one added mid-pass is picked up by the
-// next pass, exactly like the old instant pass (which also could not see spawns that happened after it).
+// Order: retargetAll() starts at once and replaces a running pass; retargetAllDeferred() used by the periodic
+// 3 s timer only sets g_retargetPending when a pass runs, and the pass starts one fresh pass on completion
+// (so large wars at low FPS finish their tail instead of being discarded every 3 s). Immediate callers are
+// role changes (menu role onRole, anti-air gunner release in updateAntiAir, manhunt off restoring orders in
+// manhuntClearAll), alliance flips (updateWantedAlliance) and relation re-application; none of those can run
+// more than once per state change. A fighter erased mid-pass is simply not found; one added mid-pass is
+// picked up by the next pass, exactly like the old instant pass (which also could not see spawns after it).
 void retargetStep() {
     RetargetJob& j = g_retargetJob;
     if (!j.active) return;
     if (!g_api || !g_warActive || j.epoch != unsigned(g_warEpoch)) {
         j = RetargetJob();
+        g_retargetPending = false;  // war stopped/invalid: a pending restart must not outlive the war
         return;
     }
     int budget = kRetargetOrdersPerTick;
@@ -11824,8 +11841,27 @@ void retargetStep() {
             logf(KEROSENE_LOG_INFO,
                  "armed: %d no-gun fighter(s) ordered to fight (%d melee fallback, %d unarmed walking to target)",
                  j.noGunOrders, j.noGunMelee, j.noGunUnarmed);
+        // 0.5.13-dev perf follow-up: a periodic 3 s restart that arrived while this pass ran starts one fresh
+        // pass here, after the last handles were ordered; role/alliance/relation restarts did not set it (they
+        // call retargetAll directly). War stop clears it and the check below refuses to start without a war.
+        const bool again = g_retargetPending;
+        g_retargetPending = false;
         j = RetargetJob();
+        if (again && g_api && g_warActive) retargetAll();
     }
+}
+
+// Deferred restart (periodic 3 s retarget tick): if a pass is still running, let it finish its tail and start
+// one fresh pass at completion; otherwise start now. Used where discarding an unfinished pass would starve
+// the tail at low FPS; role (updateAntiAir, onRole, manhuntClearAll restore), alliance (updateWantedAlliance)
+// and relation changes call retargetAll() directly and restart at once.
+void retargetAllDeferred() {
+    if (!g_api) return;
+    if (g_retargetJob.active) {
+        g_retargetPending = true;
+        return;
+    }
+    retargetAll();
 }
 
 void retargetAll() {
@@ -11859,6 +11895,8 @@ void retargetAll() {
     // 0.5.13-dev perf spread: the orders themselves are issued by retargetStep() at kRetargetOrdersPerTick per
     // tick from tickWar (also on the tick this pass starts), so a multi-fighter war no longer orders everyone at
     // once; callers outside tickWar (menu role change, wanted alliance, manhunt) just start the pass.
+// 0.5.13-dev perf follow-up: the 3 s periodic tick calls retargetAllDeferred() (waits for a running pass and
+// then starts one new pass); role, alliance and relation changes still call retargetAll() for an instant restart.
 }
 
 void animalPass() {
@@ -12338,6 +12376,7 @@ constexpr double kPollPriorityInterval = 0.5;  // priority fighters: every 0.5 s
 constexpr double kPollIdleInterval = 0.5 * double(kPollIdleStride);  // idle fighters: every 2 s, old 1-in-4 rate
 
 bool pollPriority(const Fighter& f, const KeroVec3& playerPos, bool havePlayerPos) {
+    if (f.allyAssist) return true;  // 0.5.13 perf follow-up: ally-assist fighters poll every 0.5 s with or without a war
     if (f.inCombat || f.pursuing) return true;
     if (f.animal || f.truceCop || f.wantedCop) return true;
     if (g_elapsed - f.lastActivity < kPursuitIdle) return true;  // recently damaged / engaged near a death
@@ -12416,27 +12455,32 @@ void pollFighter(Fighter& f) {
 
 // 0.5.13-dev perf spread: pollStep() runs on EVERY tick and spends at most kPollBudgetPerTick ped_info reads
 // from the shared per-tick budget. A fighter is due when g_uiNow - lastPolled reaches the interval for its
-// class: priority fighters (pollPriority: in combat, pursuing, cops/animals, recently hit, player opponents in
-// range) every kPollPriorityInterval = 0.5 s (today's poll cadence), idle/far ones every kPollIdleInterval =
-// kPollIdleStride * 0.5 s = 2 s (today's 1-in-4 per 0.5 s poll rate). g_uiNow advances on every UI tick,
-// war or not (idle ally assist uses the same poll), and is not reset by startWar. Among due fighters the
-// priority class wins first, then the oldest lastPolled, so no fighter is skipped or starved by an erase, an
-// append or another fighter's polling: state is read from g_fighters itself (no stored indices) and a handle
-// read this tick is stamped with g_uiNow so it cannot be counted twice. A priority fighter is detected
-// dead/damaged up to ceil(N_priority / kPollBudgetPerTick) ticks after it became due (about 0.38 s at 68
-// priority fighters and 30 ticks/s, 0.19 s at 60); idle fighters keep the old ~2 s plus the same queueing.
-// There is no "poll finished" gate anywhere in this file: death/win checks, relocation and stalemate read the
-// same alive/pos fields and simply see a death up to that much later. despawnCorpses() is still called on the
-// old 0.5 s cadence.
+// class: priority fighters (ally-assist, in combat, pursuing, cops/animals, recently hit, player opponents in
+// range) every kPollPriorityInterval = 0.5 s and idle/far ones every kPollIdleInterval =
+// kPollIdleStride * 0.5 s = 2 s (the old 1-in-4 per 0.5 s poll rate). g_uiNow advances on every UI tick, war
+// or not, and is not reset by startWar. One of the tick's reads is RESERVED for the oldest due idle fighter:
+// while any idle fighter is due, the last read of the tick goes to the oldest idle one (priority fighters get
+// the other reads); when no idle fighter is due that read is given back to priority fighters. Among fighters
+// of the chosen class the oldest lastPolled goes first. State is read from g_fighters itself (no stored
+// indices) and a fighter read this tick is stamped with g_uiNow so it cannot be counted twice. No fighter is
+// skipped by an erase, an append or another fighter's polling.
+// The 0.5 s (priority) and 2 s (idle) intervals are targets for modest counts. Capacity is 6*FPS reads/s
+// (minus the occasional reserved idle read); at 30 fps that is ~180/s, enough for about 75-85 priority
+// fighters at 2/s with a few idle due, or for fewer at lower FPS (20 fps = 120/s). Above that the due queue
+// is served oldest-first, so each fighter is still polled, just later: a priority fighter waits roughly
+// N_priority / (reads per second) from the moment it becomes due (e.g. 70 priority + 10 idle at 20 fps:
+// about 0.6 s instead of 0.5 s; idle ones still get their reserved read and clear in due order). The 2 s
+// idle interval likewise holds only while the due idle queue clears within 2 s. Death/relocation/win checks
+// read the same alive/pos fields and simply see a death up to that queueing delay later. There is no "poll
+// finished" gate anywhere in this file; despawnCorpses() keeps its old 0.5 s cadence.
 void pollStep() {
     KeroVec3 playerPos{};
     const bool havePlayerPos = g_api->player_pos(g_api->context, &playerPos) == KEROSENE_OK;
     const double now = g_uiNow;
     int budget = kPollBudgetPerTick;
     while (budget > 0 && g_pedInfoBudgetLeft > 0) {
-        size_t best = g_fighters.size();
-        double bestAge = 0.0;
-        bool bestPrio = false;
+        size_t bestPrio = g_fighters.size(), bestIdle = g_fighters.size();
+        double bestPrioAge = 0.0, bestIdleAge = 0.0;
         for (size_t i = 0; i < g_fighters.size(); ++i) {
             const Fighter& f = g_fighters[i];
             if (!f.alive || f.despawned) continue;  // never call ped_info on a ped we already know is dead
@@ -12444,16 +12488,27 @@ void pollStep() {
             const bool prio = pollPriority(f, playerPos, havePlayerPos);
             const double age = now - f.lastPolled;
             if (age < (prio ? kPollPriorityInterval : kPollIdleInterval)) continue;
-            if (best == g_fighters.size() || (prio && !bestPrio) || (prio == bestPrio && age > bestAge)) {
-                best = i;
-                bestAge = age;
-                bestPrio = prio;
+            if (prio) {
+                if (bestPrio == g_fighters.size() || age > bestPrioAge) {
+                    bestPrio = i;
+                    bestPrioAge = age;
+                }
+            } else if (bestIdle == g_fighters.size() || age > bestIdleAge) {
+                bestIdle = i;
+                bestIdleAge = age;
             }
         }
-        if (best == g_fighters.size()) break;
+        size_t pick = g_fighters.size();
+        if (bestIdle != g_fighters.size() && (budget <= 1 || bestPrio == g_fighters.size()))
+            pick = bestIdle;  // the last read of the tick is reserved for the oldest due idle fighter
+        else if (bestPrio != g_fighters.size())
+            pick = bestPrio;
+        else if (bestIdle != g_fighters.size())
+            pick = bestIdle;  // no priority due: idle reads may use the whole budget
+        if (pick == g_fighters.size()) break;
         if (!pedInfoBudgetTake()) break;
         --budget;
-        pollFighter(g_fighters[best]);
+        pollFighter(g_fighters[pick]);
     }
 }
 
@@ -14105,8 +14160,10 @@ KeroHandle chooseWantedCopInRadius(const Fighter& f, const KeroVec3& playerAt, f
 // kWantedBudgetPerTick ped_info reads per tick from the shared budget. The handle list comes from the tick's
 // shared nearby snapshot around the player (g_warBackupRadius, kBackupScanCap) once at start; every handle is
 // re-validated and re-read when its turn comes (fresh ped_info, so the old cached-info filter of the snapshot is
-// replaced by the same radius/law checks on the fresh info). Abandoned cleanly on war stop, backup setting or
-// radius change, player change, or a truce starting; the 1 Hz wantedPass starts a new scan when due.
+// returned by same radius/law checks on fresh info, against the current player position).
+// The scan only starts from wantedPass after g_backupEpisode is true, sees the flag and the current
+// player position on every step, keeps its own centre through ordinary movement (abandoned only on a jump
+// beyond scanDriftLimit), and finishes with the ped room / wanted-cop limit re-checked before each adoption.
 void wantedJobFinish() {
     WantedJob& j = g_wantedJob;
     if (j.adopted > 0)
@@ -14133,9 +14190,16 @@ void startWantedJob(const KeroVec3& at, int want) {
 void wantedJobStep() {
     WantedJob& j = g_wantedJob;
     if (!j.active) return;
-    const bool valid = g_warActive && g_warWantedBackup && !g_truceActive && g_api && hasAdopt() &&
-                       j.epoch == unsigned(g_warEpoch) && j.havePlayer == g_havePlayer &&
-                       (!j.havePlayer || sameHandle(j.player, g_player)) && j.radius == float(g_warBackupRadius);
+    // 0.5.13-dev perf follow-up: the episode may close (wantedPass releases its cops) while this scan runs, so
+    // g_backupEpisode is part of the validity check. The scan keeps its own centre; the current player position
+    // (zone centre when player_pos fails, as at scan start) is re-read each tick and the job is abandoned only
+    // on a jump beyond scanDriftLimit: ordinary Follow-mode movement continues.
+    KeroVec3 nowAt{};
+    if (g_api->player_pos(g_api->context, &nowAt) != KEROSENE_OK) nowAt = g_zoneCentre;
+    const bool valid = g_warActive && g_warWantedBackup && g_backupEpisode && !g_truceActive && g_api &&
+                       hasAdopt() && j.epoch == unsigned(g_warEpoch) && j.havePlayer == g_havePlayer &&
+                       (!j.havePlayer || sameHandle(j.player, g_player)) &&
+                       j.radius == float(g_warBackupRadius) && dist3(j.at, nowAt) <= scanDriftLimit(j.radius);
     if (!valid) {
         j = WantedJob();
         return;
@@ -14175,7 +14239,8 @@ void wantedJobStep() {
         KeroPedInfoV1 info{};
         info.size = sizeof info;
         if (hostPedInfo(h, &info) != KEROSENE_OK) continue;
-        if (dist3(info.pos, j.at) > j.radius) continue;
+        // Candidate is checked against the CURRENT player position (nowAt), not the scan-start position.
+        if (dist3(info.pos, nowAt) > j.radius) continue;
         if (info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
         if (!isLawPed(info)) continue;  // 0.5.9: same broader law predicate as the Police Truce
@@ -14325,7 +14390,7 @@ void updateWantedAlliance(bool warStarting) {
     }
     applyPlayerRelations();
     if (g_warActive) {
-        retargetAll();
+        retargetAll();  // alliance/relation flip: restart immediately (new player relations must win now)
         g_retargetTimer = 0.0;
     }
 }
@@ -15038,7 +15103,9 @@ void tickWar(double dt) {
     if (sched == PP_RETARGET) {
         g_retargetTimer = 0.0;
         const long long t0 = qpcNow();
-        retargetAll();  // 0.5.13-dev perf spread: preamble (player, style, snapshot); retargetStep below issues orders
+        // 0.5.13-dev perf spread: preamble (player, style, snapshot); retargetStep below issues orders.
+        // 0.5.13-dev perf follow-up: periodic restart waits for a running pass instead of discarding its tail.
+        retargetAllDeferred();
         tms.retarget += qpcMs(t0, qpcNow());
     }
     if (sched == PP_ANIMAL) {
@@ -16983,7 +17050,7 @@ void manhuntClearAll(bool restoreOrders) {
     }
     g_huntIdlePeds = 0;  // current-state count only: the cumulative idle counters are per war, like g_huntOrders
     if (restoreOrders) {
-        if (g_warActive && anyWar) { retargetAll(); g_retargetTimer = 0.0; }
+        if (g_warActive && anyWar) { retargetAll(); g_retargetTimer = 0.0; }  // manhunt off = role/order change, immediate
         if (g_allyActive && anyAlly) allyRetargetAll();
     }
 }
