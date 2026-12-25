@@ -1606,6 +1606,7 @@ struct AircraftRun {
     // holding); AfterAt = g_elapsed when the held read after a hold-limit enable is logged (0 = none).
     double seatLauncherHoldUntil[kAirCrewCap] = {};
     double seatLauncherAfterAt[kAirCrewCap] = {};
+    double seatLauncherCombatNextAt[kAirCrewCap] = {};  // earliest next try after a refused ped_vehicle_combat
     // launcher gunner vehicle-target scan (once a second, see updateAircraft)
     double vehScanAt = -1e9;
     KeroHandle vehTarget{};
@@ -6956,6 +6957,7 @@ void resetAirLauncherSeat(AircraftRun& a, int c) {
     a.seatLauncherInHandAt[c] = 0.0;
     a.seatLauncherHoldUntil[c] = 0.0;
     a.seatLauncherAfterAt[c] = 0.0;
+    a.seatLauncherCombatNextAt[c] = 0.0;
 }
 // 0.5.13 air-launcher ordering: a launcher gunner gets vehicle combat (ped_vehicle_combat) only once the tracked
 // launcher is confirmed in hand, or when the launcher role ends and he gets the T2 seat gun, so the game's
@@ -6964,7 +6966,10 @@ void resetAirLauncherSeat(AircraftRun& a, int c) {
 void airLauncherEnableSeatCombat(AircraftRun& a, int c, const char* why) {
     if (c <= 0 || c >= a.crewCount || c >= kAirCrewCap) return;
     if (a.crewSeatCombat[c] || !handleValid(a.crew[c])) return;
+    // The maintenance pass calls this every tick: a refused call is tried again after 5 s, not every tick.
+    if (g_elapsed < a.seatLauncherCombatNextAt[c]) return;
     a.crewSeatCombat[c] = airSetSeatCombat(a.crew[c], 1, a.index);
+    if (!a.crewSeatCombat[c]) a.seatLauncherCombatNextAt[c] = g_elapsed + 5.0;
     if (a.crewSeatCombat[c]) logf(KEROSENE_LOG_INFO, "air %d: seat %d vehicle combat on (%s)", a.index, c, why);
 }
 // 0.5.13 air-launcher ordering: the hold limit ran out with the launcher still not confirmed. Vehicle combat is
