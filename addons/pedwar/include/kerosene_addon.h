@@ -21,7 +21,7 @@
  * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
  * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player; 1.17 appends
  * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat; 1.19 appends
- * ped_remove_weapon_class after heat_area_get). Check KEROSENE_API_HAS(api, field)
+ * ped_remove_weapon_wait after heat_area_get). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -1693,18 +1693,27 @@ typedef struct KeroseneApiV1 {
      * (flags KEROSENE_HEAT_AREA_UNSUPPORTED); KEROSENE_BAD_ARG (null out, or a non-zero size smaller than the
      * struct; nothing written); KEROSENE_NOT_ACTIVE. *out is otherwise zeroed except size and flags on failure. */
     int32_t(KEROSENE_CALL* heat_area_get)(void* ctx, KeroHeatAreaV1* out);
-    /* ped_remove_weapon_class (fork ABI 1.19, minor 19): appended after heat_area_get. WORKER FIBER ONLY (the same
-     * fiber rule as ped_give_weapon; the removal waits on the game like pedammo's strip does). Removes every weapon
-     * the ped carries in the game's carry class of weapon_hash (3 long gun, 2 handgun, 1 one-of-a-kind): the WHOLE
-     * class goes, not only that one gun, so a sidearm in another class (handgun vs long gun) stays, while a second
-     * long gun goes too. Built on the guarded _REMOVE_PED_WEAPONS_OF_TYPE path core uses to strip an empty gun
-     * (pedammo.cpp); nothing is dropped or stored, and only body-carried weapons are touched. The ped must be one
-     * this addon owns or spawned and alive. Whether the game's own removal behaves for every NPC ped in game is
-     * unverified. Returns KEROSENE_OK; KEROSENE_BAD_ARG when weapon_hash is 0 or its carry class is not one of the
-     * three (not limited, e.g. melee/throwables, or an unknown hash; nothing removed); KEROSENE_BAD_HANDLE (gone,
-     * dead, not a ped, or not this addon's ped); KEROSENE_WRONG_FIBER outside the worker fiber; KEROSENE_ERROR when
-     * the removal native is unavailable on this game build or faulted; KEROSENE_NOT_ACTIVE. */
-    int32_t(KEROSENE_CALL* ped_remove_weapon_class)(void* ctx, KeroHandle ped, uint32_t weapon_hash);
+    /* ped_remove_weapon_wait (fork ABI 1.19, minor 19): appended after heat_area_get. WORKER FIBER ONLY (the same
+     * fiber rule as ped_give_weapon; it WAITs on the game, as pedammo's strip does). Asks the game to remove the ped's
+     * weapon_hash through its carry-class remove transaction (_REMOVE_PED_WEAPONS_OF_TYPE: one body-carried weapon of
+     * the class of weapon_hash per call, 3 long gun, 2 handgun, 1 one-of-a-kind) and waits, bounded (at most 6 calls,
+     * at most 45 frames each; worst case 270 frames, about 4.5 s at 60 fps), until weapon_hash is read back gone from
+     * BOTH guarded reads: IS_PED_CARRYING_WEAPON (the body-carried set the removal takes from) and HAS_PED_GOT_WEAPON
+     * (has it at all, body or stored). The game's removal takes the FIRST body-carried weapon of the class, which may
+     * be ANOTHER weapon of the same class than weapon_hash (the call loops, like core's clearKind, to reach
+     * weapon_hash, and other weapons of that class may also be taken); a sidearm in another class stays, nothing is
+     * dropped or stored, only body-carried weapons are touched (a stored-only copy is not removed and counts as not
+     * gone). The ped must be alive and owned or spawned by this addon; after every WAIT the addon must still be active
+     * and the ped still taskable and owned, else the call stops touching it. Whether the game's own removal behaves
+     * for every NPC ped in game is unverified.
+     * Returns KEROSENE_OK only when the read-back confirmed weapon_hash is no longer on the ped; KEROSENE_NOT_FOUND
+     * when the ped did not have weapon_hash before any call (nothing removed); KEROSENE_BAD_ARG when weapon_hash is 0
+     * or its carry class is not one of the three (not limited, e.g. melee/throwables, or an unknown hash; nothing
+     * removed); KEROSENE_BAD_HANDLE (gone, dead, not a ped, or not this addon's ped); KEROSENE_WRONG_FIBER outside the
+     * worker fiber; KEROSENE_ERROR when removal is NOT confirmed gone (reads unavailable/faulted, the removal native
+     * unusable or faulted, a call took nothing away, weapon_hash was still read on the ped when the bound ran out, or
+     * the wait stopped because the addon stopped or the ped was no longer taskable/owned); KEROSENE_NOT_ACTIVE. */
+    int32_t(KEROSENE_CALL* ped_remove_weapon_wait)(void* ctx, KeroHandle ped, uint32_t weapon_hash);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
