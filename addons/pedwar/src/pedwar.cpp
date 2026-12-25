@@ -1639,6 +1639,21 @@ constexpr float kAirSpawnMin = 150.f, kAirSpawnMax = 250.f;
 constexpr float kAirSpawnAlt = 70.f;
 constexpr float kAirCircleAlt = 40.f;      // host air_task: maxHeight = int(altitude) with a fixed minHeight 40; 26 broke that
 constexpr float kAirCircleRadius = 50.f;   // restored: the host's own task sets the circle, the addon does not fly lower
+// 0.5.13-dev air leave: a helicopter that has dropped its passengers (or a Circle & shoot crew with no living
+// passenger left) flies GOTO a point well away from the zone centre and the player, then is removed once it is
+// far from the player or the hard timeout elapses. Leaving aircraft do not take a Max aircraft slot, but at most
+// kAirLeavingCap of them may exist at once on top of the active ones. Distances picked so it never vanishes in
+// plain view: the GOTO target is beyond the anti-air keep range (kAaKeep 400 m) and >= 450 m from the player, and
+// the despawn only happens 350 m from the player (at ~100 m altitude, slant > 350 m; GTA V streams vehicles
+// far closer than that and the model is a speck at that range), unless the 40 s hard timeout runs out first.
+constexpr float kAirLeaveAlt = 100.f;          // destination z above the zone ground (host GOTO maxHeight 150 / minHeight 40)
+constexpr float kAirLeaveZoneDist = 550.f;     // GOTO point horizontal distance from the zone centre (beyond kAaKeep)
+constexpr float kAirLeavePlayerDist = 450.f;   // ... and at least this far horizontally from the player
+constexpr float kAirLeaveRemoveDist = 350.f;   // normal removal needs this 3D distance from the player
+constexpr double kAirLeaveRefreshS = 10.0;     // re-issue the GOTO this often while leaving (same as kAirTaskSeconds)
+constexpr double kAirLeaveTimeoutS = 40.0;     // hard timeout: removed with the timeout reason even if the GOTO failed
+constexpr int kAirLeavingCap = 2;              // at most this many leaving aircraft on top of Max aircraft
+constexpr double kAirEmptyGraceS = 4.0;        // Circle & shoot: leave after this long with no living passenger left
 constexpr double kAirCombatRefreshS = 15.0; // 0.5.13 review 5: forced re-order of an unchanged target while in combat (staggered)
 constexpr double kAirOrderRefreshS = 4.0;  // 0.5.13 air combat: passenger re-order interval (ped_fight no longer restarts every tick)
 constexpr float kAirCloserSwap = 12.f;     // 0.5.13 air combat: swap a valid target early when the new one is this much closer
@@ -1646,7 +1661,7 @@ constexpr double kAirTaskSeconds = 10.0;
 constexpr double kAirLandSeconds = 15.0;
 constexpr double kAirLowSeconds = 10.0;
 
-enum AirState { AIR_FLY = 0, AIR_LAND, AIR_RAPPEL, AIR_CIRCLE };
+enum AirState { AIR_FLY = 0, AIR_LAND, AIR_RAPPEL, AIR_CIRCLE, AIR_LEAVE };
 
 // ---- 0.5.13 seat guns (better guns tried in the passenger seats) ------------------------------------------------
 // A seated passenger (never the pilot) first tries a stronger gun than the seat's usual weapon: the M350 LMG
@@ -1724,6 +1739,13 @@ struct AircraftRun {
     int crewCursor = 1;
     bool crewArmed[kAirCrewCap] = {};
     bool crewInCombat[kAirCrewCap] = {};
+    // 0.5.13-dev air leave: latest successful passenger alive read per seat (Circle & shoot empty-crew leave; a
+    // failed read changes nothing), the no-living-passenger grace timer, and the 1 Hz distance from the player
+    // while leaving (-1 = unknown).
+    bool crewAliveOk[kAirCrewCap] = {};
+    bool crewAlive[kAirCrewCap] = {};
+    double emptyTimer = 0.0;
+    float playerDist = -1.f;
 };
 enum { SEAT_GUN_NONE = 0, SEAT_GUN_TRIAL = 1, SEAT_GUN_DONE = 2 };
 
@@ -7117,8 +7139,10 @@ int carCrewPending() {
 
 int airCrewPending() {
     int n = std::max(0, g_airReserve.load());
-    for (const AircraftRun& a : g_aircraft)
+    for (const AircraftRun& a : g_aircraft) {
         if (!a.crewConverted) n += a.crewCount;
+        else if (a.pilotOk && a.crewCount > 0 && handleValid(a.crew[0])) ++n;  // 0.5.13-dev air leave: the living pilot still counts
+    }
     return n;
 }
 
@@ -7277,6 +7301,61 @@ void airLandingTask(AircraftRun& a) {
     else at = a.pos;
     g_api->air_task(g_api->context, a.veh, KEROSENE_AIR_LAND, at, KEROSENE_HANDLE_NONE, 15.f, 0.f, 0.f);
     a.taskTimer = 0.0;
+}
+
+// 0.5.13-dev air leave: ground point for the leaving GOTO, far from both the zone centre and the player. It is
+// kAirLeaveZoneDist horizontally from the zone centre in the direction away from the player (away from the
+// aircraft when the player is at the centre) and, if that is still closer than kAirLeavePlayerDist to the
+// player, pushed further along the same ray (the player is behind the zone centre on it, so this only grows).
+KeroVec3 airLeavePoint(const KeroVec3& aircraftPos, const KeroVec3* player) {
+    KeroVec3 dir{};
+    if (player) dir = KeroVec3{g_zoneCentre.x - player->x, g_zoneCentre.y - player->y, 0.f};
+    float len = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+    if (len < 1.f) {
+        dir = KeroVec3{aircraftPos.x - g_zoneCentre.x, aircraftPos.y - g_zoneCentre.y, 0.f};
+        len = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+    }
+    if (len < 1.f) {
+        dir = KeroVec3{1.f, 0.f, 0.f};
+    } else {
+        dir.x /= len;
+        dir.y /= len;
+    }
+    float radius = kAirLeaveZoneDist;
+    KeroVec3 at{g_zoneCentre.x + dir.x * radius, g_zoneCentre.y + dir.y * radius, g_zoneCentre.z + kAirLeaveAlt};
+    if (player) {
+        const float dx = at.x - player->x, dy = at.y - player->y;
+        const float d = std::sqrt(dx * dx + dy * dy);
+        if (d < kAirLeavePlayerDist) {
+            radius += kAirLeavePlayerDist - d;
+            at.x = g_zoneCentre.x + dir.x * radius;
+            at.y = g_zoneCentre.y + dir.y * radius;
+        }
+    }
+    return at;
+}
+
+// Re-issue the leaving GOTO (the host KEROSENE_AIR_GOTO path: altitude 0 = host maxHeight 150 / minHeight 40,
+// destination 100 m above the zone ground, so the helicopter stays well clear of the low-altitude rule).
+void airIssueLeave(AircraftRun& a) {
+    KeroVec3 player{};
+    const bool havePlayer = g_api->player_pos(g_api->context, &player) == KEROSENE_OK;
+    const KeroVec3 at = airLeavePoint(a.pos, havePlayer ? &player : nullptr);
+    g_api->air_task(g_api->context, a.veh, KEROSENE_AIR_GOTO, at, KEROSENE_HANDLE_NONE, 30.f, 0.f, 0.f);
+    a.taskTimer = 0.0;
+}
+
+void airStartLeaving(AircraftRun& a, const char* why) {
+    a.state = AIR_LEAVE;
+    a.stateTimer = 0.0;
+    KeroVec3 player{};
+    const bool havePlayer = g_api->player_pos(g_api->context, &player) == KEROSENE_OK;
+    const KeroVec3 at = airLeavePoint(a.pos, havePlayer ? &player : nullptr);
+    g_api->air_task(g_api->context, a.veh, KEROSENE_AIR_GOTO, at, KEROSENE_HANDLE_NONE, 30.f, 0.f, 0.f);
+    a.taskTimer = 0.0;
+    const float zoneM = dist3(at, g_zoneCentre);
+    logf(KEROSENE_LOG_INFO, "air %d: leaving (%s), GOTO %.0f m from zone, %.0f m from player", a.index, why,
+         double(zoneM), havePlayer ? double(dist3(at, player)) : -1.0);
 }
 
 bool airSetSeatCombat(KeroHandle ped, int on, int airIndex);  // 0.5.13 ABI 1.17 (defined before drainAircraft)
@@ -7687,6 +7766,10 @@ void updateAircraft(double dt) {
                 a.exists = true;
                 a.pos = info.pos;
                 a.dist = dist3(info.pos, g_zoneCentre);
+                if (a.state == AIR_LEAVE) {  // 0.5.13-dev air leave: 1 Hz distance from the player for the removal check
+                    KeroVec3 pp{};
+                    a.playerDist = g_api->player_pos(g_api->context, &pp) == KEROSENE_OK ? dist3(info.pos, pp) : -1.f;
+                }
                 const float h = g_api->entity_height_above_ground(g_api->context, a.veh);
                 a.altitude = h;
                 a.pilotOk = false;
@@ -7704,7 +7787,8 @@ void updateAircraft(double dt) {
                     remove = true;  // lost
                     pilotDead = true;
                 }
-                if (!remove && a.state != AIR_LAND && a.state != AIR_RAPPEL && h >= 0.f && h < 2.f) {
+                if (!remove && a.state != AIR_LAND && a.state != AIR_RAPPEL && a.state != AIR_LEAVE && h >= 0.f &&
+                    h < 2.f) {
                     a.lowTimer += 1.0;
                     if (a.lowTimer >= kAirLowSeconds) remove = true;
                 } else {
@@ -7744,13 +7828,12 @@ void updateAircraft(double dt) {
             const bool low = a.altitude >= 0.f && a.altitude < 40.f;
             if (low || a.stateTimer >= kAirLandSeconds) {
                 rappelAircraftPassengers(a);
-                airIssueCircle(a);
-                a.state = AIR_CIRCLE;
                 a.stateTimer = 0.0;
                 logf(KEROSENE_LOG_INFO, "air %d: rappelled %d passenger(s) at %.0f m", a.index,
                      a.crewCount > 0 ? a.crewCount - 1 : 0, double(a.altitude));
+                airStartLeaving(a, "passengers dropped");  // 0.5.13-dev air leave: no more circling in the way
             }
-        } else {  // AIR_CIRCLE
+        } else if (a.state == AIR_CIRCLE) {
             if (a.taskTimer >= kAirTaskSeconds) airIssueCircle(a);
             // 0.5.13 air combat: keep one target per passenger and re-order only when it is gone / no longer an
             // enemy, a clearly closer enemy exists (early swap, at least 1 s after the last order), or the
@@ -7794,6 +7877,8 @@ void updateAircraft(double dt) {
                 cpi.size = sizeof cpi;
                 if (hostPedInfo(a.crew[c], &cpi) != KEROSENE_OK) continue;
                 const bool alive = cpi.alive != 0;
+                a.crewAliveOk[c] = true;  // 0.5.13-dev air leave: last successful passenger alive read
+                a.crewAlive[c] = alive;
                 a.crewArmed[c] = alive && (cpi.flags & KEROSENE_PEDFLAG_ARMED) != 0;
                 a.crewInCombat[c] = alive && (cpi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
                 if (!alive) continue;
@@ -7858,6 +7943,35 @@ void updateAircraft(double dt) {
                      a.index, handleValid(t0) ? "yes" : "none", double(a.crewTargetDist[1]),
                      a.attackOrders, a.attackFailed, g_airAttackOrders, g_airAttackFailed, armed, inCombat,
                      double(a.altitude));
+            }
+            // 0.5.13-dev air leave: Circle & shoot with no living passenger left can no longer fight. Leave only
+            // once every passenger seat is a successful alive read (dead) or its handle is gone, no seat gun trial
+            // is still being set up, and that has held for the grace period (not from one failed read; failed
+            // reads change nothing above). rappelAircraftPassengers on an all-dead/gone crew only frees their
+            // slots and seat state (no living passenger to rappel), then the aircraft flies off.
+            if (!a.crewConverted && a.crewCount > 1) {
+                bool allDead = true;
+                for (int c = 1; c < a.crewCount && c < kAirCrewCap && allDead; ++c) {
+                    if (handleValid(a.crew[c]) && !(a.crewAliveOk[c] && !a.crewAlive[c])) allDead = false;
+                    if (a.seatGunPhase[c] == SEAT_GUN_TRIAL) allDead = false;
+                }
+                if (allDead) a.emptyTimer += dt; else a.emptyTimer = 0.0;
+                if (allDead && a.emptyTimer >= kAirEmptyGraceS) {
+                    rappelAircraftPassengers(a);
+                    airStartLeaving(a, "no living passenger");
+                }
+            }
+        } else {  // 0.5.13-dev air leave: AIR_LEAVE
+            if (a.taskTimer >= kAirLeaveRefreshS) airIssueLeave(a);
+            const bool far = a.playerDist >= 0.f && a.playerDist >= kAirLeaveRemoveDist;
+            const bool timedOut = a.stateTimer >= kAirLeaveTimeoutS;
+            if (far || timedOut) {
+                logf(KEROSENE_LOG_INFO, "air %d: left (%s, %.0f m from player, alt %.0f m)", a.index,
+                     far ? "far from player" : "timeout",
+                     double(a.playerDist >= 0.f ? a.playerDist : -1.f), double(a.altitude));
+                despawnAircraft(a, nullptr, false);  // normal leave: neither lost nor downed
+                g_aircraft.erase(g_aircraft.begin() + long(i));
+                continue;
             }
         }
         // 0.5.13 seat guns: the walk deadline is checked in EVERY state while the passengers are still seated
@@ -9910,9 +10024,21 @@ void updateAirWaves(double dt) {
     const int tier = factionTier();
     if (tier < 3) return;  // the ramp has not reached tier 3 yet this war; it will (Max tier is 3+)
     const int maxAir = clampInt(g_escMaxAir, 1, 2);
-    const int airActive = int(g_aircraft.size()) + std::max(0, g_airJobs.load());
+    // 0.5.13-dev air leave: aircraft that already dropped their crew and are flying out (AIR_LEAVE) no longer
+    // take a Max aircraft slot, so a new wave can arrive; the total (active + jobs + leaving) is still bounded
+    // by maxAir + kAirLeavingCap so a wave cannot race an unbounded number of leaving helicopters.
+    int airActive = std::max(0, g_airJobs.load()), airLeaving = 0;
+    for (const AircraftRun& a : g_aircraft) {
+        if (a.state == AIR_LEAVE) ++airLeaving;
+        else ++airActive;
+    }
     if (airActive >= maxAir) {
         logf(KEROSENE_LOG_INFO, "air wave skipped: aircraft slots full (%d/%d)", airActive, maxAir);
+        return;
+    }
+    if (airActive + airLeaving >= maxAir + kAirLeavingCap) {
+        logf(KEROSENE_LOG_INFO, "air wave skipped: aircraft leaving limit (%d active, %d leaving, cap %d/%d)",
+             airActive, airLeaving, maxAir + kAirLeavingCap, maxAir);
         return;
     }
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());

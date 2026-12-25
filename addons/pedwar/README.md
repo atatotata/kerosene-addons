@@ -384,7 +384,7 @@ Addons > Ped War
     ---- Aircraft ----
     Aircraft                         send an air wave once the war reaches tier 3 (needs Escalation and Max
                                      tier 3+; default off; needs the air World API)
-    Max aircraft                     1-2 alive at once (default 1)
+    Max aircraft                     1-2 active at once (default 1); leaving ones take no slot (Max + 2 total)
     Aircraft behaviour               Circle & shoot | Land & rappel (default Circle & shoot)
     Anti-air (gangs)                 gang factions put rocket gunners on incoming aircraft while Escalation
                                      is on and Max tier is 3 or more (default on)
@@ -1166,8 +1166,16 @@ crew against the ped cap. A crew is a pilot and two gunners spawned 150-250 m ou
 faction's sector. **Circle & shoot** orbits the nearest enemy centroid at 50 m radius and 40 m altitude,
 re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** lands
 near the faction anchor, rappels each passenger below 40 m (or after 15 s) and turns them into ordinary
-fighters, then circles. An aircraft whose pilot dies, or that sits below 2 m for 10 s while not landing, is
-removed. Stop paths despawn aircraft along with cars.
+fighters, then flies off. A leaving helicopter is sent `air_task` GOTO a point at least 550 m from the zone
+centre and 450 m from the player (refreshed every 10 s), and is removed once it is 350 m from the player (or
+after a 40 s hard timeout even if the GOTO fails); in **Circle & shoot** it also leaves after a 4 s grace once
+every passenger seat is a successful read dead or gone (never from one failed read or while a seat gun trial is
+still in flight). A leaving helicopter no longer takes a Max aircraft slot, so up to **Max aircraft** new ones can
+arrive while it flies out (no more than Max aircraft + 2 in total, leaving ones included); it still counts
+against the 12-vehicle limit, its living pilot still counts against the ped cap and crew counts, and a normal leave is counted as
+neither lost nor downed (shot down or a dead pilot is handled as before; anti-air drops it by the existing range
+rules once it leaves the anti-air range). An aircraft whose pilot dies, or that sits below 2 m for 10 s while not
+landing or leaving, is removed. Stop paths despawn aircraft along with cars.
 
 ## Finite ammo
 
