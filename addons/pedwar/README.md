@@ -920,47 +920,70 @@ sidearm plus a primary from its tier:
 **T4 primary mix (0.5.13-dev, build-validated only, not verified in game).** Before this change every T4
 primary was the first usable hash of a fixed list, so every T4 fighter got the KZ-59 (or the M350 LMG with the
 small explosive budget on a one-in-four roll) and nobody ever got a launcher. Now an ordinary T4 fighter draws
-one primary by weight (named constants `kT4Weight*` in `src/pedwar.cpp`; total 100):
+one primary by weight (named constants `kT4Weight*` in `src/pedwar.cpp`; their total is 100, checked by a
+`static_assert`):
 
 | Weapon | Hash | Kind | Weight |
 | --- | --- | --- | --- |
-| Kozlov KZ-59 (assault rifle) | `0x5DD5E66D` | assault rifle | 45 % |
+| Kozlov KZ-59 (assault rifle) | `0x5DD5E66D` | assault rifle | 40 % |
 | Duke 556 (assault rifle) | `0x298D4E30` | assault rifle | 15 % |
 | AdB M350 LMG | `0xD1882243` | LMG | 20 % |
 | Hillinger M306 marksman rifle | `0xACBF3E81` | marksman/sniper | 10 % |
 | Fairview FF-50 heavy sniper | `0xF6F083A9` | marksman/sniper | 5 % |
-| Hauners H-AT launcher | `0x1FEF3CBD` | launcher | 5 % |
-| existing launcher fallback (the AA role's fallback; not in the item catalogue) | `0xBC1A27DB` | launcher | 5 % |
+| Hauners H-AT launcher | `0x1FEF3CBD` | launcher | 10 % |
 
-So assault rifles are 60 %, LMGs 20 %, marksman/heavy sniper 15 % and launchers 10 % (about one in ten). The
-same mix applies to every faction at tier 4 because they share `giveWeaponsFor`, so Ped War's own police at
-tier 4 get it too; it is a fictional Ped War loadout, **not** a copy of the game's 5-star police gear (those
+So assault rifles are 55 %, LMGs 20 %, marksman/heavy sniper 15 % and launchers 10 % (about one in ten). The
+existing launcher fallback `0xBC1A27DB` (the AA role's fallback; not in the item catalogue, only the game's
+locale names it GLR40) has **no share of its own**: it only stands in for the launcher's 10 when the H-AT is
+blacklisted or its give just failed in the same call, and it is never picked when launchers are not allowed.
+When both launcher hashes are unusable (both blacklisted or already failed in the call) the launcher share is
+dropped and its 10 is redistributed over the other guns, so that call draws no launcher at all.
+
+The same mix applies to every faction at tier 4 because they share `giveWeaponsFor`, so Ped War's own police
+at tier 4 get it too; it is a fictional Ped War loadout, **not** a copy of the game's 5-star police gear (those
 loadouts are unknown). Frag and Molotov (`0xC24E18BF`, `0x517AB3F0`) are deliberately left out of the primary
 mix: an equipped primary has to be a firearm the ped fights with, and nothing in the code shows a ped fights
 with a throwable as its primary (the buster path gives its frag unequipped beside the launcher). With Finite
-Ammo on, a launcher gets `launcherBudget()` (a twelfth of the fighter budget, at least 3), every other gun
-(LMG included) the full `ammoBudget()`; the budget is decided by the weapon chosen, not by the tier. Finite
-Ammo off gives 300 rounds, or 10 for a launcher. Blacklisted hashes are skipped and their weight goes to the
-remaining entries; if a give fails, the call makes another weighted pick among the remaining usable guns (at
-most 4 gives per call) before the sidearm / `ped_arm_set` fallback runs, and each give counts its own hash
-result toward the failure/blacklist memo. A repair or restore that carries rounds over (`carryRounds`, e.g.
-`ARM_RESTORE` after a launcher role or a tracked-gun repair) never picks a launcher and still caps the new gun
-at `min(budget, carried)`, so it neither turns a rifleman into a launcher carrier nor refills him. A fighter
-who draws a launcher is **not** an anti-air gunner or a vehicle buster: his `launcherHash` stays 0, he gets no
-vehicle targeting and is not picked as a buster; if such a fighter is later drafted into the AA or buster role,
-`savePreLauncherRounds` treats his launcher as a launcher (no rifle rounds saved) and the role keeps his
-tracked rounds instead of refilling them. A dry launcher carrier follows normal When Empty (Melee strips it
-and gives the bat and the tracked T0 sidearm, Retreat runs home, Resupply re-gives a fresh T4 weighted
-loadout). The war summary adds `escalation: T4 primary mix given: N primary(s) landed: assault rifle A, LMG L,
+Ammo on, a launcher gets `launcherBudget()` (a twelfth of the fighter budget, at least 3), every other gun (LMG
+included) the full `ammoBudget()`; the budget is decided by the weapon chosen, not by the tier. Finite Ammo off
+gives 300 rounds, or 10 for a launcher. Blacklisted hashes are skipped and their weight goes to the remaining
+entries; if a give fails, the call makes another weighted pick among the remaining usable guns (the launcher
+share falls from the H-AT to the fallback hash, then is dropped) for at most 4 gives per call, before the
+sidearm / `ped_arm_set` fallback runs, and each give counts its own hash result toward the failure/blacklist
+memo.
+
+A repair, restore or resupply does not turn an ordinary gun carrier into a launcher carrier, whether Finite
+Ammo is on or off:
+
+- A repair or restore that carries rounds over (`carryRounds >= 0`, e.g. `ARM_RESTORE` after a launcher role
+  or a tracked-gun repair) never picks a launcher and still caps the new gun at `min(budget, carried)`, so it
+  neither turns a rifleman into a launcher carrier nor refills him.
+- The repair paths that have no known round count (the tracked gun could not be re-equipped and its remaining
+  rounds read 0 or failed; the no-weapon fallbacks of an existing arm/recheck item whose last known gun is an
+  ordinary T4 gun) also refuse launchers, through an explicit `allowLaunchers = false` argument and not through
+  the Finite-Ammo-adjusted carry value.
+- A normal resupply of a fighter whose tracked gun is an ordinary T4 gun stays off launchers (the remaining
+  guns keep their relative weights). A fighter whose tracked gun is a launcher hash, or whose tracked hash is
+  unknown, keeps the full mix: a random launcher carrier gets either a fresh launcher with `launcherBudget()`
+  or an ordinary gun, and an unknown fighter starts the mix fresh.
+- An upgrade re-arm of an existing fighter outside the Finite Ammo keep path still draws the full mix (that
+  call site belongs to the upgrade lane; see the CHANGELOG entry for the suggested one-argument change).
+
+A fighter who draws a launcher is **not** an anti-air gunner or a vehicle buster: his `launcherHash` stays 0,
+he gets no vehicle targeting and is not picked as a buster; if such a fighter is later drafted into the AA or
+buster role, `savePreLauncherRounds` treats his launcher as a launcher (no rifle rounds saved) and the role
+keeps his tracked rounds instead of refilling them. A dry launcher carrier follows normal When Empty (Melee
+strips it and gives the bat and the tracked T0 sidearm, Retreat runs home, Resupply draws again as above). The
+war summary adds `escalation: T4 primary mix given: N primary(s) landed: assault rifle A, LMG L,
 marksman/sniper M, launcher R` (counts of landed T4 primaries by kind, one line per war).
 
 Police skew to rifles at T1-2 and gangs to SMGs/shotguns. If the running Kerosene has no `ped_give_weapon`,
 arming falls back to `ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms
-the living on each tier
-change through batched worker jobs (at most six peds per job, one job per tick, upgrade batches paced 3 at a time
-0.5 s apart) and logs how many were queued. With Finite Ammo on a fighter whose tracked gun is still tracked keeps
-that old gun (holstered or not) and is reported as kept, not upgraded; new spawns and no-weapon repairs get the new
-tier. The war summary reports `upgrades N, kept old gun K` from the worker results.
+the living on each tier change through batched worker jobs (at most six peds per job, one job per tick,
+upgrade batches paced 3 at a time 0.5 s apart) and logs how many were queued. With Finite Ammo on a fighter whose
+tracked gun is still tracked keeps that old gun (holstered or not) and is reported as kept, not upgraded; new
+spawns and no-weapon repairs get the new tier. The war summary reports `upgrades N, kept old gun K` from the
+worker results.
 
 Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
 
@@ -992,10 +1015,9 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   of every fighter armed by the war: spawned fighters, car, air and transport crews, recruits (adopted peds), AA
   gunners and tier upgrades. On top of the game's own gives the budget is set with `ped_ammo_set(..., FINITE)` on
   the worker fiber as each fighter is armed: the T0 sidearm gets a quarter of the budget (at least 10), the tier
-  primary the full budget, a T4 launcher (whether rolled in the T4 mix or the AA/buster role) a twelfth (at least
-  3), and the AA launcher a twelfth (at least 3).
-  Escalation tier weapons use the same budget (the T4 LMG and every other ordinary T4 gun get the full budget).
-  With Finite Ammo off nothing changes (gives stay at 60/300/10/20).
+  primary the full budget (the T4 LMG and every other ordinary T4 gun included), and a launcher (a T4 mix draw,
+  the AA/buster role launcher or the AA launcher) a twelfth (at least 3). With Finite Ammo off nothing changes
+  (gives stay at 60/300/10/20).
 - **When Empty**:
   - **Melee** (default): the budget is set with `FINITE | STRIP_WHEN_EMPTY`; at 0 Kerosene removes the empty gun's
     class, the worker gives the proven Baseball Bat (`0x29E48687`, not equipped) once via `ped_give_weapon`, then
