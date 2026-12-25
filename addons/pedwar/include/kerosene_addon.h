@@ -11,7 +11,7 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.19, minor 19) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.20, minor 20) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
@@ -21,7 +21,9 @@
  * after peds_near_wide; 1.15 appends ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex and
  * ped_forget_player after ped_targets_player; 1.16 appends freecam_pos after ped_forget_player; 1.17 appends
  * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat; 1.19 appends
- * ped_remove_weapon_wait after heat_area_get). Check KEROSENE_API_HAS(api, field)
+ * ped_remove_weapon_wait after heat_area_get; 1.20 adds no field or table entry: it is the indoor floor placement
+ * behaviour behind KEROSENE_SPAWN_AVOID_ROOF and the new KEROSENE_SPAWN_NO_STREET_FALLBACK flag bit, which older
+ * hosts ignore). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -36,7 +38,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 19u
+#define KEROSENE_ADDON_ABI_MINOR 20u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -640,7 +642,12 @@ enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1, KEROSENE_SPAWN_WATER = 
 enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
        KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
        KEROSENE_SPAWN_USE_PLACEMENT = 16,
-       KEROSENE_SPAWN_PREFER_COVER = 32 };  /* soft: score cover, but never fail the query when there is none */
+       KEROSENE_SPAWN_PREFER_COVER = 32,  /* soft: score cover, but never fail the query when there is none */
+       /* Fork minor 20: with AVOID_ROOF and the player under a roof, never fall back to street-level points outside.
+        * An ally call sets it so the allies are only placed on the player's floor inside the building; a war leaves it
+        * clear and may fall back to confirmed street-level points outside (still KEROSENE_NOT_FOUND when none
+        * qualifies). Older hosts ignore the bit, so the call behaves as before there. */
+       KEROSENE_SPAWN_NO_STREET_FALLBACK = 64 };
 
 /* vehicle_info: what a vehicle is and where. size = sizeof(KeroVehicleInfoV1); it may be read on any vehicle. */
 typedef struct KeroVehicleInfoV1 {
@@ -1177,7 +1184,13 @@ typedef struct KeroseneApiV1 {
      * "no safe spawn point" line), or KEROSENE_ERROR for other failures. spawn_ped_placed finds a point first when
      * KEROSENE_SPAWN_USE_PLACEMENT is set, otherwise it spawns at query->centre (a null query means the player);
      * it is spawn_ped with placement, returns KEROSENE_NOT_FOUND the same way without spawning anything, and
-     * checks its fallback nudge with the same rule. */
+     * checks its fallback nudge with the same rule.
+     * Fork minor 20: with AVOID_ROOF and the player under a roof (interior id or the roof test), a foot query first
+     * looks for the player's own floor inside the building: the requested ring, then rings around the player out to
+     * the ring's reach (at least avoid_player away), then for a war (KEROSENE_SPAWN_NO_STREET_FALLBACK clear)
+     * confirmed street-level points outside within 60 m of the player; with the flag set (ally calls) the street
+     * fallback is skipped. Methods: "indoor floor", "indoor floor+cover", "indoor floor (open)", "indoor floor
+     * (near player)", "street fallback", "street fallback (open)". Outdoor queries are unchanged. */
     int32_t(KEROSENE_CALL* find_spawn_point)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out);
     int32_t(KEROSENE_CALL* spawn_ped_placed)(void* ctx, uint64_t model, const KeroSpawnQuery* query, float heading,
                                              KeroHandle* out);

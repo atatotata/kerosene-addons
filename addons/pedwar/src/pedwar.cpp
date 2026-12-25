@@ -1743,6 +1743,14 @@ constexpr uint32_t kSpawnPreferCover = KEROSENE_SPAWN_PREFER_COVER;
 constexpr uint32_t kSpawnPreferCover = 32u;  // value the 0.2.2 placement extension appends after USE_PLACEMENT
 #endif
 constexpr bool kSpawnCoverSupported = HasSpawnCoverFrom<KeroSpawnQuery>::value;
+// 0.5.13 indoor allies (World API 1.20 fork): with AVOID_ROOF and the player under a roof the NO_STREET_FALLBACK bit
+// stops the host falling back to street-level points outside, so an ally is only placed on the player's own floor or
+// NOT_FOUND. Older headers lack the bit (0: ignored) and keep the old behaviour.
+#if defined(KEROSENE_SPAWN_NO_STREET_FALLBACK)
+constexpr uint32_t kSpawnNoStreetFallback = KEROSENE_SPAWN_NO_STREET_FALLBACK;
+#else
+constexpr uint32_t kSpawnNoStreetFallback = 0u;
+#endif
 
 void setSpawnHints(KeroSpawnQuery& q, uint32_t seed) {
     if constexpr (HasSpawnSeed<KeroSpawnQuery>::value) q.seed = seed;
@@ -5118,6 +5126,10 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         q.centre = anchor;
         q.centre.x += std::cos(jitterAngle) * jitterRadius;
         q.centre.y += std::sin(jitterAngle) * jitterRadius;
+        // Ally calls (ally assist): never accept the host's street-level fallback while the player is indoors, so the
+        // ally arrives where it can reach the player (same floor). War peds keep the street fallback. Older hosts
+        // ignore the unknown bit.
+        if (ss.allyGen != 0) q.flags |= kSpawnNoStreetFallback;
         q.min_radius = minRadius;
         q.max_radius = maxRadius;
         q.enemy = KEROSENE_HANDLE_NONE;
