@@ -3320,7 +3320,8 @@ void ammoEmptyPass() {
             // bat attempt at most). A fighter Kerosene stripped mid-episode or holding the bat / its re-given
             // sidearm keeps its When Empty Melee / Retreat / Resupply behaviour.
             if (rc == KEROSENE_BAD_ARG && f.ammoEmptyAction == -1 && !f.ammoMeleePending && !f.ammoMeleeGiven &&
-                !f.meleeFallback && !(f.upgradeEquipHash && g_elapsed < f.upgradeEquipDeadline))
+                !f.meleeFallback && !(f.upgradeEquipHash && g_elapsed < f.upgradeEquipDeadline) &&
+                !isUpgradeActive(f.h))  // the upgrade worker may be between removing the old gun and giving the new one
                 maybeQueueRepair(f);
             continue;
         }
@@ -3902,7 +3903,22 @@ void armJob(void* user) {
                         const bool planReady = hasRemoveWeaponWait() && planPrimaryGive(it.type, upTier, true, plan);
                         const bool removeOld = planReady && plan.hash != it.gunHash;
                         bool oldRemoved = false;  // the host confirmed the old hash gone by read-back
-                        if (removeOld) oldRemoved = removeWeaponWaitFor(it.h, it.gunHash) == KEROSENE_OK;
+                        if (removeOld) {
+                            oldRemoved = removeWeaponWaitFor(it.h, it.gunHash) == KEROSENE_OK;
+                            // The removal waits on the game (seconds at worst). Check again before any give: gives to
+                            // a dead ped or after the war stopped would fail and count towards the session weapon
+                            // blacklist. The rounds are read again too, so a failed give cannot refund shots.
+                            KeroPedInfoV1 nowInfo{};
+                            nowInfo.size = sizeof nowInfo;
+                            if (!g_live || itemEpoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive ||
+                                g_api->ped_info(g_api->context, it.h, &nowInfo) != KEROSENE_OK || nowInfo.alive != 1) {
+                                dropUpgrade();
+                                continue;
+                            }
+                            int32_t left = 0;
+                            if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &left) == KEROSENE_OK)
+                                oldRounds = std::min(oldRounds, left);
+                        }
                         const PrimaryPlan* planArg = planReady ? &plan : nullptr;
                         bool upGave = false;
                         uint32_t newHash = 0;
@@ -4017,7 +4033,7 @@ void armJob(void* user) {
                                      int(oldRounds),
                                      repairTracked ? "new loadout landed and tracked"
                                         : wRepair == WPN_ARMED ? "gun given but its tracking did not read back"
-                                        : wRepair == WPN_MELEE ? "melee fallback only (no-when-empty repair not needed)"
+                                        : wRepair == WPN_MELEE ? "melee fallback only"
                                                                : "nothing in hand; budgeted no-weapon repair queued");
                                 postAmmoResult(it.h, ARM_ARM, KEROSENE_ERROR, wRepair,
                                                repairArmed ? repairHash : 0u, repairTracked ? 2 : 0, itemEpoch,
