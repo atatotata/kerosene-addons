@@ -87,10 +87,10 @@ fills in the timer table; this addon then works unchanged.
 
 Requirements
 ------------
-- Kerosene 0.14.5-alpha or newer, with ViceHook (0.29.2 as vendored), to load
+- Kerosene 0.14.5-alpha or newer, with ViceHook (0.33.0 as vendored), to load
   the addon (it reports addon ABI 1.1).
 - The reset actions need the custom Kerosene fork (rebased on upstream
-  0.14.5-alpha; fork ABI 1.12, minor 12, with the World API 1.6 field
+  0.14.5-alpha; fork ABI 1.21, minor 21, with the World API 1.6 field
   world_timers_reset after item_give, contract unchanged). On stock
   Kerosene 0.14.5-alpha the addon loads, the page is there, and the
   Status row says "Needs Kerosene World API 1.6 (world_timers_reset)"; the

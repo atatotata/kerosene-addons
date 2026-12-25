@@ -17997,6 +17997,8 @@ void buildMenus() {
 }
 
 int32_t addonInit(const KeroseneApiV1* api) {
+    // old fork host (ABI 1.5 to 1.20): its World API sits at other offsets, so every fork call would be the wrong one
+    if (api && api->abi_minor >= 5u && api->abi_minor <= 20u) return KEROSENE_UNSUPPORTED_ABI;
     if (!api) return KEROSENE_BAD_ARG;
     g_api = api;
     registerAllyHotkey();

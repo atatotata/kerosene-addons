@@ -4,7 +4,7 @@
 //   - vendor restock timers,
 //   - or all of them ("Reset All Open-World Timers").
 //
-// The work happens in Kerosene's World API call `world_timers_reset` (fork World API 1.6 field, appended after `item_give`; the fork header is now ABI 1.12 overall but the call's contract is unchanged), which
+// The work happens in Kerosene's World API call `world_timers_reset` (fork World API 1.6 field, appended after `item_give`; the fork header is now ABI 1.21 overall but the call's contract is unchanged), which
 // this addon reaches through the public addon API only. The addon itself is one translation unit: no native calls,
 // no game addresses, nothing runs on its own (every row is a manual action, one post_job worker job at a time).
 //
@@ -15,7 +15,7 @@
 // addon then works unchanged.
 //
 // Hosts:
-//   - custom Kerosene fork with the World API 1.6 field (fork ABI 1.12, KEROSENE_ADDON_ABI_MINOR 12): the call exists, actions are posted to
+//   - custom Kerosene fork with the World API 1.6 field (fork ABI 1.21, KEROSENE_ADDON_ABI_MINOR 21): the call exists, actions are posted to
 //     the worker fiber and their result is shown in the Status row, a notification and a throttled log line.
 //   - stock Kerosene (0.14.5-alpha and other upstream builds: addon ABI minor 3) or an older fork: this addon reports addon ABI 1.1 (the oldest table it needs:
 //     menu_create, add_info, add_action, post_job, register_tick, notify, log), so it still loads there; the
@@ -241,6 +241,8 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
 }
 
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
+    // old fork host (ABI 1.5 to 1.20): its World API sits at other offsets, so every fork call would be the wrong one
+    if (api && api->abi_minor >= 5u && api->abi_minor <= 20u) return KEROSENE_UNSUPPORTED_ABI;
     if (!api || api->abi_major != KEROSENE_ADDON_ABI_MAJOR) return KEROSENE_UNSUPPORTED_ABI;
     if (!KEROSENE_API_HAS(api, menu_create) || !KEROSENE_API_HAS(api, add_info) || !KEROSENE_API_HAS(api, add_action) ||
         !KEROSENE_API_HAS(api, post_job) || !KEROSENE_API_HAS(api, register_tick) || !KEROSENE_API_HAS(api, notify) ||

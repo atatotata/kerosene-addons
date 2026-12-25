@@ -1605,9 +1605,11 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
 }
 
 extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
+    // old fork host (ABI 1.5 to 1.20): its World API sits at other offsets, so every fork call would be the wrong one
+    if (api && api->abi_minor >= 5u && api->abi_minor <= 20u) return KEROSENE_UNSUPPORTED_ABI;
     if (!api) return KEROSENE_BAD_ARG;
     // Require only the stock prefix fields this addon calls unconditionally (ABI 1.0 rows, log, register_tick).
-    // The vendored header is the World-API fork's ABI 1.12 superset of stock 0.14.2 (ABI 1.3); a full-size check
+    // The vendored header is the World-API fork's ABI 1.21 superset of stock 0.14.2 (ABI 1.3); a full-size check
     // would refuse stock Kerosene 0.14.2 (minor 3) and older 1.x builds. The optional fields are behind KEROSENE_API_HAS at use.
     if (api->abi_major != KEROSENE_ADDON_ABI_MAJOR || !KEROSENE_API_HAS(api, register_tick) ||
         !KEROSENE_API_HAS(api, menu_create) || !KEROSENE_API_HAS(api, add_toggle) ||

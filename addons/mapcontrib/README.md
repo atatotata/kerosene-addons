@@ -21,7 +21,7 @@ reviewing it in the browser.
   0.14.5-alpha; addon ABI up to 1.3, while this addon reports ABI **1.1** and
   still loads on Kerosene 0.10.0 or newer), with **ViceHook** as shipped with
   it (the player-position natives come from ViceHook; the vendored SDK is
-  ViceHook 0.29.2).
+  ViceHook 0.33.0).
 - Internet access from the game process for **Update markers** and for opening
   the GitHub pages in your browser.
 
@@ -182,9 +182,9 @@ log lines, native hashes, the feature table and the deviations of 1.1.0.
   `THIRD-PARTY.md`.
 - Addon API header: Kerosene v0.14.5-alpha (stock ABI 1.3 table, by NaVAWU
   and Kyuhl; 1.2 spawn calls by Kyuhl) with the atatotata fork's World API
-  tail (fork ABI 1.12, minor 12). The addon itself reports and uses only ABI
+  tail (fork ABI 1.21, minor 21). The addon itself reports and uses only ABI
   1.1. See `include/VENDORED.md`.
-- ViceHook SDK: ViceHook 0.29.2 from Kerosene v0.14.5-alpha, MIT, copyright
+- ViceHook SDK: ViceHook 0.33.0 from Kerosene v0.15.0-alpha, MIT, copyright
   (c) 2026 Ethan Aldrich; `natives.h` data from the ScriptHook VI GTA VI
   NativeDB, CC BY 4.0. See `third_party/vicehook/`.
 - Marker data: **Open GTA 6 Map** by fbritoferreira

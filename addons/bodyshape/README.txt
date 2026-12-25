@@ -19,7 +19,7 @@ Requirements
 - Kerosene 0.14.5-alpha or later recommended. Loads on stock Kerosene
   0.12/0.13/0.14.2/0.14.5 (addon ABI 1.0-1.3; stock 0.14.5's addon header is
   unchanged from 0.14.2) and on the World-API fork (ABI 1.7, 1.8, 1.10 and
-  newer; the fork rebased on 0.14.5 is ABI minor 12).
+  newer; the fork rebased on 0.14.5 is ABI minor 21).
 - Body Shape and Remembered Takeover need Kerosene World API 1.7; exact NPC
   body copy needs World API 1.8; the Copy Body from Model catalog picker needs
   World API 1.10. On stock Kerosene - 0.14.5-alpha included, it ships no World
@@ -27,7 +27,7 @@ Requirements
   the copy rows/actions say "Needs Kerosene World API 1.8 (exact body copy)",
   and the model picker says "Needs Kerosene World API 1.10 (copy from model)":
   the addon is loaded but inert for those features. The World-API fork (ABI
-  minor 12) enables Body Shape, Takeover and copy.
+  minor 21) enables Body Shape, Takeover and copy.
 - ViceHook, as shipped with Kerosene.
 - Windows x64. No other addons needed (Stat Editor is separate).
 

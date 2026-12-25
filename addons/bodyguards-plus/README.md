@@ -3,7 +3,7 @@
 Bodyguards+ is a standalone bodyguard squad addon for **stock Kerosene v0.14.5-alpha**. It hires, tasks and persists
 its own guards, and it is a Kerosene addon (reports addon ABI 1.2; every fork-only World-API field is optional and
 feature-detected, so no World API is required). Kerosene 0.14.5-alpha+ compatible (ABI 1.2 declared; loads on stock
-0.14.5 and the 1.12 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
+0.14.5 and the 1.21 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
 the addon API does.
 
 > **Untested pre-release.** This is v0.1.21 and has not been tested in game yet. It may crash, misbehave, or fail to
@@ -12,7 +12,7 @@ the addon API does.
 
 ## Requirements
 
-- **Kerosene 0.14.5-alpha or later recommended** (addon ABI **1.2** declared; stock Kerosene accepts that). Init requires only the stock ABI 1.2 fields it calls unconditionally (it does not demand the fork's API table size), so stock Kerosene 0.14.5 (ABI 1.3) and the 1.12 World-API fork both load; ViceHook `spawnPed` is only a defensive fallback for a table without `spawn_ped`.
+- **Kerosene 0.14.5-alpha or later recommended** (addon ABI **1.2** declared; stock Kerosene accepts that). Init requires only the stock ABI 1.2 fields it calls unconditionally (it does not demand the fork's API table size), so stock Kerosene 0.14.5 (ABI 1.3) and the 1.21 World-API fork both load; ViceHook `spawnPed` is only a defensive fallback for a table without `spawn_ped`.
 - **ViceHook**, the script hook Kerosene runs on. It comes with Kerosene; you do not install it separately to use the
   addon.
 - The game build this is made against: **GTA VI Xbox Series 1.0.2.1**, PE timestamp **1794606036**. Some combat data
@@ -188,9 +188,9 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 You need Visual Studio with the C++ desktop workload (x64 tools) and the Windows SDK.
 
 - `build.bat` builds `build\BodyguardsPlus.asi` with `/W4 /O2 /MT` (static CRT).
-- It uses the **vendored** addon header at `include\kerosene_addon.h` (World-API fork ABI 1.12 on upstream
+- It uses the **vendored** addon header at `include\kerosene_addon.h` (World-API fork ABI 1.21 on upstream
   0.14.5-alpha; stock 1.3 prefix + fork tail) and the **vendored** ViceHook SDK at `third_party\vicehook\` (from
-  Kerosene v0.14.5-alpha, ViceHook 0.29.2; `ViceHook.lib` is regenerated from `ViceHook.def` into `build\`). No
+  Kerosene v0.15.0-alpha, ViceHook 0.33.0; `ViceHook.lib` is regenerated from `ViceHook.def` into `build\`). No
   external paths are needed.
 - Override with environment variables if you keep your own copies: `KEROSENE_INCLUDE` (a folder containing
   `kerosene_addon.h`) and `VICEHOOK_SDK` (a folder containing `inc\natives.h` and `ViceHook.def` or `ViceHook.lib`).

@@ -15,8 +15,8 @@ WHAT YOU NEED
   Kerosene 0.14.5-alpha or later recommended.
 - Kerosene World API 1.7 for Body Shape and Remembered Takeover, World API 1.8
   for exact NPC body copy, World API 1.10 for the Copy Body from Model catalog
-  picker (the feature/world-api-0.14.2 or merged World-API fork, or newer; the
-  fork rebased on 0.14.5 is ABI minor 12).
+  picker (the integrate/kerosene-0.15.0 or merged World-API fork, or newer; the
+  fork rebased on 0.14.5 is ABI minor 21).
   Stock Kerosene 0.12/0.13/0.14.2/0.14.5 still loads the addon - stock
   0.14.5-alpha included, it ships no World API - so the addon is inert for
   World-API features there; the page opens, shows

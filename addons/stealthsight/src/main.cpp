@@ -266,7 +266,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     if (!out) return KEROSENE_BAD_ARG;
     out->size = sizeof(KeroseneAddonInfoV1);
     out->abi_major = KEROSENE_ADDON_ABI_MAJOR;
-    out->abi_minor = KEROSENE_ADDON_ABI_MINOR;  // 1.12, as the vendored header and this build need
+    out->abi_minor = KEROSENE_ADDON_ABI_MINOR;  // 1.21, as the vendored header and this build need
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.stealthsight");
     snprintf(out->name, sizeof out->name, "Stealth Sight");
@@ -275,6 +275,8 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
 }
 
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
+    // old fork host (ABI 1.5 to 1.20): its World API sits at other offsets, so every fork call would be the wrong one
+    if (api && api->abi_minor >= 5u && api->abi_minor <= 20u) return KEROSENE_UNSUPPORTED_ABI;
     if (!api) return KEROSENE_BAD_ARG;
     if (api->abi_major != KEROSENE_ADDON_ABI_MAJOR) return KEROSENE_UNSUPPORTED_ABI;
     // Fields this addon calls unconditionally. item_set_saved and add_header stay optional (checked at use).

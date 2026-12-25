@@ -9,7 +9,7 @@ map markers on screen, can mirror them as minimap / pause-map blips, and can
 optionally auto-collect collectible markers into your inventory and pay
 stand-in rewards for container markers (loot boxes, SCOOP containers and
 safes). Those auto-collect features need a Kerosene fork with the extended
-World API (fork ABI minor 12).
+World API (fork ABI minor 21).
 
 > **Untested pre-release (v0.2.0).** This addon has not been tested in a live
 > GTA VI game session yet. It builds cleanly and its exports load, but drawing,
@@ -24,7 +24,7 @@ World API (fork ABI minor 12).
   their own and this addon uses no ABI 1.2/1.3 additions.
 - **ViceHook**, as shipped with the Kerosene build you use (Kerosene runs on it).
 - **Auto-collect only:** a Kerosene fork with the extended **World API**
-  (`item_give` appended after the stock 1.3 fields; fork ABI minor 12).
+  (`item_give` appended after the stock 1.3 fields; fork ABI minor 21).
   Stock Kerosene **0.14.5-alpha** loads the addon and everything else works,
   but auto-collect stays inert and its menu shows *needs Kerosene World API
   fork (item_give)*. The addon still reports ABI 1.1 and does not require the
@@ -93,7 +93,7 @@ Kerosene under this addon's page and row labels.
 ## Auto-Collect
 
 **Addons -> Map ESP -> Auto-Collect.** Requires a Kerosene fork with the
-extended **World API** (`item_give`, fork ABI minor 12). On stock Kerosene
+extended **World API** (`item_give`, fork ABI minor 21). On stock Kerosene
 0.14.5-alpha the addon still loads; the **Status** row says *needs Kerosene
 World API fork (item_give)* and the option does nothing (no crash, no job
 posted).
@@ -295,7 +295,7 @@ This finds `cl.exe` through `vswhere`, builds with `/W4`, and writes
 variables:
 
 ```
-set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; stock 0.14.5-alpha is ABI 1.3, the fork header is minor 12 - the addon still reports 1.1)
+set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; stock 0.14.5-alpha is ABI 1.3, the fork header is minor 21 - the addon still reports 1.1)
 set VICEHOOK_SDK=C:\path\to\vicehook                  (contains inc\natives.h and lib\ViceHook.lib or ViceHook.def)
 build.bat
 ```
@@ -327,9 +327,9 @@ field (source id) is read and ignored. X/Y are already game-world coordinates.
   copyright (c) 2026 ACDevkit and the Kerosene contributors); see `LICENSE` and
   `THIRD-PARTY.md`.
 - Addon API header: the Kerosene fork header (stock 0.14.5-alpha 1.3 table, by
-  NaVAWU; 1.2 spawning by Kyuhl; World API tail appended, fork ABI minor 12).
+  NaVAWU; 1.2 spawning by Kyuhl; World API tail appended, fork ABI minor 21).
   This addon still reports ABI 1.1 - see the Requirements note above.
-- ViceHook SDK: 0.29.2 as shipped with Kerosene 0.14.5-alpha (MIT, copyright
+- ViceHook SDK: 0.33.0 as shipped with Kerosene 0.15.0-alpha (MIT, copyright
   (c) 2026 Ethan Aldrich); `natives.h` data from the ScriptHook VI GTA VI
   NativeDB, CC BY 4.0. See `third_party/vicehook/`.
 - Item hashes for auto-collect: Kerosene's item catalog (`data/items.txt`,

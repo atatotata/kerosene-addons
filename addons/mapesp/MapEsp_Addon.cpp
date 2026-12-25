@@ -1,6 +1,6 @@
 // MapEsp.asi - Map ESP as a standalone Kerosene addon, for stock Kerosene 0.14.5-alpha and later (ABI 1.1; also
 // still loads on 0.11.0-alpha+). Built against the fork addon header (stock 1.3 table + fork World API tail, fork ABI
-// minor 12) and the ViceHook 0.29.2 SDK; the addon itself still reports ABI 1.1 - see kerosene_addon_info below.
+// minor 21) and the ViceHook 0.33.0 SDK; the addon itself still reports ABI 1.1 - see kerosene_addon_info below.
 // Ported from Kerosene's src/mapesp.cpp and src/mapesp_link.h (MIT, (c) 2026 ACDevkit and the Kerosene
 // contributors) and reworked against the public addon API. See THIRD-PARTY.md.
 //
@@ -1883,7 +1883,7 @@ void fromUtf8(const char* s, std::wstring* out) {
 
 extern "C" {
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* out) {
-    // Deliberately still ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the (fork minor 12) header: this addon uses no ABI 1.2+
+    // Deliberately still ABI 1.1, not KEROSENE_ADDON_ABI_MINOR from the (fork minor 21) header: this addon uses no ABI 1.2+
     // additions, and reporting 1.1 keeps it loadable on stock Kerosene 0.14.5-alpha (ABI 1.3) as well as older and fork
     // builds (whose loader accepts any minor <= its own). The structures it touches (KeroseneAddonInfoV1, KeroseneApiV1
     // head) are unchanged since 1.1.
@@ -1896,6 +1896,8 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
 }
 
 KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* api) {
+    // old fork host (ABI 1.5 to 1.20): its World API sits at other offsets, so every fork call would be the wrong one
+    if (api && api->abi_minor >= 5u && api->abi_minor <= 20u) return KEROSENE_UNSUPPORTED_ABI;
     if (!api || api->abi_major != KEROSENE_ADDON_ABI_MAJOR) return KEROSENE_UNSUPPORTED_ABI;
     if (!KEROSENE_API_HAS(api, get_data_dir) || !KEROSENE_API_HAS(api, register_tick) || !KEROSENE_API_HAS(api, add_list))
         return KEROSENE_UNSUPPORTED_ABI;

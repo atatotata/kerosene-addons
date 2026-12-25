@@ -12,6 +12,8 @@ stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and sta
 
 ## [Unreleased] - 0.5.13-dev
 
+- Compiled only, not tested in game: rebuilt for the Kerosene 0.15.0 fork (addon ABI 1.21). It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved. Update Kerosene and all addons together.
+
 ### Changed
 
 - **Spawn stop on `KEROSENE_NOT_ACTIVE`, mixed room/no-safe note, tick indentation (0.5.13-dev, build-validated only, not verified in game)**: `spawnOne` returns `KEROSENE_NOT_ACTIVE` (the host addon was deactivated mid-spawn) without retrying another model and without a blacklist strike; initial deploy, animal and wave jobs stop quietly on it, and an ally spawn batch that hits it is dropped on the worker (its spawned fighters despawned, its in-flight count returned in full, nothing queued) so reservations and `g_allyInFlight` stay exact. When an ally call ends with zero allies after seeing both `NOT_FOUND` and ped-cap shortfall (`g_allyRoomWarned`), the room note is shown instead of "Move outside or to open ground" and the end line says so. Indentation of `g_allyNow += dt` and `g_allyNoSafeSeen = false` fixed; no behaviour change from that. No host, ABI, header or version change. Unverified in game.

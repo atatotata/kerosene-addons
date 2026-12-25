@@ -2,6 +2,8 @@
 
 ## 0.1.0 - 2026-12-22
 
+- Compiled only, not tested in game: rebuilt for the Kerosene 0.15.0 fork (addon ABI 1.21, ViceHook SDK 0.33.0). It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved. Update Kerosene and all addons together.
+
 - First scaffold of **World Timers** as a standalone Kerosene addon (v0.1.0,
   addon ABI 1.1, pre-release, not functional yet). A `World Timers` page under
   Addons with a Status row and four manual actions: Reset Gang Hideout Timers

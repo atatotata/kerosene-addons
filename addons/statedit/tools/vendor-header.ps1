@@ -3,7 +3,7 @@
 # vendored file is identical to the fork's include\kerosene_addon.h as it sits on disk.
 # Usage:
 #   .\tools\vendor-header.ps1 -From '<path to Kerosene repo>' `
-#       -Repo 'https://github.com/atatotata/Kerosene' -Branch 'feature/world-api-0.14.5' -Commit '<40-hex sha>'
+#       -Repo 'https://github.com/atatotata/Kerosene' -Branch 'integrate/kerosene-0.15.0' -Commit '<40-hex sha>'
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$From,

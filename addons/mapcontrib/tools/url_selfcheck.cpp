@@ -1,7 +1,7 @@
 /* Local self-check: prints the issue-form URLs the addon builds. Not part of MapContrib.asi.
  * Build from the repo root (after build.bat, which leaves build\ViceHook.lib in place if needed):
  *   cl /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /W4 /DMAPCONTRIB_SELFCHECK /Iinclude /Ithird_party\vicehook\inc ^
- *      tools\url_selfcheck.cpp /Fe:build\url_selfcheck.exe /link /NOLOGO /LIBPATH:third_party\vicehook\lib ViceHook.lib
+ *      tools\url_selfcheck.cpp /Fe:build\url_selfcheck.exe /link /NOLOGO /LIBPATH:build ViceHook.lib
  * or run tools\selfcheck.bat. */
 #define MAPCONTRIB_SELFCHECK 1
 #include "../src/MapContrib_Addon.cpp"

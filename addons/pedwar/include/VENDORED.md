@@ -1,14 +1,13 @@
 # Vendored header
 
-`include/kerosene_addon.h` is a verbatim copy of the Kerosene addon API header.
-It is vendored so Ped War builds without a Kerosene trainer checkout.
+`kerosene_addon.h` is an unchanged copy of the addon API header from our Kerosene fork.
 
-- **Source repo:** https://github.com/ACDevkit/Kerosene.git
-- **Branch:** `feat/indoor-spawn-host`
-- **Commit:** `b638a326f4500ad3403f75eb46310134a67d604c` (`b638a32`)
-- **Addon ABI:** 1.20 (World API)
-- **Vendored:** 2026-12-25
-- **License:** MIT (same as Kerosene; see `../LICENSE`)
+- **Source repo:** https://github.com/atatotata/Kerosene
+- **Branch:** `integrate/kerosene-0.15.0`
+- **Commit:** `590da4e76efdd78d017e1a06f01d8883fba70f99`
+- **Addon ABI:** 1.21 (official Kerosene 0.15.0-alpha API 1.4 first, then the fork's World API)
+- **SHA-256 (LF line endings, as committed):** `982E8D669F176D8421764DBA078257889BCAE417FB5F97517E9D7C2CC5430B05`
+- **License:** MIT, same as Kerosene
 
-Do not edit the header by hand. Refresh it with `tools/vendor-header.ps1`, which
-copies a current header from a trainer include directory and rewrites this file.
+The World API moved in ABI 1.21, so fork builds with ABI 1.5 to 1.20 and addons built for them do not mix with this one.
+Do not edit the header by hand.

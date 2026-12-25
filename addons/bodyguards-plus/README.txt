@@ -4,7 +4,7 @@ Bodyguards+ v0.1.21 - UNTESTED PRE-RELEASE
 
 A standalone bodyguard squad addon for stock Kerosene 0.14.5-alpha (addon ABI 1.2
 declared; optional World-API fields feature-detected). Kerosene 0.14.5-alpha+
-compatible: loads on stock 0.14.5 and the 1.12 fork.
+compatible: loads on stock 0.14.5 and the 1.21 fork.
 
 WARNING: This pre-release has not been tested in game. Back up your setup,
 keep mods\ViceHook.log open, and expect to use the Diagnostics kill switch.
@@ -12,9 +12,9 @@ keep mods\ViceHook.log open, and expect to use the Diagnostics kill switch.
 Requirements
 ------------
 - Kerosene 0.14.5-alpha or later recommended (ABI 1.2 declared; loads on
-  stock 0.14.5 and the 1.12 fork). Init requires only the stock ABI 1.2 fields
+  stock 0.14.5 and the 1.21 fork). Init requires only the stock ABI 1.2 fields
   it calls unconditionally, not the fork's full API table, so both stock
-  Kerosene and the 1.12 World-API fork work; ViceHook spawnPed is only a
+  Kerosene and the 1.21 World-API fork work; ViceHook spawnPed is only a
   defensive fallback for a table without spawn_ped.
 - ViceHook (ships with Kerosene).
 - GTA VI Xbox Series build 1.0.2.1 (PE timestamp 1794606036) under VIctory, offline.

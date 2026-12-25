@@ -5,7 +5,7 @@ this addon, and neither is redistributed beyond what this repository already ven
 
 ## Kerosene addon API header
 
-`include/kerosene_addon.h` — the Kerosene addon API (ABI 1.12 in this vendored copy). It declares the addon
+`include/kerosene_addon.h` — the Kerosene addon API (ABI 1.21 in this vendored copy). It declares the addon
 manifest, the `KeroseneApiV1` entry points (menu, settings persistence, World API), and the event/handle
 types the addon uses. Copyright belongs to the Kerosene project; used under the terms in that header.
 

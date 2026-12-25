@@ -2,6 +2,8 @@
 
 ## 1.1.0 (Kerosene 0.14.5 rebuild) - 2026-12-22
 
+- Compiled only, not tested in game: rebuilt for the Kerosene 0.15.0 fork (addon ABI 1.21, ViceHook SDK 0.33.0). It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved. Update Kerosene and all addons together.
+
 - Re-vendored for upstream Kerosene **v0.14.5-alpha** (`b7c8893`), no
   behaviour change:
   - `include/kerosene_addon.h` replaced byte-for-byte (SHA-256

@@ -6,6 +6,8 @@ addon's own (`0.1.0` is the first).
 
 ## [0.3.1] - 2026-12-24
 
+- Compiled only, not tested in game: rebuilt for the Kerosene 0.15.0 fork (addon ABI 1.21, ViceHook SDK 0.33.0). It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved. Update Kerosene and all addons together.
+
 ### Fixed
 
 - **Repeated "player ped changed" during normal play (Focus learn cache reset over and over).**

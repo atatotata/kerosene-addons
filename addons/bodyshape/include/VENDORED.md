@@ -1,12 +1,13 @@
-﻿# Vendored header
+# Vendored header
 
-`kerosene_addon.h` is copied unchanged from `G:\Downloads\Game Mods & Tools\Kerosene\lanes\ker-merged`:
+`kerosene_addon.h` is an unchanged copy of the addon API header from our Kerosene fork.
 
 - **Source repo:** https://github.com/atatotata/Kerosene
-- **Branch:** `feature/world-api-merged-0142`
-- **Commit:** `c13820a17a06b16d3e8c88a51889432a7b40a33e` (`c13820a`)
-- **Vendored:** 2026-12-22
-- **Addon ABI:** 1.12
-- **SHA-256 of the vendored file (LF line endings, as committed):** `7526F7F53D932E81C4C357B0D2AA79B73EC33BF675890A44FF1809B24F29ED14`
+- **Branch:** `integrate/kerosene-0.15.0`
+- **Commit:** `590da4e76efdd78d017e1a06f01d8883fba70f99`
+- **Addon ABI:** 1.21 (official Kerosene 0.15.0-alpha API 1.4 first, then the fork's World API)
+- **SHA-256 (LF line endings, as committed):** `982E8D669F176D8421764DBA078257889BCAE417FB5F97517E9D7C2CC5430B05`
+- **License:** MIT, same as Kerosene
 
-Do not edit the header by hand; re-vendor it with `tools/vendor-header.ps1`.
+The World API moved in ABI 1.21, so fork builds with ABI 1.5 to 1.20 and addons built for them do not mix with this one.
+Do not edit the header by hand.

@@ -2,6 +2,8 @@
 
 ## 0.2.0 — Lights at night and calm peds
 
+- Compiled only, not tested in game: rebuilt for the Kerosene 0.15.0 fork (addon ABI 1.21, ViceHook SDK 0.33.0). It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved. Update Kerosene and all addons together.
+
 Not tested in the game yet: this build has only been compiled, not run.
 
 - New "Calm peds" section, off by default. A calm ped (one that is not fighting anyone) that can hardly see

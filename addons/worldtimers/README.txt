@@ -24,7 +24,7 @@ Requires
   [addon ABI minor 3] and older stock builds from 0.11.0-alpha onward load it
   too).
 - The reset actions need the custom Kerosene fork (rebased on upstream
-  0.14.5-alpha; fork ABI 1.12, minor 12, but `world_timers_reset` is still the
+  0.14.5-alpha; fork ABI 1.21, minor 21, but `world_timers_reset` is still the
   ABI 1.6 field after item_give with an unchanged contract). On stock
   Kerosene 0.14.5-alpha the addon loads and the page is shown, but Status says
   "Needs Kerosene World API 1.6 (world_timers_reset)" and the actions do

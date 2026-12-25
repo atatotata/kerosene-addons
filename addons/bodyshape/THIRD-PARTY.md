@@ -18,13 +18,10 @@ following third-party material, which keeps its own terms.
   label/range fallback list from core Kerosene's `bodyshape.cpp`, only when the
   compiled header and the running host both provide them.
 - `include/kerosene_addon.h` is vendored unchanged from the Kerosene World-API
-  fork (atatotata/Kerosene, branch `feature/world-api-merged-0142`, commit
-  `c13820a17a06b16d3e8c88a51889432a7b40a33e`; see `include/VENDORED.md`). The
-  fork rebased onto Kerosene 0.14.5-alpha kept that header byte-identical, so the
-  vendored file is unchanged for 0.14.5. It is a superset of stock Kerosene's
-  addon API header (0.14.2-alpha and 0.14.5-alpha are the same bytes; version
-  1.3 by NaVAWU; 1.2 spawning by Kyuhl): the stock 1.3 fields come first,
-  unchanged, and the fork's World API (ABI 1.12) is appended after them.
+  fork (atatotata/Kerosene, branch `integrate/kerosene-0.15.0`, commit
+  `590da4e76efdd78d017e1a06f01d8883fba70f99`; see `include/VENDORED.md`). It is a
+  superset of stock Kerosene 0.15.0-alpha's addon API header (version 1.4; 1.3 by NaVAWU, 1.2 spawning by Kyuhl): the
+  stock fields come first, unchanged, and the fork's World API (ABI 1.21) is appended after them.
 
 Copyright (c) 2026 ACDevkit and the Kerosene contributors
 (https://github.com/ACDevkit/Kerosene, https://kerosene.gg).
@@ -36,9 +33,7 @@ Licensed under the MIT License; the full text is included at the end of
 `third_party/vicehook/` contains the parts of the ViceHook SDK this addon needs
 to build against: `inc/main.h`, `inc/nativecaller.h`, `inc/natives.h`,
 `inc/types.h`, `ViceHook.def`, `VERSION`, `LICENSE` and `NOTICE.md`, copied
-unchanged from the SDK shipped with Kerosene 0.14.5-alpha (ViceHook 0.29.2;
-the 0.28.1 → 0.29.2 update is additive, so the addon's own export list is
-unchanged).
+unchanged from the SDK shipped with Kerosene 0.15.0-alpha (ViceHook 0.33.0).
 
 - ViceHook's own code is MIT, Copyright (c) 2026 Ethan Aldrich
   (https://github.com/0x000NULL/vicehook). See `third_party/vicehook/LICENSE`.
