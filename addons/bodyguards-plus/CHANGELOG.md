@@ -3,6 +3,36 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.21] - 2026-12-25
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Guards stood still 57 m away and "fought" a far foe without ever fighting (12/25 log).** An auto-detected
+  hostile was attacked at once from any distance with the stand-and-fight style and re-tasked every 6 s, so the
+  0.1.20 chase changes never ran on it. A guard now runs to a foe that is out of close range (chase style while
+  closing), fights at once inside 20 m (or when the foe is shooting at you or the squad within 30 m), keeps
+  fighting out to 30 m, and gives up a foe it cannot reach in 30 s or cannot get closer to for 6 s.
+- **A fight task that never became a fight was repeated forever.** If a guard given the attack task in close
+  range is still not in combat with the foe after 3 s, it escalates: registers the target again, clears its
+  tasks once, re-equips a gun it really carries and re-tasks; then provokes the foe once and re-tasks. If that
+  still does not fight, it drops that foe for itself (30 s, then 90 s, 300 s) with one log line and takes
+  another foe or goes back to following. No loops.
+- **One guard's automatic repair re-armed every guard**, so the per-guard backoff did nothing. Automatic jobs
+  now serve only the guards whose own backoff is due; Arm Now, Rearm, a loadout change, recruit and reclaim
+  still serve all guards.
+- **A set gun lost twice within 60 s is no longer given to that guard.** It fights with the set guns it keeps
+  (a kept one is equipped and the set counts as complete for repairs); if it keeps none the fallback pair
+  applies. One log line; Rearm or a loadout change resets it.
+
+### Changed
+
+- New `engage: ...` log line per engaged guard, at most every 3 s: guard and target position, distance, in
+  combat, held weapon and script task status. `gun lost: ...` adds ms since the last give and the last action
+  this addon applied to that guard, and set guns are sampled every tick for 5 s after a give, so a disappearance
+  is timed within about 0.25 s. Why guards lose the long gun is still unknown.
+
 ## [0.1.20] - 2026-12-24
 
 Compiled only; not yet tested in game.
