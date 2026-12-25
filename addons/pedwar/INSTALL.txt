@@ -143,15 +143,13 @@ rows), Moving war under War Zone, Combat style and Spawn near cover under
 Combat, recruits and Max total peds under Reinforcements, Clean up now on the
 Ped War page. Your saved settings in values.ini carry over unchanged (do not
 delete, move or edit values.ini); the moved rows keep their old saved keys
-through hidden legacy rows. 0.5.13-dev also adds an "Aircraft launchers" list
-on the Escalation & aircraft page, right after "Aircraft behaviour" (Off by
-default / 50% / Every aircraft; Circle & shoot only, no roll in Land & rappel):
-one passenger per rolled aircraft may carry a rocket launcher tracked by the
-war's Finite Ammo budget (20 rounds untracked when Finite Ammo is off) and
-prefers enemy vehicles. When the designation ends the
-launcher stays in his inventory and the game AI may pick it again without the
-round cap (the API cannot remove a weapon). Whether a seated passenger
-actually fires a launcher from a helicopter seat is unverified in game.
+through hidden legacy rows. 0.5.13-dev also lets aircraft passengers (never the
+pilot) try a stronger seat gun before the normal seat gun: AdB M350 at tier 3
+and up, then Kozlov KZ-59, then Duke 556 (tier 2 tries the two rifles). Whether
+a seated passenger actually fires a rifle or machine gun from a helicopter seat
+is unverified in game. An "Aircraft launchers" value saved by an older
+0.5.13-dev build is ignored harmlessly. The ground anti-air and buster
+launchers are unchanged.
 
 
 UNINSTALL

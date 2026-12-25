@@ -194,8 +194,6 @@ int g_escMaxAir = 1;
 // 1..2 aircraft at once
 int g_escAirMode = 0;
 // 0 Circle & shoot, 1 Land & rappel
-int g_escAirLauncher = 0;
-// 0.5.13 aircraft launchers: 0 Off, 1 50% of aircraft, 2 every aircraft (one passenger carries a launcher)
 int g_aaGangs = 1;
 // 0.5.0: non-law factions put gunners on incoming aircraft
 
@@ -793,7 +791,6 @@ constexpr uint32_t kBusterLauncherHash = 0x1FEF3CBDu;  // Hauners H-AT (also in 
 // ped_give_weapon reports failure every time. Use launchers known to be giveable to peds (0x1FEF3CBD is what
 // Kerosene's own Heavy set hands out); any hash that still fails is blacklisted by weaponGiveAttempt and skipped
 // here, and once every candidate is blacklisted the gunner goes straight to ped_arm_set Heavy without retrying.
-// 0.5.13 aircraft launchers: the same two candidates, in the same order, are used by the air launcher gunner.
 const uint32_t kAaLaunchers[] = {0x1FEF3CBDu, 0xBC1A27DBu};
 constexpr uint32_t kBusterFragHash = 0xC24E18BFu;
 // frag grenade
@@ -1479,6 +1476,8 @@ struct ArmItem {
     // 0.5.13 review B3: queue sequence number (stamped when the item enters the arm queue). A result whose seq is
     // older than the fighter's launcher-role seq was queued before that role started: provably stale.
     unsigned seq = 0;
+    // 0.5.13 seat guns: the one allowed repeated in-hand read after a "no held value" answer (ARM_SEAT_CHECK).
+    bool seatGunRetry = false;
 };
 // 0.5.13 launcher roles: ARM_LAUNCHER_EQUIP = put the already tracked launcher back in hand (worker:
 // ped_give_weapon(hash, ammo 0, equip) only, never a ped_ammo_set, so no round is refilled);
@@ -1493,14 +1492,13 @@ enum {
     ARM_LAUNCHER_EQUIP = 5,
     ARM_LAUNCHER_ARM = 6,
     ARM_RESTORE = 7,
-    // 0.5.13 aircraft launchers: ARM_AIR_LAUNCHER = give + explicitly track a seated launcher gunner's launcher
-    // (result via the air launcher result list, never postAmmoResult); ARM_AIR_LAUNCHER_EQUIP = put his tracked
-    // launcher back in hand (ammo 0 re-equip only, no tracking set, so no refill).
-    ARM_AIR_LAUNCHER = 8,
-    ARM_AIR_LAUNCHER_EQUIP = 9,
+    // 0.5.13 seat guns: trial items for seated aircraft passengers (see ArmItem::seatGunRetry).
+    ARM_SEAT_TRY = 8,
+    ARM_SEAT_CHECK = 9,
+    ARM_SEAT_ABANDON = 10,
     // 0.5.13 lane 1 fix: ARM_EQUIP_CHECK = one bounded delayed (~1 s) confirm for an upgrade that already LANDED
     // (keepRounds false; at most one ammo-0 re-equip of gunHash, never a ped_ammo_set or a loadout give).
-    ARM_EQUIP_CHECK = 10
+    ARM_EQUIP_CHECK = 11
 };
 // 0.5.12: what an arm step found the ped holding (AmmoJobResult.weapon / armSpawnedFighter result).
 enum {
@@ -1548,33 +1546,34 @@ constexpr double kAirLowSeconds = 10.0;
 
 enum AirState { AIR_FLY = 0, AIR_LAND, AIR_RAPPEL, AIR_CIRCLE };
 
-// 0.5.13 aircraft launchers: a hostile occupied vehicle / enemy aircraft candidate for the launcher gunner
-// (the ped handle handed to ped_fight). Same record the anti-vehicle ground launcher targeting uses (defined
-// earlier so updateAircraft can use collectVehicleTargets; the ground chooser lives with the AA block).
-struct VehicleTarget {
-    KeroHandle h{};   // the ped to hand to ped_fight (occupant)
-    int faction = -1;
-    bool holdout = false;
-    KeroVec3 pos{};
+// ---- 0.5.13 seat guns (better guns tried in the passenger seats) ------------------------------------------------
+// A seated passenger (never the pilot) first tries a stronger gun than the seat's usual weapon: at war tier 2 the
+// T2 rifles, at tier 3-4 the M350 LMG first and then the rifles. All three are catalogue guns already handed out
+// by Ped War (kT4Guns). Order = priority; minTier = lowest escalation tier at which a passenger tries it.
+// Whether rifles or MGs work in a seat (the game puts them in hand and fires them) is unverified in game; a
+// candidate the seat clearly refuses is remembered for the session (air seats only) and skipped for later gunners.
+struct SeatGunCandidate {
+    uint32_t hash;
+    const char* name;
+    int minTier;
 };
-
-// 0.5.13 aircraft launchers: a rolled passenger carries a launcher (kAaLaunchers[0], fallback [1]) tracked by hash
-// with launcherBudget() rounds (never the 300-round uncapped seat ammo). Bounded like the ground roles: at most
-// kAirLauncherArmMax arm attempts and kAirLauncherEquipTotalMax re-equips per designation, then the normal T2
-// seat gun. He prefers hostile occupied vehicles and enemy aircraft inside kAirLauncherRange (aircraft fly 40-130
-// m up, so well beyond the ground 70 m) over foot targets. Whether a seated passenger actually fires (or homes) a
-// launcher from a helicopter seat is unverified in game.
-constexpr float kAirLauncherRange = 150.f;
-constexpr int kAirLauncherArmMax = 3;            // launcher arm attempts per designation (initial + retries)
-constexpr int kAirLauncherEquipMax = 3;          // re-equip attempts since the launcher was last confirmed in hand
-constexpr int kAirLauncherEquipTotalMax = 8;     // re-equips per designation (per gunner, never reset while seated)
-constexpr double kAirLauncherPendingS = 4.0;     // arm-queue item grace before it counts as lost / may be re-queued
-constexpr double kAirLauncherEquipGapS = 4.0;    // gap between re-equip attempts (no per-tick churn)
-constexpr double kAirLauncherScanS = 1.0;        // occupied-vehicle target refresh for the launcher gunner
-// 0.5.13 air-launcher ordering: the launcher gunner's vehicle combat is held at most this long after his designation
-// (drain), then turned on even when the launcher is not confirmed, so a gunner never sits without seat combat for
-// the whole arm/re-equip churn; the held read is logged just before and 1 s after that enabling.
-constexpr double kAirLauncherCombatHoldS = 4.5;
+constexpr SeatGunCandidate kSeatGunCandidates[] = {
+    {0xD1882243u, "AdB M350", 3},
+    {0x5DD5E66Du, "Kozlov KZ-59", 2},
+    {0x298D4E30u, "Duke 556", 2},
+};
+constexpr int kSeatGunCandidateCount = int(sizeof(kSeatGunCandidates) / sizeof(kSeatGunCandidates[0]));
+// Trial timing: the in-hand read happens this long after the candidate give (the game needs time to put a gun in
+// a seated passenger's hand; a read in the first seconds after spawn proves nothing), at most one repeated read is
+// taken this long after a "no held value" answer, and a trial that never answers falls back to the normal seat gun.
+constexpr double kSeatGunSettleS = 3.0;
+constexpr double kSeatGunRetryS = 1.0;
+constexpr double kSeatGunTimeoutS = 10.0;
+// Temporary tracking of a trial candidate (FINITE only, never STRIP_WHEN_EMPTY): far above any ammo budget, so the
+// estimate can never reach 0 and the gunner can never lose the gun to the When Empty strip. It is untracked again
+// after the read (restoreGameAmmo: ped_ammo_set without FINITE only drops the tracker entry, no inventory or game
+// ammo change), so seated aircrew end on normal, uncapped game ammo as before.
+constexpr int32_t kSeatGunTrialRounds = 100000;
 
 struct AircraftRun {
     int index = 0;
@@ -1603,37 +1602,14 @@ struct AircraftRun {
     float crewTargetDist[kAirCrewCap] = {};
     double airLogAt = -1e9;
     int attackOrders = 0, attackFailed = 0;
-    // 0.5.13 aircraft launchers: per-seat launcher designation and its bounded re-arm state (passenger seats 1..).
-    bool seatLauncher[kAirCrewCap] = {};         // rolled as the launcher gunner and not yet ended
-    uint32_t seatLauncherHash[kAirCrewCap] = {}; // tracked launcher hash once armed (0 = arm pending / not armed)
-    unsigned seatLauncherSeq[kAirCrewCap] = {};  // arm-queue seq of the pending arm / re-equip item (0 = none)
-    double seatLauncherAt[kAirCrewCap] = {};     // g_elapsed when that item was queued / last attempt made
-    int seatLauncherTries[kAirCrewCap] = {};     // launcher arm attempts for this designation
-    int seatLauncherGives[kAirCrewCap] = {};     // re-equip attempts since the launcher was last confirmed in hand
-    int seatLauncherTotal[kAirCrewCap] = {};     // re-equip attempts for this designation (cap kAirLauncherEquipTotalMax)
-    // 0.5.13 launcher-hold diagnostic: the give only proves the item is in the inventory; the summary's "armed" and
-    // the in-hand lines follow the weapon-0 read instead. Counted = this designation was confirmed in hand at least
-    // once (counted in the summary once); LostLogged = the loss after that confirmation was logged once;
-    // InHandAt = g_elapsed when the tracked launcher was last seen in hand (time from loss to detection).
-    bool seatLauncherCounted[kAirCrewCap] = {};
-    bool seatLauncherLostLogged[kAirCrewCap] = {};
-    double seatLauncherInHandAt[kAirCrewCap] = {};
-    // 0.5.13 air-launcher ordering: vehicle combat hold for this seat. HoldUntil = g_elapsed deadline (0 = not
-    // holding); AfterAt = g_elapsed when the held read after a hold-limit enable is logged (0 = none).
-    double seatLauncherHoldUntil[kAirCrewCap] = {};
-    double seatLauncherAfterAt[kAirCrewCap] = {};
-    double seatLauncherCombatNextAt[kAirCrewCap] = {};  // earliest next try after a refused ped_vehicle_combat
-    // launcher gunner vehicle-target scan (once a second, see updateAircraft)
-    double vehScanAt = -1e9;
-    KeroHandle vehTarget{};
-    int vehTargetFaction = -1;
-    bool vehTargetHoldout = false;
-    KeroVec3 vehTargetPos{};
+    // 0.5.13 seat guns: per-seat trial state (passenger seats 1..). SEAT_GUN_NONE = not started, SEAT_GUN_TRIAL =
+    // a candidate trial is in flight (waiting for the worker verdict or the timeout), SEAT_GUN_DONE = the seat
+    // gun is settled (candidate checked, or the normal seat gun queued). Hash/At belong to the trial in flight.
+    int seatGunPhase[kAirCrewCap] = {};
+    uint32_t seatGunHash[kAirCrewCap] = {};
+    double seatGunAt[kAirCrewCap] = {};
 };
-
-// 0.5.13 aircraft launchers: helpers defined with the anti-air block (below updateAircraft).
-KeroHandle aircraftPilot(const AircraftRun& a);
-void collectVehicleTargets(std::vector<VehicleTarget>& out);
+enum { SEAT_GUN_NONE = 0, SEAT_GUN_TRIAL = 1, SEAT_GUN_DONE = 2 };
 
 struct AirSpawnResult {
     unsigned epoch = 0;
@@ -1673,7 +1649,16 @@ int g_airSent = 0, g_airLost = 0, g_airRappelled = 0;
 int g_airAttackOrders = 0, g_airAttackFailed = 0;  // 0.5.13 air combat orders (ped_fight issued / failed)
 int g_airSeatCombatEnabled = 0, g_airSeatCombatFailed = 0;  // 0.5.13 ABI 1.17: passengers with ped_vehicle_combat on
 bool g_airSeatCombatMissingLogged = false, g_airSeatCombatFailLogged = false;  // once per war each
-int g_airLRolled = 0, g_airLHit = 0, g_airLArmed = 0, g_airLFellBack = 0, g_airLFailed = 0;  // 0.5.13 aircraft launchers summary
+// 0.5.13 seat guns (UI fiber only, per war unless noted): guns held in the seat / refused by the seat per candidate
+// index (swept into the war summary), unknown verdicts, gunners that ended on the normal seat gun, and session
+// refusal skips. g_seatGunRefusedHashes is the SESSION memory of guns the seat clearly refused (never the ground
+// weapon blacklist: ground fighters still draw these guns).
+int g_seatGunHeld[kSeatGunCandidateCount] = {};
+int g_seatGunRefused[kSeatGunCandidateCount] = {};
+int g_seatGunUnknown = 0;
+int g_seatGunFallback = 0;
+int g_seatGunSkipped = 0;
+std::vector<uint32_t> g_seatGunRefusedHashes;
 double g_truceLastDeathAt = 0.0, g_truceNoDeathWarnAt = -1e9;  // 0.5.13 C: 60 s no-death diagnostic during a truce
 int g_airWavesSent = 0;
 
@@ -2081,24 +2066,6 @@ std::mutex g_ammoResultMutex;
 // handle still in this list, so no arm path (give, deferred recheck, repair) leaves a seated passenger capped.
 std::mutex g_airSeatMutex;
 std::vector<KeroHandle> g_airSeatPeds;
-// 0.5.13 aircraft launchers: seated launcher gunners (parallel to g_airSeatPeds, same mutex). They are still
-// seated aircrew, but their launcher rounds are explicitly tracked by hash, so postAmmoResult must NOT untrack
-// them. Cleared when the designation ends (dry / failed), on rappel and on aircraft despawn.
-std::vector<KeroHandle> g_airLauncherPeds;
-void airLauncherMark(const KeroHandle& h, bool launcher) {
-    std::lock_guard<std::mutex> lock(g_airSeatMutex);
-    for (size_t i = 0; i < g_airLauncherPeds.size();) {
-        if (sameHandle(g_airLauncherPeds[i], h)) g_airLauncherPeds.erase(g_airLauncherPeds.begin() + std::ptrdiff_t(i));
-        else ++i;
-    }
-    if (launcher && handleValid(h)) g_airLauncherPeds.push_back(h);
-}
-bool isAirLauncherPed(const KeroHandle& h) {
-    std::lock_guard<std::mutex> lock(g_airSeatMutex);
-    for (const KeroHandle& x : g_airLauncherPeds)
-        if (sameHandle(x, h)) return true;
-    return false;
-}
 void airSeatMark(const KeroHandle& h, bool seated) {
     std::lock_guard<std::mutex> lock(g_airSeatMutex);
     for (size_t i = 0; i < g_airSeatPeds.size();) {
@@ -2116,44 +2083,32 @@ bool isAircrewPed(const KeroHandle& h) {
 void airSeatClear() {
     std::lock_guard<std::mutex> lock(g_airSeatMutex);
     g_airSeatPeds.clear();
-    g_airLauncherPeds.clear();  // 0.5.13 aircraft launchers: no launcher-gunner mark survives an aircraft cleanup
 }
-// Worker -> UI result for the 0.5.13 aircraft launcher gunner (initial arm / re-equip). Kept apart from
-// AmmoJobResult, which is routed to Fighters only (seated aircrew are not Fighters).
-// 0.5.13 launcher-hold diagnostic: AirLauncherResult::heldRc value when the worker made no weapon-0 read (Finite
-// Ammo off or ped_ammo_get missing). In hand is then unknown: never "in hand", never counted in the summary.
-constexpr int32_t kHeldNotRead = -1;
-struct AirLauncherResult {
+// Worker -> UI result for the 0.5.13 seat gun trial: the delayed in-hand verdict for one candidate gun.
+// Kept apart from AmmoJobResult, which is routed to Fighters only (seated aircrew are not Fighters).
+enum { SEAT_VERDICT_REFUSED = 0, SEAT_VERDICT_HELD = 1, SEAT_VERDICT_UNKNOWN = 2 };
+struct SeatGunResult {
     KeroHandle h{};
-    int kind = 0;  // 0 = initial launcher arm, 1 = re-equip the tracked launcher
-    bool ok = false;
     uint32_t hash = 0;
-    unsigned seq = 0;    // arm-queue seq of the item that produced this result (stale results are dropped)
-    unsigned epoch = 0;  // war the result belongs to
-    // 0.5.13 launcher-hold diagnostic: what the weapon-0 ammo read (`ped_ammo_get(ped, 0)`) answered at the verdict
-    // (KEROSENE_OK = the tracked launcher was the weapon in hand, KEROSENE_UNSUPPORTED = unarmed or another,
-    // untracked weapon, KEROSENE_BAD_ARG = no held-weapon value from the game, KEROSENE_ERROR = the give itself failed) and the tracked
-    // launcher rounds at the verdict (-1 = untracked / read failed). kHeldNotRead = no read was made (Finite Ammo
-    // off or ped_ammo_get missing): in hand is then unknown, never "in hand".
-    int32_t heldRc = kHeldNotRead;
-    int32_t tracked = -1;
+    int verdict = SEAT_VERDICT_UNKNOWN;
+    int32_t readRc = -1;            // ped_ammo_get(ped, 0) rc (-1 = no read was made: give/track failed or dead)
+    int32_t giveRc = KEROSENE_OK;   // ped_give_weapon rc of the candidate
+    int32_t trackRc = KEROSENE_OK;  // ped_ammo_set (temporary FINITE-only tracking) rc
+    unsigned epoch = 0;             // war the verdict belongs to (stale ones are dropped)
 };
-std::vector<AirLauncherResult> g_airLauncherResults;
-std::mutex g_airLauncherResultMutex;
-void postAirLauncherResult(const KeroHandle& h, int kind, bool ok, uint32_t hash, unsigned seq, unsigned epoch,
-                           int32_t heldRc = kHeldNotRead, int32_t tracked = -1) {
-    std::lock_guard<std::mutex> lock(g_airLauncherResultMutex);
-    g_airLauncherResults.push_back(
-        AirLauncherResult{h, kind, ok, hash, seq, epoch ? epoch : g_warEpoch.load(), heldRc, tracked});
+std::vector<SeatGunResult> g_seatGunResults;
+std::mutex g_seatGunResultMutex;
+void postSeatGunResult(const KeroHandle& h, uint32_t hash, int verdict, int32_t readRc, int32_t giveRc, int32_t trackRc,
+                       unsigned epoch) {
+    std::lock_guard<std::mutex> lock(g_seatGunResultMutex);
+    g_seatGunResults.push_back(SeatGunResult{h, hash, verdict, readRc, giveRc, trackRc, epoch ? epoch : g_warEpoch.load()});
 }
 void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, uint32_t gunHash = 0,
                     int upgradeOutcome = 0, unsigned epochStamp = 0, bool gunHashGiven = false,
                     uint32_t launcherHash = 0, bool launcherOk = false, unsigned seq = 0) {
     if (!g_api || !g_live) return;
     // 0.5.13 review 1: a seated aircraft passenger is never capped (no When Empty/resupply reaches him).
-    // 0.5.13 aircraft launchers: EXCEPT the launcher gunner, whose launcher rounds stay explicitly tracked
-    // (isAirLauncherPed) until his designation ends; untracking him here would leave him uncapped/infinite.
-    if (isAircrewPed(h) && !isAirLauncherPed(h)) restoreGameAmmo(h);
+    if (isAircrewPed(h)) restoreGameAmmo(h);
     std::lock_guard<std::mutex> lock(g_ammoResultMutex);
     g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc, weapon, gunHash, epochStamp ? epochStamp : g_warEpoch.load(),
                                              upgradeOutcome, gunHashGiven, launcherHash, launcherOk, seq});
@@ -2606,8 +2561,7 @@ int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bo
     return giveMeleeFallback(ped) == KEROSENE_OK ? WPN_MELEE : WPN_UNARMED;
 }
 
-// returns the stamped queue seq (0 when the item was not queued); 0.5.13 aircraft launchers correlate their
-// worker results with it (seatLauncherSeq).
+// returns the stamped queue seq (0 when the item was not queued).
 unsigned pushArmItem(const ArmItem& item);  // defined with the arm-queue helpers below (UI or worker fiber, mutex-guarded)
 void noteUpgradeActive(KeroHandle h, unsigned seq);  // defined with pushArmItem (mutex-guarded)
 bool isUpgradeActive(const KeroHandle& h);           // defined with pushArmItem (mutex-guarded)
@@ -3686,90 +3640,88 @@ void armJob(void* user) {
                              int(tracked));
                     postAmmoResult(it.h, ARM_EQUIP_CHECK, rc, confirmed ? WPN_ARMED : WPN_UNKNOWN, hashOut, 0,
                                    itemEpoch, false, 0, false, it.seq);
-                } else if (it.kind == ARM_AIR_LAUNCHER) {
-                    // 0.5.13 review H1/M1: direct ped_give_weapon call, NOT weaponGiveAttempt: a seated gunner can
-                    // be dead or gone before this item runs (BAD_HANDLE) and must never feed the shared
-                    // give-failure/blacklist counters that the ground AA role and busters read. Dead/gone ped:
-                    // report failure without spending a give (the UI then just clears the designation).
-                    // 0.5.13 review L4: Finite Ammo off = 20 rounds, untracked (same as the ground AA role).
-                    auto aliveNow = [&]() {
+                } else if (it.kind == ARM_SEAT_TRY) {
+                    // 0.5.13 seat guns: give one candidate gun to a seated aircraft passenger and track it
+                    // TEMPORARILY so the delayed check can read whether the game really put it in his hand.
+                    // Direct ped_give_weapon call, NOT weaponGiveAttempt: a seat trial never feeds the shared
+                    // ground give-failure/blacklist counters, and these hashes are ordinary ground guns too.
+                    // Tracking is FINITE only (never STRIP_WHEN_EMPTY) with kSeatGunTrialRounds: the estimate can
+                    // never reach 0, so nothing can strip the gun even if the gunner fires during the settle
+                    // time. The check (or the abandon item) removes it again with restoreGameAmmo.
+                    if (!isAircrewPed(it.h)) continue;  // left the seat before the give ran: nothing to try
+                    KeroPedInfoV1 pi{};
+                    pi.size = sizeof pi;
+                    const bool alive = g_api->ped_info(g_api->context, it.h, &pi) == KEROSENE_OK && pi.alive != 0;
+                    int32_t giveRc = KEROSENE_ERROR;
+                    int32_t trackRc = KEROSENE_ERROR;
+                    if (alive && it.gunHash && hasGiveWeapon()) {
+                        giveRc = g_api->ped_give_weapon(g_api->context, it.h, it.gunHash, 300, 1);
+                        if (giveRc == KEROSENE_OK && hasAmmoSet()) {
+                            trackRc = g_api->ped_ammo_set(g_api->context, it.h, it.gunHash, kSeatGunTrialRounds,
+                                                          uint32_t(KEROSENE_AMMO_FINITE));
+                        } else if (giveRc == KEROSENE_OK) {
+                            trackRc = KEROSENE_UNSUPPORTED;
+                        }
+                    }
+                    if (trackRc != KEROSENE_OK) {
+                        // not given, dead/gone, or no temporary tracking: cannot judge, never condemn the gun
+                        postSeatGunResult(it.h, it.gunHash, SEAT_VERDICT_UNKNOWN, -1, giveRc, trackRc, itemEpoch);
+                        continue;
+                    }
+                    ArmItem chk;
+                    chk.h = it.h;
+                    chk.type = it.type;
+                    chk.kind = ARM_SEAT_CHECK;
+                    chk.gunHash = it.gunHash;
+                    chk.notBefore = steadyNowSeconds() + kSeatGunSettleS;
+                    chk.epoch = itemEpoch;
+                    if (!pushArmItem(chk))
+                        postSeatGunResult(it.h, it.gunHash, SEAT_VERDICT_UNKNOWN, -1, giveRc, trackRc, itemEpoch);
+                } else if (it.kind == ARM_SEAT_CHECK) {
+                    // 0.5.13 seat guns: the delayed in-hand check for one candidate. Only while the ped is still a
+                    // seated aircrew handle: after a rappel conversion (or a despawn) the seat state is gone and
+                    // the abandon item has removed the trial tracking, so a check that arrives late does nothing
+                    // and can never untrack the ped's new ground loadout.
+                    if (!isAircrewPed(it.h)) continue;
+                    int32_t readRc = -1;  // no read made
+                    int verdict = SEAT_VERDICT_UNKNOWN;
+                    bool retry = false;
+                    if (hasAmmoGet() && hasAmmoSet()) {
                         KeroPedInfoV1 pi{};
                         pi.size = sizeof pi;
-                        return g_api->ped_info(g_api->context, it.h, &pi) == KEROSENE_OK && pi.alive;
-                    };
-                    bool ok = false;
-                    uint32_t gotHash = 0;
-                    const bool finite = warAmmoOn();
-                    const int launcherAmmo = finite ? launcherBudget() : 20;
-                    if (!aliveNow()) {
-                        postAirLauncherResult(it.h, 0, false, 0, it.seq, itemEpoch);
-                    } else {
-                        if (finite && hasAmmoGet()) {
-                            for (int i = 0; i < int(sizeof(kAaLaunchers) / sizeof(kAaLaunchers[0])); ++i) {
-                                int32_t tracked = 0;
-                                if (g_api->ped_ammo_get(g_api->context, it.h, kAaLaunchers[i], &tracked) ==
-                                    KEROSENE_OK) {
-                                    ok = true;
-                                    gotHash = kAaLaunchers[i];
-                                    break;
-                                }
+                        if (g_api->ped_info(g_api->context, it.h, &pi) == KEROSENE_OK && pi.alive != 0) {
+                            int32_t tracked = 0;
+                            // the read only means something while the tracker still holds this candidate hash
+                            if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked) == KEROSENE_OK) {
+                                int32_t total = 0;
+                                readRc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
+                                if (readRc == KEROSENE_OK) verdict = SEAT_VERDICT_HELD;
+                                else if (readRc == KEROSENE_UNSUPPORTED)
+                                    verdict = SEAT_VERDICT_REFUSED;  // tracked, but another / no weapon is in hand
+                                else if (readRc == KEROSENE_BAD_ARG && !it.seatGunRetry)
+                                    retry = true;  // the game reports no held value yet: not evidence, read once more
                             }
                         }
-                        if (!ok && hasGiveWeapon()) {
-                            for (int i = 0; i < int(sizeof(kAaLaunchers) / sizeof(kAaLaunchers[0])); ++i) {
-                                const uint32_t hash = kAaLaunchers[i];
-                                if (weaponHashBlacklisted(hash)) continue;  // read-only use of the shared list
-                                const int32_t grc = g_api->ped_give_weapon(g_api->context, it.h, hash, launcherAmmo, 1);
-                                if (grc == KEROSENE_OK) {
-                                    gotHash = hash;
-                                    ok = !finite || applyFiniteAmmo(it.h, launcherAmmo, hash) == KEROSENE_OK;
-                                    break;
-                                }
-                            }
-                        }
-                        // 0.5.13 launcher-hold diagnostic: ped_give_weapon OK only proves the item is in the
-                        // inventory (tracked by hash), not that the ped holds it. Read the weapon in hand right
-                        // away so the arm verdict says which it was. The read is only meaningful while the
-                        // launcher is tracked (Finite Ammo on) and ped_ammo_get exists; otherwise heldRc stays
-                        // kHeldNotRead and the verdict is "in hand unknown", never "in hand".
-                        int32_t heldRc = KEROSENE_ERROR;
-                        int32_t trackedRounds = -1;
-                        if (ok && warAmmoOn() && hasAmmoGet()) {
-                            int32_t total = 0;
-                            heldRc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
-                            if (g_api->ped_ammo_get(g_api->context, it.h, gotHash, &trackedRounds) != KEROSENE_OK)
-                                trackedRounds = -1;
-                        } else if (ok) {
-                            heldRc = kHeldNotRead;  // give landed, no tracked read: in hand unknown
-                        }
-                        postAirLauncherResult(it.h, 0, ok, ok ? gotHash : 0, it.seq, itemEpoch, heldRc, trackedRounds);
                     }
-                } else if (it.kind == ARM_AIR_LAUNCHER_EQUIP) {
-                    // 0.5.13 aircraft launchers: put the already tracked launcher back in hand while seated. Ammo 0
-                    // is the same single-round re-equip as reequipTrackedGun and no ped_ammo_set runs here, so the
-                    // tracked launcher rounds are never refilled. In hand = tracker holds the hash AND weapon 0 is
-                    // the tracked weapon (same proof as ARM_LAUNCHER_EQUIP). 0.5.13 launcher-hold diagnostic: the
-                    // weapon-0 rc and the tracked rounds are reported with the verdict. Without a tracked read
-                    // (Finite Ammo off or no ped_ammo_get) a landed give posts ok with heldRc = kHeldNotRead: the
-                    // result branch reads that as "in hand unknown" (not confirmed, not a failed re-equip, flow
-                    // unchanged). OK here therefore means "give landed and, if read, in hand", never "in hand"
-                    // without a read.
-                    bool ok = false;
-                    int32_t heldRc = KEROSENE_ERROR;
-                    int32_t trackedRounds = -1;
-                    if (it.gunHash && hasGiveWeapon() && reequipTrackedGun(it.h, it.gunHash) == KEROSENE_OK) {
-                        if (!warAmmoOn() || !hasAmmoGet()) {
-                            ok = true;
-                            heldRc = kHeldNotRead;  // nothing read: in hand unknown
-                        } else {
-                            int32_t tracked = 0, total = 0;
-                            const int32_t trc = g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked);
-                            if (trc == KEROSENE_OK) trackedRounds = tracked;
-                            heldRc = g_api->ped_ammo_get(g_api->context, it.h, 0u, &total);
-                            ok = trc == KEROSENE_OK && heldRc == KEROSENE_OK;
-                        }
+                    if (retry) {
+                        ArmItem again = it;
+                        again.seatGunRetry = true;
+                        again.notBefore = steadyNowSeconds() + kSeatGunRetryS;
+                        if (pushArmItem(again)) continue;
                     }
-                    postAirLauncherResult(it.h, 1, ok, it.gunHash, it.seq, itemEpoch, heldRc, trackedRounds);
+                    // untrack the trial tracking before the verdict goes out (no inventory or game ammo change:
+                    // the gun keeps the rounds it was given and the passenger stays on normal game ammo)
+                    restoreGameAmmo(it.h);
+                    postSeatGunResult(it.h, it.gunHash, verdict, readRc, KEROSENE_OK, KEROSENE_OK, itemEpoch);
+                } else if (it.kind == ARM_SEAT_ABANDON) {
+                    // 0.5.13 seat guns: the passenger left the seat mid-trial (rappel conversion): drop the trial
+                    // tracking now, in queue order before his ground loadout item runs, and only while the
+                    // tracker still holds the candidate hash. No result: the seat state was cleared on rappel.
+                    if (!isAircrewPed(it.h) && handleValid(it.h) && it.gunHash && hasAmmoGet() && hasAmmoSet()) {
+                        int32_t tracked = 0;
+                        if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &tracked) == KEROSENE_OK)
+                            restoreGameAmmo(it.h);
+                    }
                 } else if (it.kind == ARM_RESTORE) {
                     // 0.5.13 review B4/M2: normal current-tier loadout after a launcher role ended. carryRounds is
                     // the restored round count (the saved pre-launcher rifle count, else the launcher rounds left,
@@ -6956,15 +6908,6 @@ bool airEnemyDist(const AircraftRun& a, int c, const KeroHandle& h, float& distO
         distOut = dist3(a.pos, o.pos);
         return true;
     }
-    // 0.5.13 aircraft launchers: an enemy aircraft's pilot is a valid launcher target too (not a Fighter).
-    for (const AircraftRun& o : g_aircraft) {
-        if (&o == &a || !o.exists) continue;
-        const KeroHandle p = aircraftPilot(o);
-        if (!handleValid(p) || !sameHandle(p, h)) continue;
-        if (!areEnemiesEx(a.faction, a.crewHoldout[c], o.faction, o.crewHoldout[0])) return false;
-        distOut = dist3(a.pos, o.pos);
-        return true;
-    }
     return false;
 }
 void airIssueCircle(AircraftRun& a) {
@@ -6985,8 +6928,9 @@ void airLandingTask(AircraftRun& a) {
 }
 
 bool airSetSeatCombat(KeroHandle ped, int on, int airIndex);  // 0.5.13 ABI 1.17 (defined before drainAircraft)
-// 0.5.13 aircraft launchers: clears one seat's launcher designation state (defined before drainAircraft).
-void resetAirLauncherSeat(AircraftRun& a, int c);
+// 0.5.13 seat guns: state/reset helpers defined after airSetSeatCombat (before drainAircraft).
+void resetSeatGun(AircraftRun& a, int c);
+void seatGunAbandon(AircraftRun& a, int c);
 void rappelAircraftPassengers(AircraftRun& a) {
     for (int i = 1; i < a.crewCount && i < kAirCrewCap; ++i) {
         if (!handleValid(a.crew[i])) continue;
@@ -6995,8 +6939,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         if (g_api->ped_info(g_api->context, a.crew[i], &info) != KEROSENE_OK || !info.alive) {
             // Dead/vanished passengers never become fighters; free their Kerosene slot here, because the
             // converted aircraft now skips crew despawn and would otherwise leak it.
-            airLauncherMark(a.crew[i], false);  // 0.5.13 aircraft launchers: no launcher-gunner mark on a dead seat
-            resetAirLauncherSeat(a, i);
+            resetSeatGun(a, i);
             airSeatMark(a.crew[i], false);  // 0.5.13 review 2: a dead seat passenger is unmarked too
             g_api->despawn(g_api->context, a.crew[i]);
             a.crew[i] = KEROSENE_HANDLE_NONE;
@@ -7005,11 +6948,12 @@ void rappelAircraftPassengers(AircraftRun& a) {
         if (g_api->ped_rappel(g_api->context, a.crew[i]) == KEROSENE_OK) ++g_airRappelled;
         // 0.5.13 ABI 1.17: a passenger leaving the aircraft becomes an ordinary fighter: vehicle combat is
         // turned off BEFORE his first ground order (LeaveVehicles stays at the game default for him again).
-        // 0.5.13 aircraft launchers: a launcher gunner who rappels is an ordinary ground Fighter too: clear his
-        // launcher designation / launcher-gunner mark and seat state FIRST, so the rail below (configureFighter
-        // then armOrQueue(f.h, f.type)) gives the normal tracked ground loadout, never the launcher seat path.
-        airLauncherMark(a.crew[i], false);
-        resetAirLauncherSeat(a, i);
+        // 0.5.13 seat guns: a seat gun candidate trial in flight is abandoned first (queued ahead of his ground
+        // loadout item, removing the temporary tracking only), then the seat state is cleared, so the rail
+        // below (configureFighter then armOrQueue(f.h, f.type)) gives the normal tracked ground loadout and the
+        // late check item can never touch it.
+        seatGunAbandon(a, i);
+        resetSeatGun(a, i);
         airSeatMark(a.crew[i], false);  // leaving the seat: normal capped, tracked Fighter again
         airSetSeatCombat(a.crew[i], 0, a.index);
         Fighter f{};
@@ -7043,15 +6987,12 @@ void despawnAircraft(AircraftRun& a, int* blipsOut, bool lost) {
     // Passengers handed to g_fighters were cleared in rappelAircraftPassengers. Every handle still here (the
     // pilot, plus dead or skipped passengers) is Kerosene-owned and must be freed even after conversion.
     for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
-        // 0.5.13 aircraft launchers: an aircraft lost / despawned clears every launcher designation and the
-        // launcher-gunner mark (a queued arm item then finds no seat and its result is dropped).
-        airLauncherMark(a.crew[i], false);
-        resetAirLauncherSeat(a, i);
+        // 0.5.13 seat guns: a despawned aircraft clears every seat state; a queued trial item then finds no
+        // seated handle (or a gone one) and its result is dropped.
+        resetSeatGun(a, i);
         airSeatMark(a.crew[i], false);
         if (handleValid(a.crew[i])) g_api->despawn(g_api->context, a.crew[i]);
     }
-    a.vehTarget = KeroHandle{};
-    a.vehTargetFaction = -1;
     if (handleValid(a.veh)) g_api->despawn(g_api->context, a.veh);
     if (lost) ++g_airLost;
 }
@@ -7110,234 +7051,151 @@ bool airSetSeatCombat(KeroHandle ped, int on, int airIndex) {
     }
     return false;
 }
-// ---- 0.5.13 aircraft launchers (UI side) --------------------------------------------------------
-// Rolled once per aircraft in drainAircraft (roll mode g_escAirLauncher: 0 Off, 1 50%, 2 every aircraft): ONE
-// passenger (not the pilot, the first valid crew[1..]) is the launcher gunner. State lives on the AircraftRun seat
-// (seatLauncher*) and the handle is marked with airLauncherMark so postAmmoResult never untracks his tracked
-// launcher rounds. Every way the designation ends (arm failed, dry, re-equip cap, rappel, despawn) clears both.
-void resetAirLauncherSeat(AircraftRun& a, int c) {
-    a.seatLauncher[c] = false;
-    a.seatLauncherHash[c] = 0;
-    a.seatLauncherSeq[c] = 0;
-    a.seatLauncherAt[c] = 0.0;
-    a.seatLauncherTries[c] = 0;
-    a.seatLauncherGives[c] = 0;
-    a.seatLauncherTotal[c] = 0;
-    a.seatLauncherCounted[c] = false;
-    a.seatLauncherLostLogged[c] = false;
-    a.seatLauncherInHandAt[c] = 0.0;
-    a.seatLauncherHoldUntil[c] = 0.0;
-    a.seatLauncherAfterAt[c] = 0.0;
-    a.seatLauncherCombatNextAt[c] = 0.0;
+// ---- 0.5.13 seat guns (UI side) ----------------------------------------------------------------
+// A seated aircraft passenger (never the pilot) first tries a stronger gun than the seat's normal weapon:
+// kSeatGunCandidates at the current tier (T2: the two rifles; T3/T4: the M350 LMG first, then the rifles), each
+// tried at most once per gunner, then the normal seat gun (today's T2-capped aircrew arm item) as the fallback.
+// Each candidate is given and temporarily tracked by the worker (ARM_SEAT_TRY), read after kSeatGunSettleS
+// (ARM_SEAT_CHECK) and untracked again; the verdict comes back as a SeatGunResult. A gun the seat clearly
+// refuses is remembered for the session in g_seatGunRefusedHashes (air seats only: the shared ground weapon
+// blacklist and give-failure counters are never touched). State lives on the AircraftRun seat (seatGun*).
+void resetSeatGun(AircraftRun& a, int c) {
+    if (c < 0 || c >= kAirCrewCap) return;
+    a.seatGunPhase[c] = SEAT_GUN_NONE;
+    a.seatGunHash[c] = 0;
+    a.seatGunAt[c] = 0.0;
 }
-// 0.5.13 air-launcher ordering: a launcher gunner gets vehicle combat (ped_vehicle_combat) only once the tracked
-// launcher is confirmed in hand, or when the launcher role ends and he gets the T2 seat gun, so the game's
-// drive-by/vehicle combat cannot take the launcher out of hand before it is even there. Logs once when enabled.
-// Firing from the seat stays unverified in game; a failure is logged once by airSetSeatCombat (ped_fight stays).
-void airLauncherEnableSeatCombat(AircraftRun& a, int c, const char* why) {
-    if (c <= 0 || c >= a.crewCount || c >= kAirCrewCap) return;
-    if (a.crewSeatCombat[c] || !handleValid(a.crew[c])) return;
-    // The maintenance pass calls this every tick: a refused call is tried again after 5 s, not every tick.
-    if (g_elapsed < a.seatLauncherCombatNextAt[c]) return;
-    a.crewSeatCombat[c] = airSetSeatCombat(a.crew[c], 1, a.index);
-    if (!a.crewSeatCombat[c]) a.seatLauncherCombatNextAt[c] = g_elapsed + 5.0;
-    if (a.crewSeatCombat[c]) logf(KEROSENE_LOG_INFO, "air %d: seat %d vehicle combat on (%s)", a.index, c, why);
-}
-// 0.5.13 air-launcher ordering: the hold limit ran out with the launcher still not confirmed. Vehicle combat is
-// turned on anyway so the gunner is never left without it; the launcher's held read is logged just before the
-// switch and again 1 s later (the before/after comparison that tests whether vehicle combat takes it out of hand).
-// The hold is spent whether or not the call succeeds (no per-tick retry; airSetSeatCombat owns the failure log).
-void airLauncherForceCombat(AircraftRun& a, int c) {
-    if (c <= 0 || c >= a.crewCount || c >= kAirCrewCap) return;
-    a.seatLauncherHoldUntil[c] = 0.0;
-    if (a.crewSeatCombat[c] || !handleValid(a.crew[c])) return;
-    int32_t heldRc = kHeldNotRead;
-    if (warAmmoOn() && hasAmmoGet()) {
-        int32_t total = 0;
-        heldRc = g_api->ped_ammo_get(g_api->context, a.crew[c], 0u, &total);
+// A passenger is leaving the seat (rappel conversion) while a candidate trial is in flight: queue the abandon
+// item and clear the seat state (the caller clears it). The abandon item runs ahead of the ground loadout item
+// queued right after it and removes the temporary tracking only while the tracker still holds the trial hash.
+void seatGunAbandon(AircraftRun& a, int c) {
+    if (c < 0 || c >= kAirCrewCap) return;
+    if (a.seatGunPhase[c] == SEAT_GUN_TRIAL && a.seatGunHash[c] && handleValid(a.crew[c])) {
+        ArmItem it;
+        it.h = a.crew[c];
+        it.type = a.type;
+        it.kind = ARM_SEAT_ABANDON;
+        it.gunHash = a.seatGunHash[c];
+        pushArmItem(it);
     }
-    a.crewSeatCombat[c] = airSetSeatCombat(a.crew[c], 1, a.index);
-    if (!a.crewSeatCombat[c]) return;
-    logf(KEROSENE_LOG_INFO,
-         "air %d: seat %d vehicle combat on (hold limit %.1f s reached, launcher not confirmed in hand); launcher held read rc %d just before",
-         a.index, c, kAirLauncherCombatHoldS, int(heldRc));
-    if (heldRc != kHeldNotRead) a.seatLauncherAfterAt[c] = g_elapsed + 1.0;
 }
-// 0.5.13 launcher-hold diagnostic: the tracked launcher was confirmed as the weapon in hand for this seat. The first
-// confirmation is what the war summary's "armed" counts (a landed give alone no longer counts); every confirmation
-// stamps the time so a later loss can log how long ago it was last in hand.
-void launcherConfirmedInHand(AircraftRun& a, int c) {
-    if (!a.seatLauncherCounted[c]) {
-        a.seatLauncherCounted[c] = true;
-        ++g_airLArmed;
-    }
-    a.seatLauncherInHandAt[c] = g_elapsed;
-    airLauncherEnableSeatCombat(a, c, "launcher confirmed in hand");
-}
-// Queue the worker arm item (ARM_AIR_LAUNCHER) for a designated seat; counts the attempt. Returns the item seq
-// (0 = not queued).
-unsigned queueAirLauncherArm(AircraftRun& a, int c) {
-    ArmItem it;
-    it.h = a.crew[c];
-    it.type = a.type;
-    it.kind = ARM_AIR_LAUNCHER;
-    ++a.seatLauncherTries[c];
-    a.seatLauncherAt[c] = g_elapsed;
-    a.seatLauncherSeq[c] = pushArmItem(it);
-    return a.seatLauncherSeq[c];
-}
-// Queue the bounded re-equip of the tracked launcher (ARM_AIR_LAUNCHER_EQUIP: ammo 0 give, no refill); counts
-// one re-equip attempt and one toward the per-gunner total cap.
-unsigned queueAirLauncherEquip(AircraftRun& a, int c) {
-    ArmItem it;
-    it.h = a.crew[c];
-    it.type = a.type;
-    it.kind = ARM_AIR_LAUNCHER_EQUIP;
-    it.gunHash = a.seatLauncherHash[c];
-    ++a.seatLauncherGives[c];
-    ++a.seatLauncherTotal[c];
-    a.seatLauncherAt[c] = g_elapsed;
-    a.seatLauncherSeq[c] = pushArmItem(it);
-    return a.seatLauncherSeq[c];
-}
-// 0.5.13 review H1: UI-side aliveness check before requeueing an arm or queueing the T2 seat gun.
-bool airGunnerAlive(const KeroHandle& h) {
+bool seatGunGunnerAlive(const KeroHandle& h) {
     if (!g_api || !handleValid(h)) return false;
     KeroPedInfoV1 pi{};
     pi.size = sizeof pi;
-    return g_api->ped_info(g_api->context, h, &pi) == KEROSENE_OK && pi.alive;
+    return g_api->ped_info(g_api->context, h, &pi) == KEROSENE_OK && pi.alive != 0;
 }
-// 0.5.13 review H1: the gunner is dead or gone. Just clear the designation (and launcher mark); never requeue an
-// arm and never queue the T2 seat gun for a dead handle. Not a fallback, so no fell-back/failed count.
-void dropAirLauncherSeat(AircraftRun& a, int c, const char* why) {
-    if (!a.seatLauncher[c]) return;
-    resetAirLauncherSeat(a, c);
-    if (handleValid(a.crew[c])) airLauncherMark(a.crew[c], false);
-    logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher designation cleared (%s; gunner dead or gone, no seat gun queued)",
-         a.index, c, why);
+bool seatGunRefusedHash(uint32_t hash) {
+    for (uint32_t x : g_seatGunRefusedHashes)
+        if (x == hash) return true;
+    return false;
 }
-// End the launcher designation and hand the passenger the normal T2 seat gun once (the existing aircrew arm item,
-// armItemTier caps it at T2). Clearing the launcher mark first lets that item's postAmmoResult untrack the
-// remaining launcher tracking, exactly like any other seated passenger. A dead/gone gunner only loses the
-// designation (review H1). Counters (review L1): failed once per designation that never got the launcher armed;
-// fell back once per designation ended with the T2 seat gun queued.
-void endAirLauncher(AircraftRun& a, int c, const char* why) {
-    if (!a.seatLauncher[c]) return;
-    if (!airGunnerAlive(a.crew[c])) {
-        dropAirLauncherSeat(a, c, why);
+// A trial needs ped_give_weapon (the candidate give), ped_ammo_get (the in-hand read) and ped_ammo_set (the
+// temporary FINITE-only tracking and its removal). An old host lacking any of them keeps the normal seat gun.
+bool seatGunTrialAvailable() {
+    return hasGiveWeapon() && hasAmmoGet() && hasAmmoSet();
+}
+// Escalation tier the seat gun is built on (the same base armItemTier uses before the T2 aircrew cap).
+int seatGunTier() { return std::max(0, fallbackGiveTier()); }
+int seatGunCandidateIndex(uint32_t hash) {
+    for (int i = 0; i < kSeatGunCandidateCount; ++i)
+        if (kSeatGunCandidates[i].hash == hash) return i;
+    return -1;
+}
+// Hand the passenger the normal seat gun once (today's aircrew arm item: armItemTier caps it at T2, so it is
+// the usual seat weapon and never a launcher) and end this seat's candidate walk.
+void seatGunQueueFallback(AircraftRun& a, int c, const char* why) {
+    a.seatGunPhase[c] = SEAT_GUN_DONE;
+    a.seatGunHash[c] = 0;
+    ++g_seatGunFallback;
+    if (a.crewConverted) return;
+    logf(KEROSENE_LOG_INFO, "air %d: seat %d seat gun: normal seat gun (%s)", a.index, c, why);
+    armOrQueue(a.crew[c], a.type, true);
+}
+// Queue the next candidate from candidate index fromIdx on (skipping guns the seat refused this session), or
+// the normal seat gun when none is left. fromIdx only moves forward, so each candidate is queued at most once
+// per gunner. A candidate that cannot be queued ends the walk with the normal seat gun.
+void seatGunNextCandidate(AircraftRun& a, int c, int fromIdx, const char* why) {
+    if (a.crewConverted) {
+        a.seatGunPhase[c] = SEAT_GUN_DONE;
+        a.seatGunHash[c] = 0;
         return;
     }
-    if (a.seatLauncherHash[c] == 0) ++g_airLFailed;
-    resetAirLauncherSeat(a, c);
-    airLauncherMark(a.crew[c], false);
-    ++g_airLFellBack;
-    logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher ended (%s); giving the T2 seat gun once", a.index, c, why);
-    // Fallback keeps the gunner fighting: if vehicle combat was held back while the launcher was not confirmed, it
-    // is turned on here for the normal seat gun (no-op when it was already on).
-    airLauncherEnableSeatCombat(a, c, "launcher role ended, T2 seat gun");
-    if (!a.crewConverted) queueArm(a.crew[c], a.type, false, 0, true);
+    const int tier = seatGunTier();
+    for (int i = std::max(0, fromIdx); i < kSeatGunCandidateCount; ++i) {
+        const SeatGunCandidate& cand = kSeatGunCandidates[i];
+        if (cand.minTier > tier) continue;
+        if (seatGunRefusedHash(cand.hash)) {
+            ++g_seatGunSkipped;
+            continue;
+        }
+        ArmItem it;
+        it.h = a.crew[c];
+        it.type = a.type;
+        it.kind = ARM_SEAT_TRY;
+        it.gunHash = cand.hash;
+        if (!pushArmItem(it)) break;
+        a.seatGunPhase[c] = SEAT_GUN_TRIAL;
+        a.seatGunHash[c] = cand.hash;
+        a.seatGunAt[c] = g_elapsed;
+        return;
+    }
+    seatGunQueueFallback(a, c, why);
 }
-// Apply worker verdicts (arm / re-equip) to the air runs. A result for an aircraft that is gone or a seat whose
-// designation ended is dropped: no handles are touched. 0.5.13 review M2: a late SUCCESS is still accepted for
-// the same designated seat/handle/epoch even when the queue seq moved on (the 4 s arm timeout includes queue
-// wait, so a retry can supersede an item that did land); failures and timeouts keep the seq check.
-void applyAirLauncherResults() {
-    std::vector<AirLauncherResult> results;
+// Start a passenger's seat gun at drain: the candidate walk when a trial can be verified, else the normal seat
+// gun directly (old host lacking the calls).
+void startSeatGun(AircraftRun& a, int c) {
+    if (!seatGunTrialAvailable()) {
+        a.seatGunPhase[c] = SEAT_GUN_DONE;
+        armOrQueue(a.crew[c], a.type, true);
+        return;
+    }
+    seatGunNextCandidate(a, c, 0, "no seat gun candidate at this tier");
+}
+// Apply the worker's in-hand verdicts for the seat gun trials. A verdict for a seat whose trial is no longer in
+// flight, another handle, another war or after a stop is dropped without touching any handle.
+void applySeatGunResults() {
+    std::vector<SeatGunResult> results;
     {
-        std::lock_guard<std::mutex> lock(g_airLauncherResultMutex);
-        if (g_airLauncherResults.empty()) return;
-        results.swap(g_airLauncherResults);
+        std::lock_guard<std::mutex> lock(g_seatGunResultMutex);
+        if (g_seatGunResults.empty()) return;
+        results.swap(g_seatGunResults);
     }
     const unsigned epoch = g_warEpoch.load();
-    for (const AirLauncherResult& r : results) {
+    for (const SeatGunResult& r : results) {
         if (r.epoch != epoch || g_cancelSpawn || !g_warActive) continue;
         for (AircraftRun& a : g_aircraft) {
             bool found = false;
             for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
-                if (!a.seatLauncher[c] || !sameHandle(a.crew[c], r.h)) continue;
-                if (!(r.ok && r.kind == 0) && a.seatLauncherSeq[c] != r.seq) continue;  // stale failure / re-equip
+                if (a.seatGunPhase[c] != SEAT_GUN_TRIAL || !sameHandle(a.crew[c], r.h)) continue;
+                if (a.seatGunHash[c] != r.hash) continue;
                 found = true;
-                if (r.kind == 0) {
-                    if (r.ok && r.hash) {
-                        if (a.seatLauncherHash[c] != 0) break;  // duplicate late success for an armed seat
-                        a.seatLauncherHash[c] = r.hash;
-                        a.seatLauncherSeq[c] = 0;
-                        a.seatLauncherGives[c] = 0;
-                        int32_t rounds = -1;
-                        if (warAmmoOn() && hasAmmoGet() &&
-                            g_api->ped_ammo_get(g_api->context, a.crew[c], r.hash, &rounds) != KEROSENE_OK)
-                            rounds = -1;
-                        char roundsText[24];
-                        if (rounds >= 0) std::snprintf(roundsText, sizeof roundsText, "%d rounds tracked", int(rounds));
-                        else std::snprintf(roundsText, sizeof roundsText, "ammo untracked");
-                        // 0.5.13 launcher-hold: the give only proves the item is in the inventory, tracked by hash.
-                        // In hand is the worker's weapon-0 read taken right after the give and is logged as one of
-                        // three things: "in hand" (read OK), "out of hand, held read rc R" (read made, not OK), or
-                        // "in hand unknown" when there was no tracked read (Finite Ammo off or ped_ammo_get
-                        // missing: nothing was read, so it is neither confirmed nor counted in the summary's
-                        // "armed"). Behaviour in the unknown mode is the same as before (orders go out).
-                        char handText[64];
-                        if (r.heldRc == kHeldNotRead) {
-                            // Unknown in hand: not counted as armed, but the gunner still gets his seat combat.
-                            airLauncherEnableSeatCombat(a, c, "launcher given, in hand unknown (untracked ammo or no read)");
-                            std::snprintf(handText, sizeof handText, "in hand unknown (untracked ammo or no read)");
-                        } else if (r.heldRc == KEROSENE_OK) {
-                            launcherConfirmedInHand(a, c);
-                            std::snprintf(handText, sizeof handText, "in hand");
-                        } else {
-                            std::snprintf(handText, sizeof handText, "out of hand, held read rc %d", int(r.heldRc));
-                        }
-                        logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher gunner armed (%08X, %s, %s)", a.index, c,
-                             r.hash, roundsText, handText);
-                    } else if (!airGunnerAlive(a.crew[c])) {
-                        dropAirLauncherSeat(a, c, "gunner gone before the arm finished");
-                    } else {
-                        a.seatLauncherSeq[c] = 0;
-                        if (a.seatLauncherTries[c] < kAirLauncherArmMax) {
-                            if (queueAirLauncherArm(a, c) == 0)
-                                endAirLauncher(a, c, "launcher arm could not be queued");
-                        } else {
-                            endAirLauncher(a, c, "launcher arm failed");
-                        }
+                const int cand = seatGunCandidateIndex(r.hash);
+                const char* name = cand >= 0 ? kSeatGunCandidates[cand].name : "?";
+                const char* heldText =
+                    r.verdict == SEAT_VERDICT_HELD ? "yes" : r.verdict == SEAT_VERDICT_REFUSED ? "no" : "unknown";
+                logf(KEROSENE_LOG_INFO,
+                     "air %d: seat %d seat gun %s (%08X): held %s (read rc %d, give rc %d, track rc %d)", a.index, c,
+                     name, unsigned(r.hash), heldText, int(r.readRc), int(r.giveRc), int(r.trackRc));
+                if (r.verdict == SEAT_VERDICT_HELD) {
+                    if (cand >= 0) ++g_seatGunHeld[cand];
+                    a.seatGunPhase[c] = SEAT_GUN_DONE;  // keep this gun; the worker already untracked it
+                    a.seatGunHash[c] = 0;
+                } else if (!seatGunGunnerAlive(a.crew[c])) {
+                    // dead/gone mid-trial: clear the seat, never queue a gun for a dead handle
+                    a.seatGunPhase[c] = SEAT_GUN_DONE;
+                    a.seatGunHash[c] = 0;
+                } else if (r.verdict == SEAT_VERDICT_REFUSED) {
+                    if (cand >= 0) {
+                        ++g_seatGunRefused[cand];
+                        if (!seatGunRefusedHash(r.hash)) g_seatGunRefusedHashes.push_back(r.hash);
                     }
+                    seatGunNextCandidate(a, c, cand + 1, "every candidate refused or unknown");
                 } else {
-                    const double sinceGive = g_elapsed - a.seatLauncherAt[c];  // queueing of the re-equip give -> verdict
-                    if (r.ok) {
-                        a.seatLauncherSeq[c] = 0;
-                        a.seatLauncherGives[c] = 0;
-                        if (r.heldRc == kHeldNotRead) {
-                            // No tracked read: the re-equip give landed but in hand is unknown. Not a failure,
-                            // not a confirmation; behaviour is the same as before (keep going). Seat combat is
-                            // made sure of here too (no-op when it is already on).
-                            airLauncherEnableSeatCombat(a, c, "launcher given, in hand unknown (untracked ammo or no read)");
-                            if (ammoWarnDue(AMMO_WARN_LAUNCHER))
-                                logf(KEROSENE_LOG_INFO,
-                                     "air %d: seat %d launcher re-equip give landed, in hand unknown (untracked ammo or no read)",
-                                     a.index, c);
-                        } else {
-                            if (ammoWarnDue(AMMO_WARN_LAUNCHER))
-                                logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher back in hand (%08X)", a.index, c,
-                                     r.hash);
-                            launcherConfirmedInHand(a, c);
-                        }
-                    } else if (!airGunnerAlive(a.crew[c])) {
-                        dropAirLauncherSeat(a, c, "gunner gone before the launcher came back");
-                    } else {
-                        a.seatLauncherSeq[c] = 0;
-                        // 0.5.13 launcher-hold diagnostic: one line per re-equip give (bounded by the 3-attempt cap,
-                        // at least kAirLauncherEquipGapS apart per seat): the give landed or failed, the tracked
-                        // rounds, what the weapon-0 read answered, and the seconds from the give to the verdict.
-                        // KEROSENE_OK would have been r.ok; KEROSENE_UNSUPPORTED = unarmed or another,
-                        // untracked weapon; KEROSENE_BAD_ARG = no held-weapon value; KEROSENE_ERROR = the give itself failed.
-                        logf(KEROSENE_LOG_INFO,
-                             "air %d: seat %d launcher re-equip %d/%d did not put it in hand (%d rounds tracked, held read rc %d, %.1f s after the give)",
-                             a.index, c, a.seatLauncherGives[c], kAirLauncherEquipMax, int(r.tracked), int(r.heldRc),
-                             sinceGive);
-                        if (a.seatLauncherGives[c] >= kAirLauncherEquipMax ||
-                            a.seatLauncherTotal[c] >= kAirLauncherEquipTotalMax) {
-                            endAirLauncher(a, c, "launcher could not be put back in hand");
-                        }
-                    }
+                    // inconclusive (give failed, no temporary tracking, no held value twice, tracker gone):
+                    // never condemns the gun and is never remembered
+                    ++g_seatGunUnknown;
+                    seatGunNextCandidate(a, c, cand + 1, "every candidate refused or unknown");
                 }
                 break;
             }
@@ -7345,6 +7203,7 @@ void applyAirLauncherResults() {
         }
     }
 }
+
 void drainAircraft() {
     std::vector<AirSpawnResult> spawned;
     {
@@ -7374,26 +7233,6 @@ void drainAircraft() {
         a.dist = r.spawnDist;
         a.pos = r.home;
         std::snprintf(a.model, sizeof a.model, "%s", r.model);
-        // 0.5.13 aircraft launchers: roll once per aircraft when its crew is created. One passenger (never the
-        // pilot; the first valid crew[1..]) may carry a launcher: Off / 50% of aircraft / every aircraft. Needs
-        // ped_give_weapon (the give + explicit-hash track); without it the passengers keep the normal seat gun.
-        // 0.5.13 review M1: Circle & shoot only. In Land & rappel the gunner turns into a ground Fighter within
-        // seconds and nothing can remove the launcher from his inventory, so there is no roll (and no roll log).
-        int launcherSeat = -1;
-        if (g_escAirLauncher != 0 && hasGiveWeapon() && g_escAirMode == 0) {
-            for (int i = 1; i < a.crewCount && i < kAirCrewCap; ++i)
-                if (handleValid(a.crew[i])) {
-                    launcherSeat = i;
-                    break;
-                }
-            if (launcherSeat > 0) {
-                ++g_airLRolled;
-                const bool hit = g_escAirLauncher >= 2 || (rnd() % 100u) < 50u;
-                logf(KEROSENE_LOG_INFO, "air %d: launcher roll %s (seat %d)", a.index, hit ? "yes" : "no", launcherSeat);
-                if (!hit) launcherSeat = -1;
-                else ++g_airLHit;
-            }
-        }
         for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
             if (!handleValid(a.crew[i])) continue;
             // 0.5.6 police truce: gang aircrew joining during a truce roll the holdout chance once here.
@@ -7405,32 +7244,11 @@ void drainAircraft() {
             // the game enables DoDrivebys + UseVehicle for them; firing from the seat is unverified in game.
             if (i >= 1) {
                 airSeatMark(a.crew[i], true);  // seated: uncapped ammo after every arm step (review 1)
-                if (i == launcherSeat) {
-                    // 0.5.13 air-launcher ordering: the launcher gunner's vehicle combat is held until the tracked
-                    // launcher is confirmed in hand (launcherConfirmedInHand) or the role ends and he gets the T2 seat
-                    // gun (endAirLauncher); the queue-failed fallback below enables it at once.
-                    logf(KEROSENE_LOG_INFO, "air %d: seat %d vehicle combat held until the launcher is in hand", a.index, i);
-                } else {
-                    a.crewSeatCombat[i] = airSetSeatCombat(a.crew[i], 1, a.index);
-                }
+                a.crewSeatCombat[i] = airSetSeatCombat(a.crew[i], 1, a.index);  // every passenger, right at drain
             }
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy(a.type));
-            if (i == launcherSeat) {
-                // 0.5.13 aircraft launchers: this passenger gets the explicitly tracked launcher INSTEAD of the
-                // T2 seat gun (never both: the two arm paths must not overwrite each other). If the arm item
-                // cannot even be queued he falls back to the normal seat gun right here.
-                a.seatLauncher[i] = true;
-                a.seatLauncherHoldUntil[i] = g_elapsed + kAirLauncherCombatHoldS;  // seat combat held at most this long
-                airLauncherMark(a.crew[i], true);
-                if (queueAirLauncherArm(a, i) == 0) {
-                    airLauncherMark(a.crew[i], false);
-                    resetAirLauncherSeat(a, i);
-                    airLauncherEnableSeatCombat(a, i, "launcher arm could not be queued, T2 seat gun");
-                    armOrQueue(a.crew[i], a.type, true);
-                }
-            } else {
-                armOrQueue(a.crew[i], a.type, true);  // 0.5.13 air combat: T2-capped seat weapon (no launcher/sniper)
-            }
+            if (i >= 1) startSeatGun(a, i);  // 0.5.13 seat guns: better gun if the seat takes it, else the normal one
+            else armOrQueue(a.crew[i], a.type, true);  // pilot unchanged: today's aircrew arm item
             // 0.5.13 air combat: initial passenger order times are staggered (was: every passenger every tick).
             a.crewOrderAt[i] = 0.25 * double(i);
         }
@@ -7456,8 +7274,8 @@ void drainAircraft() {
 }
 
 void updateAircraft(double dt) {
-    // 0.5.13 aircraft launchers: worker verdicts (arm / re-equip) for the launcher gunners, before the order pass.
-    applyAirLauncherResults();
+    // 0.5.13 seat guns: worker in-hand verdicts for the passenger seat gun trials, before the order pass.
+    applySeatGunResults();
     for (size_t i = 0; i < g_aircraft.size();) {
         AircraftRun& a = g_aircraft[i];
         a.stateTimer += dt;
@@ -7541,48 +7359,6 @@ void updateAircraft(double dt) {
             }
         } else {  // AIR_CIRCLE
             if (a.taskTimer >= kAirTaskSeconds) airIssueCircle(a);
-            // 0.5.13 aircraft launchers: once a second, refresh the hostile occupied-vehicle / enemy-aircraft
-            // target for an armed launcher gunner: collectVehicleTargets (Fighters in vehicles, addon car crews,
-            // low aircraft) plus every live enemy aircraft pilot at any altitude, nearest within kAirLauncherRange.
-            // areEnemiesEx keeps truces/holdouts, allies and civilians out; the player is never in these lists.
-            bool armedLauncherSeat = false;
-            int lc = -1;
-            for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c)
-                if (a.seatLauncher[c] && a.seatLauncherHash[c] && handleValid(a.crew[c])) {
-                    armedLauncherSeat = true;
-                    if (lc < 0) lc = c;
-                }
-            if (armedLauncherSeat && g_elapsed - a.vehScanAt >= kAirLauncherScanS) {
-                a.vehScanAt = g_elapsed;
-                a.vehTarget = KeroHandle{};
-                a.vehTargetFaction = -1;
-                a.vehTargetHoldout = false;
-                std::vector<VehicleTarget> targets;
-                collectVehicleTargets(targets);
-                for (const AircraftRun& o : g_aircraft) {
-                    if (&o == &a || !o.exists) continue;
-                    const KeroHandle p = aircraftPilot(o);
-                    if (!handleValid(p)) continue;
-                    bool dup = false;
-                    for (const VehicleTarget& t : targets)
-                        if (sameHandle(t.h, p)) {
-                            dup = true;
-                            break;
-                        }
-                    if (!dup) targets.push_back(VehicleTarget{p, o.faction, o.crewHoldout[0], o.pos});
-                }
-                float bestD = kAirLauncherRange;
-                for (const VehicleTarget& t : targets) {
-                    const float d = dist3(a.pos, t.pos);
-                    if (d > bestD) continue;
-                    if (!areEnemiesEx(a.faction, a.crewHoldout[lc], t.faction, t.holdout)) continue;
-                    bestD = d;
-                    a.vehTarget = t.h;
-                    a.vehTargetFaction = t.faction;
-                    a.vehTargetHoldout = t.holdout;
-                    a.vehTargetPos = t.pos;
-                }
-            }
             // 0.5.13 air combat: keep one target per passenger and re-order only when it is gone / no longer an
             // enemy, a clearly closer enemy exists (early swap, at least 1 s after the last order), or the
             // staggered kAirOrderRefreshS interval elapsed. Previously ped_fight ran for every passenger on every
@@ -7594,98 +7370,13 @@ void updateAircraft(double dt) {
                 KeroPedInfoV1 cpi{};
                 cpi.size = sizeof cpi;
                 if (g_api->ped_info(g_api->context, a.crew[c], &cpi) != KEROSENE_OK || !cpi.alive) continue;
-                // 0.5.13 aircraft launchers: launcher-gunner maintenance for this seat.
-                //  - arm pending: a queued arm item that never answered in kAirLauncherPendingS is counted as
-                //    lost and re-queued while tries remain (at most kAirLauncherArmMax arm attempts).
-                //  - armed: tracked rounds read once. 0 rounds = dry: end the designation and give the T2 seat
-                //    gun (rate-limited log). Otherwise the launcher must be the tracked weapon in hand: if not,
-                //    re-equip at most every kAirLauncherEquipGapS, max kAirLauncherEquipMax in a row and
-                //    kAirLauncherEquipTotalMax per designation (armor against the ground AA 12 s churn); once a
-                //    cap is hit end the designation and give the T2 seat gun. No launcher order while out of hand.
-                if (a.seatLauncher[c]) {
-                    // 0.5.13 air-launcher ordering: the held read 1 s after a hold-limit enable (once).
-                    if (a.seatLauncherAfterAt[c] > 0.0 && g_elapsed >= a.seatLauncherAfterAt[c]) {
-                        a.seatLauncherAfterAt[c] = 0.0;
-                        int32_t afterRc = kHeldNotRead;
-                        if (warAmmoOn() && hasAmmoGet()) {
-                            int32_t total = 0;
-                            afterRc = g_api->ped_ammo_get(g_api->context, a.crew[c], 0u, &total);
-                        }
-                        logf(KEROSENE_LOG_INFO,
-                             "air %d: seat %d launcher held read rc %d 1.0 s after the hold-limit vehicle combat on",
-                             a.index, c, int(afterRc));
-                    }
-                    // 0.5.13 air-launcher ordering: bound the hold. After the deadline vehicle combat is turned on
-                    // even though the launcher is not confirmed, so the gunner never sits without seat combat for
-                    // the whole arm/re-equip churn (one attempt, no per-tick retry).
-                    if (!a.crewSeatCombat[c] && a.seatLauncherHoldUntil[c] > 0.0 &&
-                        g_elapsed >= a.seatLauncherHoldUntil[c])
-                        airLauncherForceCombat(a, c);
-                    if (a.seatLauncherHash[c] == 0) {
-                        if (a.seatLauncherSeq[c] && g_elapsed - a.seatLauncherAt[c] >= kAirLauncherPendingS) {
-                            a.seatLauncherSeq[c] = 0;
-                            if (a.seatLauncherTries[c] < kAirLauncherArmMax) {
-                                if (queueAirLauncherArm(a, c) == 0)
-                                    endAirLauncher(a, c, "launcher arm could not be queued");
-                            } else {
-                                endAirLauncher(a, c, "launcher arm timed out");  // counts failed once (never armed)
-                                continue;
-                            }
-                        }
-                    } else {
-                        const bool trackedRead = warAmmoOn() && hasAmmoGet();
-                        int32_t tracked = -1;
-                        if (trackedRead &&
-                            g_api->ped_ammo_get(g_api->context, a.crew[c], a.seatLauncherHash[c], &tracked) !=
-                                KEROSENE_OK)
-                            tracked = -1;
-                        if (trackedRead && tracked == 0) {
-                            if (ammoWarnDue(AMMO_WARN_LAUNCHER))
-                                logf(KEROSENE_LOG_INFO, "air %d: seat %d launcher ran dry; giving the T2 seat gun once",
-                                     a.index, c);
-                            endAirLauncher(a, c, "launcher dry");
-                            continue;
-                        }
-                        // 0.5.13 launcher-hold: in hand is only confirmed from an actual weapon-0 read. Without one
-                        // (Finite Ammo off or no ped_ammo_get) nothing is read: in hand is unknown, so the seat is
-                        // neither counted in the summary's "armed" nor stamped (the order/fallback flow below is
-                        // unchanged in that mode: inHand stays true, no re-equip is queued, orders go out).
-                        bool inHand = true;
-                        bool heldRead = false;
-                        int32_t heldRc = kHeldNotRead;
-                        if (trackedRead) {
-                            int32_t total = 0;
-                            heldRc = g_api->ped_ammo_get(g_api->context, a.crew[c], 0u, &total);
-                            inHand = tracked >= 0 && heldRc == KEROSENE_OK;
-                            heldRead = true;
-                        }
-                        if (inHand) {
-                            if (heldRead) launcherConfirmedInHand(a, c);
-                            else airLauncherEnableSeatCombat(a, c, "in hand unknown (untracked ammo or no read)");
-                        } else {
-                            // 0.5.13 launcher-hold diagnostic: once per designation, the first maintenance pass that
-                            // finds a previously confirmed launcher gone, with how long ago it was last in hand.
-                            if (a.seatLauncherCounted[c] && !a.seatLauncherLostLogged[c]) {
-                                a.seatLauncherLostLogged[c] = true;
-                                logf(KEROSENE_LOG_INFO,
-                                     "air %d: seat %d launcher left the hand (last in hand %.1f s earlier; %d rounds tracked, held read rc %d)",
-                                     a.index, c, g_elapsed - a.seatLauncherInHandAt[c], int(tracked), int(heldRc));
-                            }
-                            if (a.seatLauncherSeq[c]) {
-                                if (g_elapsed - a.seatLauncherAt[c] < kAirLauncherPendingS)
-                                    continue;  // re-equip item still in flight: keep the current target/order
-                                a.seatLauncherSeq[c] = 0;  // never answered: the attempt stays spent
-                            }
-                            if (g_elapsed - a.seatLauncherAt[c] < kAirLauncherEquipGapS) continue;
-                            if (a.seatLauncherGives[c] >= kAirLauncherEquipMax ||
-                                a.seatLauncherTotal[c] >= kAirLauncherEquipTotalMax) {
-                                endAirLauncher(a, c, "launcher could not be put back in hand");
-                            } else if (queueAirLauncherEquip(a, c) == 0) {
-                                endAirLauncher(a, c, "launcher re-equip could not be queued");
-                            }
-                            continue;  // no launcher order while it is not in hand
-                        }
-                    }
+                // 0.5.13 seat guns: bounded fallback if a candidate trial never answers (its queue item was
+                // dropped for a stale epoch, or no check could be queued): after kSeatGunTimeoutS the passenger
+                // gets the normal seat gun once and any late verdict is dropped. No per-tick retry.
+                if (a.seatGunPhase[c] == SEAT_GUN_TRIAL && g_elapsed - a.seatGunAt[c] >= kSeatGunTimeoutS) {
+                    logf(KEROSENE_LOG_INFO, "air %d: seat %d seat gun trial %08X got no verdict in %.1f s", a.index, c,
+                         unsigned(a.seatGunHash[c]), kSeatGunTimeoutS);
+                    seatGunQueueFallback(a, c, "trial timed out");
                 }
                 const bool inCombat = (cpi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
                 float nearDist = 1e9f;
@@ -7698,27 +7389,11 @@ void updateAircraft(double dt) {
                         }
                     }
                 }
-                // 0.5.13 aircraft launchers: the armed launcher gunner prefers the cached hostile occupied
-                // vehicle / enemy aircraft over foot targets; nearest enemy ped stays the fallback. Whether a
-                // seated passenger actually fires a launcher (or homes it) from the seat is unverified in game.
-                bool vehOk = false;
-                if (a.seatLauncher[c] && a.seatLauncherHash[c] && handleValid(a.vehTarget) &&
-                    areEnemiesEx(a.faction, a.crewHoldout[c], a.vehTargetFaction, a.vehTargetHoldout)) {
-                    vehOk = true;
-                    near = a.vehTarget;
-                    nearDist = dist3(a.pos, a.vehTargetPos);
-                }
                 const double now = g_elapsed;
                 KeroHandle& cur = a.crewTarget[c];
                 float curDist = 1e9f;
                 bool curOk = false;
-                if (handleValid(cur)) {
-                    curOk = airEnemyDist(a, c, cur, curDist);
-                    if (!curOk && vehOk && sameHandle(cur, a.vehTarget)) {
-                        curOk = true;
-                        curDist = dist3(a.pos, a.vehTargetPos);
-                    }
-                }
+                if (handleValid(cur)) curOk = airEnemyDist(a, c, cur, curDist);
                 if (!curOk) { cur = KEROSENE_HANDLE_NONE; a.crewOrderAt[c] = 0.0; }
                 const bool sinceLastOk = now - a.crewLastOrderAt[c] >= kAirOrderRefreshS;
                 bool order = false;
@@ -7752,44 +7427,20 @@ void updateAircraft(double dt) {
             if (g_elapsed - a.airLogAt >= 10.0) {
                 a.airLogAt = g_elapsed;
                 int armed = 0, inCombat = 0;
-                int lSeat = -1;  // 0.5.13 aircraft launchers: the designated launcher gunner seat, if alive
                 for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
                     if (!handleValid(a.crew[c])) continue;
                     KeroPedInfoV1 pi{};
                     pi.size = sizeof pi;
                     if (g_api->ped_info(g_api->context, a.crew[c], &pi) != KEROSENE_OK) continue;
-                    if (a.seatLauncher[c] && pi.alive) lSeat = c;  // review L3: a dead seat never shows "launcher yes"
                     if (pi.flags & KEROSENE_PEDFLAG_ARMED) ++armed;
                     if (pi.flags & KEROSENE_PEDFLAG_IN_COMBAT) ++inCombat;
                 }
-                char launcherText[64] = "no";
-                if (lSeat > 0) {
-                    if (a.seatLauncherHash[lSeat] == 0) {
-                        std::snprintf(launcherText, sizeof launcherText, "pending");
-                    } else if (!(warAmmoOn() && hasAmmoGet())) {
-                        // 0.5.13 launcher-hold: no tracked read possible (untracked ammo / no ped_ammo_get):
-                        // the launcher was given, in hand is unknown - never shown as "yes".
-                        std::snprintf(launcherText, sizeof launcherText, "armed, in hand unknown");
-                    } else {
-                        int32_t lr = -1, lw = 0;
-                        if (g_api->ped_ammo_get(g_api->context, a.crew[lSeat], a.seatLauncherHash[lSeat], &lr) !=
-                            KEROSENE_OK)
-                            lr = -1;
-                        const int32_t lHeldRc = g_api->ped_ammo_get(g_api->context, a.crew[lSeat], 0u, &lw);
-                        if (lr >= 0 && lHeldRc == KEROSENE_OK)
-                            std::snprintf(launcherText, sizeof launcherText, "yes (%d rds)", int(lr));
-                        else if (lr >= 0)
-                            std::snprintf(launcherText, sizeof launcherText, "yes (%d rds, out of hand, held rc %d)",
-                                          int(lr), int(lHeldRc));
-                        else std::snprintf(launcherText, sizeof launcherText, "armed, not in hand");
-                    }
-                }
                 const KeroHandle t0 = a.crewCount > 1 ? a.crewTarget[1] : KeroHandle{};
                 logf(KEROSENE_LOG_INFO,
-                     "air %d combat: target %s, dist %.0f m, orders %d/%d failed (war %d/%d), crew armed %d, in combat %d, launcher %s, alt %.0f m",
+                     "air %d combat: target %s, dist %.0f m, orders %d/%d failed (war %d/%d), crew armed %d, in combat %d, alt %.0f m",
                      a.index, handleValid(t0) ? "yes" : "none", double(a.crewTargetDist[1]),
                      a.attackOrders, a.attackFailed, g_airAttackOrders, g_airAttackFailed, armed, inCombat,
-                     launcherText, double(a.altitude));
+                     double(a.altitude));
             }
         }
         ++i;
@@ -9932,8 +9583,8 @@ struct AaArmCtx {
 // anti-air and buster launcher paths, including the launcher resupply.
 int launcherBudget() { return std::max(3, ammoBudget() / 12); }
 
-// the anti-air / buster block and the 0.5.13 aircraft launcher gunner share kAaLaunchers (defined with
-// kBusterLauncherHash) and launcherBudget(); this forward declaration keeps both usable from the arm queue.
+// the anti-air / buster block uses kAaLaunchers (defined with kBusterLauncherHash) and launcherBudget();
+// this forward declaration keeps both usable from the arm queue.
 // 0.5.13 review M2: remember the tracked rounds of the gun a fighter holds BEFORE a launcher role replaces
 // Kerosene's one tracked gun. Never overwritten while he already holds a launcher role or the value is saved.
 bool isLauncherRoleHash(uint32_t h) {
@@ -10329,7 +9980,14 @@ void updateAntiAir() {
 constexpr float kAvRange = 70.f;
 // ground vehicles / low aircraft are preferred inside this range
 constexpr float kAvAirAltMax = 45.f;  // aircraft at or below this altitude count as low (landing, low circle)
-// VehicleTarget is defined before AircraftRun (0.5.13 aircraft launchers use collectVehicleTargets too).
+// A hostile occupied vehicle / low aircraft candidate for the ground anti-vehicle launcher roles (the ped handle
+// handed to ped_fight).
+struct VehicleTarget {
+    KeroHandle h{};   // the ped to hand to ped_fight (occupant)
+    int faction = -1;
+    bool holdout = false;
+    KeroVec3 pos{};
+};
 
 // Refresh the occupied-vehicle list once per retarget pass (every 3 s): Fighters riding in a vehicle (wanted
 // cops, truce cops, moving-war crews, any car crew that converted), the addon cars currently carrying a crew,
@@ -10650,8 +10308,8 @@ void startWar() {
         g_ammoJobResults.clear();  // stale worker outcomes from the last war
     }
     {
-        std::lock_guard<std::mutex> lock(g_airLauncherResultMutex);
-        g_airLauncherResults.clear();  // 0.5.13 aircraft launchers: stale arm / re-equip verdicts from the last war
+        std::lock_guard<std::mutex> lock(g_seatGunResultMutex);
+        g_seatGunResults.clear();  // 0.5.13 seat guns: stale trial verdicts from the last war
     }
     if (g_warFiniteAmmo && !hasAmmoSet())
         logLine(KEROSENE_LOG_WARNING,
@@ -10775,7 +10433,8 @@ void startWar() {
     g_huntWarTime = 0.0;
     g_huntAmbientCount = 0;
     g_airAttackOrders = g_airAttackFailed = 0;  // 0.5.13 air combat counters
-    g_airLRolled = g_airLHit = g_airLArmed = g_airLFellBack = g_airLFailed = 0;  // 0.5.13 aircraft launchers counters
+    g_seatGunUnknown = g_seatGunFallback = g_seatGunSkipped = 0;  // 0.5.13 seat guns: per war
+    for (int i = 0; i < kSeatGunCandidateCount; ++i) g_seatGunHeld[i] = g_seatGunRefused[i] = 0;
     g_airSeatCombatEnabled = g_airSeatCombatFailed = 0;
     g_airSeatCombatMissingLogged = g_airSeatCombatFailLogged = false;
     g_truceLastDeathAt = 0.0;
@@ -11069,8 +10728,13 @@ void stopWar(const char* reason) {
             if (g_api && g_api->ped_info(g_api->context, ar.crew[ac], &api) == KEROSENE_OK && api.alive) ++airSeatOn;
         }
     const int airSeatFail = g_airSeatCombatFailed;  // ABI 1.17 seat combat
-    const int airLRolled = g_airLRolled, airLHit = g_airLHit;  // 0.5.13 aircraft launchers summary
-    const int airLArmed = g_airLArmed, airLFellBack = g_airLFellBack, airLFailed = g_airLFailed;
+    int airSeatGunHeld[kSeatGunCandidateCount], airSeatGunRefused[kSeatGunCandidateCount];  // 0.5.13 seat guns summary
+    for (int i = 0; i < kSeatGunCandidateCount; ++i) {
+        airSeatGunHeld[i] = g_seatGunHeld[i];
+        airSeatGunRefused[i] = g_seatGunRefused[i];
+    }
+    const int airSeatGunUnknown = g_seatGunUnknown, airSeatGunFallback = g_seatGunFallback;
+    const int airSeatGunSkipped = g_seatGunSkipped;
     int trSent[5], trArrived[5], trUnloaded[5], trGaveUp[5], trFall[5];
     for (int i = 0; i < 5; ++i) {
         trSent[i] = g_trSent[i];
@@ -11138,8 +10802,8 @@ void stopWar(const char* reason) {
         g_ammoJobResults.clear();
     }
     {
-        std::lock_guard<std::mutex> lock(g_airLauncherResultMutex);
-        g_airLauncherResults.clear();  // 0.5.13 aircraft launchers: drop in-flight verdicts at war stop
+        std::lock_guard<std::mutex> lock(g_seatGunResultMutex);
+        g_seatGunResults.clear();  // 0.5.13 seat guns: drop in-flight trial verdicts at war stop
     }
     const int sidesReset = resetPlayerRelations();
     refreshStartLabel();
@@ -11233,20 +10897,19 @@ void stopWar(const char* reason) {
              g_huntSearches, g_huntStuckTotal, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches);
     logf(KEROSENE_LOG_INFO, "aircraft seat combat: %d passenger(s) with ped_vehicle_combat on at end, %d call(s) failed (firing from the seat unverified in game)",
          airSeatOn, airSeatFail);
-    // 0.5.13 review L1: accurate labels. rolled = aircraft a launcher roll ran for (50% mode included); hit =
-    // rolls that designated a launcher gunner; armed = designations where the tracked launcher was read as the
-    // weapon in hand at least once (never a landed give alone, and never an unread give: with untracked ammo or
-    // no ped_ammo_get in hand cannot be read, so armed stays 0 and the line says so); fell back = designations
-    // ended with the T2 seat gun queued (dry, re-equip caps, give failures); failed = designations that never got
-    // the launcher armed at all (bounded out or timed out).
-    if (g_warFiniteAmmo && hasAmmoGet())
-        logf(KEROSENE_LOG_INFO,
-             "aircraft launchers: rolled for %d aircraft (hit %d), armed %d (launcher confirmed in hand), fell back %d, failed to arm %d",
-             airLRolled, airLHit, airLArmed, airLFellBack, airLFailed);
-    else
-        logf(KEROSENE_LOG_INFO,
-             "aircraft launchers: rolled for %d aircraft (hit %d), armed %d (in hand not verified: untracked ammo or no ped_ammo_get, not a failure), fell back %d, failed to arm %d",
-             airLRolled, airLHit, airLArmed, airLFellBack, airLFailed);
+    // 0.5.13 seat guns: held = the delayed in-hand read confirmed the candidate gun in the seat; refused = the
+    // candidate was tracked but another/no weapon was in hand (remembered for the session, air seats only);
+    // unknown = inconclusive (never condemns a gun); normal seat gun = passengers that ended on the usual seat
+    // weapon; refused this session = candidates skipped from that session memory. Seat use of rifles/MGs is
+    // unverified in game.
+    if (!seatGunTrialAvailable())
+        logLine(KEROSENE_LOG_INFO,
+                "aircraft seat guns: not tried (this Kerosene lacks ped_give_weapon, ped_ammo_get or ped_ammo_set); passengers keep the normal seat gun");
+    logf(KEROSENE_LOG_INFO,
+         "aircraft seat guns: held %d (AdB M350 %d, Kozlov KZ-59 %d, Duke 556 %d), refused %d (AdB M350 %d, Kozlov KZ-59 %d, Duke 556 %d), unknown %d, normal seat gun %d, refused this session %d",
+         airSeatGunHeld[0] + airSeatGunHeld[1] + airSeatGunHeld[2], airSeatGunHeld[0], airSeatGunHeld[1],
+         airSeatGunHeld[2], airSeatGunRefused[0] + airSeatGunRefused[1] + airSeatGunRefused[2], airSeatGunRefused[0],
+         airSeatGunRefused[1], airSeatGunRefused[2], airSeatGunUnknown, airSeatGunFallback, airSeatGunSkipped);
     for (int i = 1; i < 5; ++i) {
         if (trSent[i] > 0 || trArrived[i] > 0 || trGaveUp[i] > 0 || trFall[i] > 0)
             logf(KEROSENE_LOG_INFO, "transport %s: sent %d, arrived %d, unloaded %d, gave up %d, fall deaths %d",
@@ -14928,7 +14591,6 @@ void KEROSENE_CALL onEscUpgrade(void*, int32_t value) { g_escUpgrade = value ? 1
 void KEROSENE_CALL onEscAircraft(void*, int32_t value) { g_escAircraft = value ? 1 : 0; }
 void KEROSENE_CALL onEscMaxAir(void*, int32_t value) { g_escMaxAir = clampInt(value, 1, 2); }
 void KEROSENE_CALL onEscAirMode(void*, int32_t value) { g_escAirMode = clampInt(value, 0, 1); }
-void KEROSENE_CALL onEscAirLauncher(void*, int32_t value) { g_escAirLauncher = clampInt(value, 0, 2); }
 void KEROSENE_CALL onPursue(void*, int32_t value) { g_pursue = value ? 1 : 0; }
 void KEROSENE_CALL onEngageRange(void*, int32_t value) { g_engageRange = clampInt(value, 20, 120); }
 void KEROSENE_CALL onPursuitMode(void*, int32_t value) { g_pursuitMode = clampInt(value, 0, 1); }
@@ -14969,8 +14631,6 @@ const char* const kCombatOptions[] = {"Assault", "Stand", "Cover"};
 const char* const kRoleOptions[] = {"Watching", "Join faction A", "Target"};
 const char* const kPursuitOptions[] = {"Squad", "Individual"};
 const char* const kAirModeOptions[] = {"Circle & shoot", "Land & rappel"};
-// 0.5.13 aircraft launchers: one rolled passenger carries a launcher (0 Off, 1 half the aircraft, 2 all).
-const char* const kAirLauncherOptions[] = {"Off", "50%", "Every aircraft"};
 const char* const kTrModeOptions[] = {"Auto", "Cars only", "Mixed"};
 // 0.5.5 finite ammo option lists (counts passed to add_list must match these sizes: 4 and 3).
 const char* const kAmmoBudgetOptions[] = {"60 rounds", "120 rounds", "240 rounds", "480 rounds"};
@@ -16941,15 +16601,10 @@ void buildMenus() {
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
             saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft behaviour",
                                      "Circle & shoot: orbit the fight and fire. Land & rappel: drop fighters off. "
+                                     "Passengers also try a stronger seat gun (T2 rifles, T3/T4 M350 then rifles) "
+                                     "before the normal seat gun; seat use of rifles/MGs is unverified in game. "
                                      "Firing from the seats needs a newer Kerosene and is unverified in game.",
                                      kAirModeOptions, 2, g_escAirMode, onEscAirMode, nullptr));
-            saveItem(g_api->add_list(ctx, g_escMenu, "Aircraft launchers",
-                                     "Circle & shoot only: one passenger may carry a rocket launcher (Off, 50% of aircraft "
-                                     "or every aircraft). He prefers enemy vehicles and aircraft, and gets the normal "
-                                     "seat gun when the launcher fails or runs dry; the launcher then stays in his "
-                                     "inventory. Whether a seated passenger fires a launcher from the seat is "
-                                     "unverified in game.",
-                                     kAirLauncherOptions, 3, g_escAirLauncher, onEscAirLauncher, nullptr));
         } else {
             g_api->add_info(ctx, g_escMenu, "Aircraft",
                             "Needs a newer Kerosene with the World API air extension.", missingWorldText, nullptr);
@@ -17302,7 +16957,6 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_escStartTier = clampInt(g_escStartTier, 0, std::min(2, g_escMaxTier));
     g_escMaxAir = clampInt(g_escMaxAir, 1, 2);
     g_escAirMode = clampInt(g_escAirMode, 0, 1);
-    g_escAirLauncher = clampInt(g_escAirLauncher, 0, 2);
     g_ambientRecruits = clampInt(g_ambientRecruits, 0, 24);
     g_allFactionsGender = clampInt(g_allFactionsGender, 0, 2);
     for (int i = 0; i < kMaxFactions; ++i) g_factionGender[i] = clampInt(g_factionGender[i], 0, 2);
@@ -17464,9 +17118,10 @@ void addonShutdown() {
         g_ammoJobResults.clear();
     }
     {
-        std::lock_guard<std::mutex> lock(g_airLauncherResultMutex);
-        g_airLauncherResults.clear();  // 0.5.13 aircraft launchers: drop in-flight verdicts on addon reset
+        std::lock_guard<std::mutex> lock(g_seatGunResultMutex);
+        g_seatGunResults.clear();  // 0.5.13 seat guns: drop in-flight trial verdicts on addon reset
     }
+    g_seatGunRefusedHashes.clear();  // 0.5.13 seat guns: the session refusal memory ends with the addon session
     g_warActive = false;
     g_warWantedBackup = false;
     g_backupNoPartnerLogged = false;
