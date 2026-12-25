@@ -1,4 +1,4 @@
-Stat Editor v0.3.0 - install guide
+Stat Editor v0.3.1 - install guide
 ===================================
 
 Stat Editor is a standalone Kerosene addon: one menu page that edits the
@@ -17,10 +17,10 @@ WHAT YOU NEED
 - Grand Theft Auto VI (PC) with Kerosene (https://kerosene.gg) installed.
   Kerosene 0.14.5-alpha or later is recommended; stock Kerosene
   0.12/0.13/0.14.2/0.14.5 and World-API fork builds also load this addon. Stat
-  Editor 0.3.0 is stats-only: it uses no World API features and does not need
+  Editor 0.3.1 is stats-only: it uses no World API features and does not need
   the fork.
 - ViceHook, as shipped with Kerosene.
-- The release zip: kerosene-statedit-v0.3.0.zip
+- The release zip: kerosene-statedit-v0.3.1.zip
 - Optional, for Body Shape / Takeover: the BodyShapeTakeover addon
   (kerosene-bodyshape-takeover-v0.1.0.zip).
 
@@ -41,6 +41,11 @@ FIRST USE
   right away (Health) or keep it applied while its Lock is on.
 - Lock Health / Lock Stamina / Lock Focus keep the chosen value in place: the
   addon re-applies it about every 0.45 s if the game drifts away from it.
+- A Focus Value at or above your character's full Focus meter (100 on a
+  character whose meter holds 20, for example) is clamped to the full meter:
+  the value and the saved value become the full meter, the meter is filled
+  once, and Lock Focus then leaves it at full instead of refilling it each
+  time it drains. A Focus Value below the full meter is held as before.
 - Load > Auto-apply Saved Values & Locks on Load re-applies your saved Values
   and arms your saved Locks once after a load. Switching it off leaves already
   armed Locks alone until the next load.
@@ -64,7 +69,7 @@ values.
 TROUBLESHOOTING
 ---------------
 - Check ViceHook.log in your GTA VI folder for lines starting with "statedit:".
-- "statedit: Stat Editor 0.3.0 ready (Kerosene ..., ABI 1.0, game ...)" means
+- "statedit: Stat Editor 0.3.1 ready (Kerosene ..., ABI 1.0, game ...)" means
   the addon loaded. A rejected-ABI line means Kerosene is older than addon
   ABI 1.0.
 - "statedit: <stat>: set X -> read back Y" is logged for every user change;

@@ -1,7 +1,7 @@
 // Stat Editor - a standalone Kerosene addon for manually editing the player's Health, Stamina and Focus, with a
 // Lock toggle per stat that keeps the chosen value in place.
 //
-// Scope (0.3.0, stats only): Stat Editor edits Health, Stamina and Focus. The Body Shape editor / exact NPC body
+// Scope (0.3.x, stats only): Stat Editor edits Health, Stamina and Focus. The Body Shape editor / exact NPC body
 // copy / Model Changer catalog picker and the Remembered Takeover page moved to the separate BodyShapeTakeover
 // addon (BodyShapeTakeover, addon id io.github.atatotata.bodyshape); this addon no
 // longer links to them and makes no World API calls. The page title ("Stat Editor") and every stat/lock/auto-apply
@@ -11,6 +11,13 @@
 // numeric editor (Kerosene's add_int / add_float stepper rows) and a Lock toggle. A value applies as soon as it
 // is changed and when its Lock is switched on. The tick re-checks the locks every ~0.45 s and re-applies the
 // chosen value if it drifted; it never touches the player when the player ped is missing or dead.
+//
+// Ped changes and clamped Focus (0.3.1): the player ped is followed through Kerosene's player spawned event
+// (ABI 1.3) and a poll of PLAYER_PED_ID. Only a real ped change (old ped gone or dead, different model, or a
+// new reference with no cell of the old one in common) resets the Focus learn cache; a reference the game
+// merely refreshed for the same ped is adopted without a reset or a log line. A Focus value at or above the
+// character's full meter is clamped to that meter (saved value and editor row included) and accepted there, and
+// the Focus lock leaves an at-full meter alone instead of refilling it on every drain.
 //
 // Saved values and locks (0.2.0): the values, the three Lock toggles and the "Auto-apply Saved Values & Locks
 // on Load" toggle are saved through Kerosene's own item_set_saved (values.ini in the addon folder). Kerosene
@@ -106,6 +113,7 @@ enum : uint64_t {
     N_EXISTS = 0xD1F0E9882BD42914ull,            // DOES_ENTITY_EXIST(p)
     N_IS_PED = 0xD225B15A307E896Eull,            // IS_ENTITY_A_PED(p)
     N_IS_DEAD = 0x18AFB44582A4E077ull,           // IS_ENTITY_DEAD(p)
+    N_ENTITY_MODEL = 0x6DEF2C9A2589560Cull,      // GET_ENTITY_MODEL(p) -> 64-bit model key
     N_ENTITY_HEALTH = 0x158C3F087DC97878ull,     // GET_ENTITY_HEALTH(p)
     N_ENTITY_MAX_HEALTH = 0x92E8F3C3EA28A89Full, // GET_ENTITY_MAX_HEALTH(p, FALSE)
     N_SET_HEALTH = 0x742054EA53D89812ull,        // SET_ENTITY_HEALTH(p, value, Entity{}, FALSE, FALSE)
@@ -183,6 +191,8 @@ bool isPed(const Entity& e) {
 // while it does not hold (loading screen, dead player, respawn).
 bool alive(const Entity& e) { return isPed(e) && !ncall<bool>(N_IS_DEAD, "IS_ENTITY_DEAD", e); }
 
+uint64_t modelOf(const Entity& p) { return ncall<uint64_t>(N_ENTITY_MODEL, "GET_ENTITY_MODEL", p); }
+
 // ---------------------------------------------------------------------------------------------------------------
 // settings and state
 // ---------------------------------------------------------------------------------------------------------------
@@ -216,13 +226,20 @@ bool g_pendingApply = false;
 // drops below this, so a target above full or a coarse charge never starts a re-apply loop.
 float g_focusHold = 0.f;
 bool g_focusHoldSet = false;  // the last apply ran with Focus enabled on this character
+// The last apply asked for the full meter or more (so it was clamped to the full meter, g_fullVal) and was
+// accepted there: the lock leaves the meter to the game instead of refilling it every time it drains.
+bool g_focusAtMax = false;
 // Full Focus meter as the game counts it, learned by charging until a charge adds nothing (core refillFocus
-// loop). Cached per ped for a while; reset when the player ped handle/entity changes.
-Entity g_fullPed{};
+// loop). Cached for the current ped for a while (g_seenPed); reset when the player ped really changes.
 double g_fullAt = -1e9;
 float g_fullVal = 0.f;
 bool g_focusBadgeNa = false;
+// The player ped reference as last accepted, and Kerosene's player spawned event (ABI 1.3) when the host has
+// it: the event's ped waits here until the next tick looks at it (the callback only records).
 Entity g_seenPed{};
+bool g_pedEventPending = false;
+Entity g_pedEventPed{};
+int32_t g_spawnSub = 0;
 
 Throttled g_logHealth, g_logStamina, g_logFocus;
 double g_initAt = 0, g_lastLock = 0;
@@ -285,7 +302,10 @@ float applyStamina(const Entity& p, float want, const char* what) {
 // refillFocus loop, bounded to 64 charges). 0 just resets. The full meter depends on the character's Focus
 // level: it is learned by charging until no change and cached (g_fullVal). The first full charge tells how much
 // one charge adds on this character; a target below that is approached with a scaled charge amount.
+// A target at or above the full meter cannot be reached: it is clamped to the full meter (the saved value and
+// the editor row follow) and accepted there (g_focusAtMax), so the lock does not re-apply on every drain.
 float applyFocus(const Entity& p, float want, const char* what) {
+    g_focusAtMax = false;
     if (!focusEnabled(p)) {
         g_focusHold = 0.f;
         g_focusHoldSet = false;
@@ -312,11 +332,22 @@ float applyFocus(const Entity& p, float want, const char* what) {
         ++charges;
     }
     const float full = was;
-    g_fullPed = p;
     g_fullAt = t;
     g_fullVal = full;
+    // Above the full meter: clamp the choice to the meter the game reports, keep the saved value and editor row
+    // in step with it (item_set_float only stores/saves, it does not call back), and treat the meter as at its
+    // full reading from the loop above.
+    if (full > 0.f && want > full + 0.01f) {
+        g_focusWant = full;
+        if (g_itFocusValue && g_api && KEROSENE_API_HAS(g_api, item_set_float))
+            g_api->item_set_float(g_ctx, g_itFocusValue, full);
+        klog(0, "statedit: focus value %.2f is above this character's full meter %.2f; clamped to the full meter",
+             want, full);
+        want = full;
+    }
     float readback = full;
-    if (want < full - 0.01f && full > 0.f && charges > 0) {
+    const bool atMax = full > 0.f && want >= full - 0.01f;
+    if (!atMax && full > 0.f && charges > 0) {
         focusReset(p);
         const float per = full / float(charges);  // what one full charge adds on this character
         for (int i = 0; i < 64; ++i) {
@@ -332,6 +363,7 @@ float applyFocus(const Entity& p, float want, const char* what) {
     }
     g_focusHold = readback;
     g_focusHoldSet = true;
+    g_focusAtMax = atMax;
     throttledLog(g_logFocus, t, fmt("statedit: %s %.2f -> read back %.2f (full %.2f)", what, want, readback, full));
     return readback;
 }
@@ -343,20 +375,54 @@ void applyHealthStaminaFocus(const Entity& p, const char* what) {
     applyFocus(p, g_focusWant, fmt("%s focus", what).c_str());
 }
 
-// Remember which ped is around; when the player ped handle/entity changes (load, switch back to the player,
-// respawn) the Focus learn cache and hold level belong to the old character and are dropped so the Focus
-// lock works from scratch on the new one.
-void trackPed(const Entity& p) {
+// Same ped, different 16-byte reference: the game refreshed one cell of the reference while the ped itself is
+// still alive (seen live in 0.3.0: the reference's second cell changed now and then during normal play and every
+// ~10 s near the end of a session, which the old full-reference compare took for a new character).
+bool sharesCell(const Entity& a, const Entity& b) {
+    return (a.a != 0 && a.a == b.a) || (a.b != 0 && a.b == b.b);
+}
+
+// True only when the player ped really changed (respawn, model change, character switch, ped swap, loading a
+// save): the old reference is no longer a live ped, or its body is a different model. A reference that differs
+// while the old ped is still alive and is either the same body or shares a cell with the new one is a refresh of
+// the same ped and keeps the learned Focus state. A missing player ped (loading screen) is not a change.
+bool pedReallyChanged(const Entity& old, const Entity& p) {
+    if (!p.valid()) return false;
+    if (!old.valid()) return true;
+    if (same(old, p)) return false;
+    if (!alive(old)) return true;
+    if (sharesCell(old, p)) return false;
+    return modelOf(old) != modelOf(p);
+}
+
+// Remember which ped is around; when the player ped really changes the Focus learn cache and hold level belong
+// to the old character and are dropped so the Focus lock works from scratch on the new one. A refreshed
+// reference is adopted silently (no log, no reset).
+void observePed(const Entity& p) {
+    if (!p.valid()) return;
     if (same(p, g_seenPed)) return;
-    if (g_seenPed.valid() || p.valid()) {
-        klog(0, "statedit: player ped changed; Focus learn cache reset");
+    const bool first = !g_seenPed.valid();
+    if (first || pedReallyChanged(g_seenPed, p)) {
+        if (!first) klog(0, "statedit: player ped changed; Focus learn cache reset");
+        g_focusHold = 0.f;
+        g_focusHoldSet = false;
+        g_focusAtMax = false;
+        g_fullAt = -1e9;
+        g_fullVal = 0.f;
     }
     g_seenPed = p;
-    g_focusHold = 0.f;
-    g_focusHoldSet = false;
-    g_fullPed = Entity{};
-    g_fullAt = -1e9;
-    g_fullVal = 0.f;
+}
+
+// KEROSENE_EVENT_PLAYER_SPAWNED (ABI 1.3): Kerosene's own watch of the game says the player ped changed (new
+// ped, model change, Jason / Lucia, alive again). Runs on the UI fiber: only record, the tick decides.
+void KEROSENE_CALL onPlayerSpawned(void*, const KeroEventV1* e) {
+    if (!e || e->type != KEROSENE_EVENT_PLAYER_SPAWNED) return;
+    g_pedEventPed = Entity{};
+    if (e->data && e->data_size >= sizeof(KeroPlayerEventV1)) {
+        const KeroPlayerEventV1* d = static_cast<const KeroPlayerEventV1*>(e->data);
+        g_pedEventPed = Entity{d->ped[0], d->ped[1]};
+    }
+    g_pedEventPending = true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -395,7 +461,7 @@ void readFocus(void*, char* out, uint32_t cap) {
         const Entity p = playerPed();
         if (!alive(p)) snprintf(g_rdFocus, sizeof g_rdFocus, "no player");
         else if (!focusEnabled(p)) snprintf(g_rdFocus, sizeof g_rdFocus, "off");
-        else if (same(p, g_fullPed) && t - g_fullAt < kFocusFullTtl && g_fullVal > 0.f)
+        else if (same(p, g_seenPed) && t - g_fullAt < kFocusFullTtl && g_fullVal > 0.f)
             snprintf(g_rdFocus, sizeof g_rdFocus, "%.1f / %.1f", focusAmountOf(p), g_fullVal);
         else snprintf(g_rdFocus, sizeof g_rdFocus, "%.1f", focusAmountOf(p));
     }
@@ -544,7 +610,15 @@ void onTick(void*, double) {
     if (!g_api) return;
     const double t = nowSec();
     const Entity p = playerPed();
-    trackPed(p);
+    if (g_pedEventPending) {
+        // Kerosene said the player ped changed: check the ped the event named (or the live one) with the same
+        // rules as the poll, so a refreshed reference reported as an event does not reset the learn cache either.
+        g_pedEventPending = false;
+        const Entity ep = g_pedEventPed.valid() ? g_pedEventPed : p;
+        g_pedEventPed = Entity{};
+        observePed(ep);
+    }
+    observePed(p);
     if (g_startupRestore) settleStartupRestore();
     flushThrottled(g_logHealth, t);
     flushThrottled(g_logStamina, t);
@@ -566,9 +640,14 @@ void onTick(void*, double) {
         if (std::fabs(staminaOf(p) - target) > kStaminaEps) applyStamina(p, target, "stamina lock: re-applied");
     }
     if (g_lockFocus && focusOn) {
-        // 0 holds the meter empty; any other value holds the level the last apply reached (applied once first).
+        // 0 holds the meter empty; a value at or above the full meter is accepted at full by the last apply and
+        // left alone after that (the meter's own drain is the game's); any other value holds the level the last
+        // apply reached (applied once first).
         const float cur = focusAmountOf(p);
-        const bool drift = g_focusWant <= 0.f ? cur > kFocusEps : (!g_focusHoldSet || cur < g_focusHold - kFocusEps);
+        bool drift;
+        if (g_focusWant <= 0.f) drift = cur > kFocusEps;
+        else if (g_focusAtMax) drift = false;
+        else drift = !g_focusHoldSet || cur < g_focusHold - kFocusEps;
         if (drift) applyFocus(p, g_focusWant, "focus lock: re-applied");
     }
 }
@@ -625,8 +704,9 @@ void buildMenu() {
                     "your Focus level and is shown once the addon has learned it.",
                     readFocus, nullptr);
     g_itFocusValue = g_api->add_float(c, g_page, "Focus Value",
-                                      "The Focus meter to set: 0 empties it; a value at or above the full meter fills it (the "
-                                      "meter is charged in steps, so the result can land a little above the choice - "
+                                      "The Focus meter to set: 0 empties it; a value at or above the full meter fills it and "
+                                      "is clamped to the full meter, which then replaces the value (the meter is charged in "
+                                      "steps, so a result below the full meter can land a little above the choice - "
                                       "ViceHook.log shows what the game read back). Marked N/A while Focus is off for this "
                                       "character. Applies as soon as you change it; Lock Focus holds it.",
                                       g_focusWant, 0.f, kFocusEditorMax, kFocusStep, "%.1f",
@@ -634,8 +714,10 @@ void buildMenu() {
     if (save && g_itFocusValue) g_api->item_set_saved(c, g_itFocusValue, 1);
     g_itLockFocus = g_api->add_toggle(c, g_page, "Lock Focus",
                                       "Holds Focus at Focus Value: re-applied about every half second when the meter drops below it. "
-                                      "Does nothing while Focus is off for this character or the player ped is missing or dead. "
-                                      "Saved with Auto-apply Saved Values & Locks on Load.",
+                                      "A Focus Value at or above the full meter is filled once and accepted at full: the lock does "
+                                      "not refill it again while the meter drains. Does nothing while Focus is off for this "
+                                      "character or the player ped is missing or dead. Saved with Auto-apply Saved Values & Locks "
+                                      "on Load.",
                                       0, [](void*, int32_t v) { onLockFocus(v); }, nullptr);
     if (save && g_itLockFocus) g_api->item_set_saved(c, g_itLockFocus, 1);
 
@@ -669,7 +751,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.statedit");
     snprintf(out->name, sizeof out->name, "Stat Editor");
-    snprintf(out->version, sizeof out->version, "0.3.0");
+    snprintf(out->version, sizeof out->version, "0.3.1");
     return KEROSENE_OK;
 }
 
@@ -698,25 +780,38 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     g_focusWant = kFocusInit;
     g_focusHold = 0.f;
     g_focusHoldSet = false;
-    g_fullPed = Entity{};
+    g_focusAtMax = false;
     g_fullAt = -1e9;
     g_fullVal = 0.f;
     g_focusBadgeNa = false;
     g_seenPed = Entity{};
+    g_pedEventPending = false;
+    g_pedEventPed = Entity{};
+    g_spawnSub = 0;
     g_logHealth = Throttled{};
     g_logStamina = Throttled{};
     g_logFocus = Throttled{};
     g_rdHealth[0] = g_rdStamina[0] = g_rdFocus[0] = '\0';
     g_rdHealthNext = g_rdStaminaNext = g_rdFocusNext = 0;
     buildMenu();
+    // Kerosene's own player ped change signal when the host has it (ABI 1.3); the tick still polls the ped, so an
+    // older host without the event works the same way, just without the host's head start.
+    if (KEROSENE_API_HAS(api, subscribe))
+        g_spawnSub = api->subscribe(g_ctx, KEROSENE_EVENT_PLAYER_SPAWNED, onPlayerSpawned, nullptr);
+    klog(0, "%s", g_spawnSub > 0 ? "statedit: player ped changes: Kerosene player spawned event subscribed"
+                                 : "statedit: player ped changes: watching the player ped directly (no player spawned event)");
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "statedit: Stat Editor %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.3.0",
+    klog(0, "statedit: Stat Editor %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.3.1",
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
 
 extern "C" KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown(void) {
     // Nothing to undo: the stats are the player's own game state, the Locks are off and the tick stops with us.
+    if (g_api && g_spawnSub > 0 && KEROSENE_API_HAS(g_api, unsubscribe)) g_api->unsubscribe(g_ctx, g_spawnSub);
+    g_spawnSub = 0;
+    g_pedEventPending = false;
+    g_pedEventPed = Entity{};
     g_api = nullptr;
     g_ctx = nullptr;
     g_lockHealth = g_lockStamina = g_lockFocus = false;

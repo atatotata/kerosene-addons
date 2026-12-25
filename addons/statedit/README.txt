@@ -1,9 +1,9 @@
-Stat Editor v0.3.0
+Stat Editor v0.3.1
 ==================
 
 A standalone Kerosene addon that edits the player's Health, Stamina and Focus
 by hand, with saved values and Lock toggles that can re-apply automatically
-after a load. That is all it does: Stat Editor 0.3.0 is stats-only.
+after a load. That is all it does: Stat Editor 0.3.1 is stats-only.
 
 Body Shape and Remembered Takeover moved to a separate addon. As of 0.3.0 the
 Body Shape editor (non-story Model Changer models), exact NPC body copy, the
@@ -22,7 +22,7 @@ ViceHook.log).
 
 Requirements
 ------------
-- Kerosene 0.14.5-alpha or later recommended. Stat Editor 0.3.0 is stats-only
+- Kerosene 0.14.5-alpha or later recommended. Stat Editor 0.3.1 is stats-only
   and loads on stock Kerosene 0.12/0.13/0.14.2/0.14.5 and on World-API fork
   builds. No World API features are used and the World-API fork is not
   required.
@@ -78,6 +78,16 @@ Saved Values & Locks on Load" re-applies the saved Values and arms the saved
 Locks once after a load; switching it off leaves already armed Locks alone
 until the next load.
 
+Focus and the full meter: the full Focus meter depends on your character's
+Focus level and is learned on the first apply. A Focus Value at or above it
+(for example 100 when the meter holds 20) is clamped to the full meter: the
+value shown and saved becomes the full meter, it is filled once, and Lock
+Focus accepts it at full instead of refilling it while the meter drains. A
+Focus Value below the full meter is held at the level reached, as before.
+The Focus learn cache is reset only when the player ped really changes
+(respawn, model change, character switch, ped swap, a load), not when the
+game merely hands back a refreshed ped reference.
+
 Performance
 -----------
 The addon only reads the Health / Stamina / Focus values for the row readouts
@@ -88,7 +98,7 @@ BodyShapeTakeover, with its own UI-activity gating).
 Troubleshooting
 ---------------
 Check ViceHook.log in your GTA VI folder for lines starting with "statedit:".
-- "statedit: Stat Editor 0.3.0 ready (Kerosene ..., ABI 1.0, game ...)" means
+- "statedit: Stat Editor 0.3.1 ready (Kerosene ..., ABI 1.0, game ...)" means
   the addon loaded. If instead you see a rejected-ABI line, your Kerosene is
   older than addon ABI 1.0.
 - "statedit: <stat>: set X -> read back Y" is logged for every user change;
@@ -97,6 +107,11 @@ Check ViceHook.log in your GTA VI folder for lines starting with "statedit:".
   the saved auto-apply setting is settled.
 - "statedit: native <name> faulted: off for this session" means a game native
   threw; the addon switches that one native off for the session.
+- "statedit: focus value X is above this character's full meter Y; clamped to
+  the full meter" means the Focus Value you picked was higher than this
+  character's meter can hold, so the saved value was set to the full meter.
+- "statedit: player ped changed; Focus learn cache reset" is logged only on a
+  real ped change (respawn, model change, character switch, ped swap, load).
 
 Licence
 -------
