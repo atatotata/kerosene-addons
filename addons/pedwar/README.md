@@ -1164,18 +1164,21 @@ combat and launchers as described below (and whether those actually fire from a 
 At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
 crew against the ped cap. A crew is a pilot and two gunners spawned 150-250 m out at 70 m altitude in the
 faction's sector. **Circle & shoot** orbits the nearest enemy centroid at 50 m radius and 40 m altitude,
-re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** lands
-near the faction anchor, rappels each passenger below 40 m (or after 15 s) and turns them into ordinary
-fighters, then flies off. A leaving helicopter is sent `air_task` GOTO a point at least 550 m from the zone
-centre and 450 m from the player (refreshed every 10 s), and is removed once it is 350 m from the player (or
-after a 40 s hard timeout even if the GOTO fails); in **Circle & shoot** it also leaves after a 4 s grace once
-every passenger seat is a successful read dead or gone (never from one failed read or while a seat gun trial is
-still in flight). A leaving helicopter no longer takes a Max aircraft slot, so up to **Max aircraft** new ones can
-arrive while it flies out (no more than Max aircraft + 2 in total, leaving ones included); it still counts
-against the 12-vehicle limit, its living pilot still counts against the ped cap and crew counts, and a normal leave is counted as
-neither lost nor downed (shot down or a dead pilot is handled as before; anti-air drops it by the existing range
-rules once it leaves the anti-air range). An aircraft whose pilot dies, or that sits below 2 m for 10 s while not
-landing or leaving, is removed. Stop paths despawn aircraft along with cars.
+re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** goes
+`air_task` GOTO to the faction anchor at 40 m, lands once within 30 m, and rappels each passenger only below
+15 m and within 25 m of the anchor; it holds at the anchor for up to 15 s until every passenger is dead, gone
+or out of the aircraft within 2.5 m, and if the approach or descent times out (about 60 s in all) it drops
+nobody and falls back once to **Circle & shoot** with the gunners aboard. Once its passengers have become
+fighters, or in **Circle & shoot** once no living passenger seat is left for 4 s (every seat read dead or gone,
+never from one failed read or while a seat gun trial is in flight), the helicopter leaves: GOTO 550 m from the
+zone centre and at least 450 m from the player in the direction from the player to the aircraft as it was when
+leaving began, refreshed every 10 s, removed once it is 350 m from the player or after a 40 s hard timeout
+(logged as `leaving` and `left`, with reason, distance and altitude) unless it is shot down or its pilot dies.
+A leaving helicopter takes no Max aircraft slot (so new waves can arrive; at most Max aircraft + 2 in total),
+still counts as a world vehicle, keeps its living pilot in the ped cap and crew counts, is counted as neither
+lost nor downed on a normal removal, and leaves the anti-air range by the existing rules. An aircraft whose
+pilot dies, or that sits below 2 m for 10 s while not landing or leaving, is removed. Stop paths despawn
+aircraft along with cars.
 
 ## Finite ammo
 
