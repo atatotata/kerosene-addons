@@ -2016,7 +2016,10 @@ int32_t applyFiniteAmmo(KeroHandle ped, int total, uint32_t weapon = 0) {
         return KEROSENE_ERROR;
     }
     if (total < 0) total = 0;
-    const uint32_t flags = ammoSetFlags();
+    // 0.5.13 review B2: STRIP_WHEN_EMPTY only on a set with rounds to spend. A set at 0 (carry / restore at 0, a
+    // dry-gun re-track) is FINITE only, so the gun stays the dry tracked gun in hand and When Empty takes over
+    // (a 0-round STRIP set would be spent at once on a host with the strip-at-0 fix and strip the new gun).
+    const uint32_t flags = total > 0 ? ammoSetFlags() : uint32_t(KEROSENE_AMMO_FINITE);
     const char* flagName = (flags & KEROSENE_AMMO_STRIP_WHEN_EMPTY) ? "FINITE|STRIP" : "FINITE";
     const int32_t rc = g_api->ped_ammo_set(g_api->context, ped, weapon, total, flags);
     if (rc == KEROSENE_UNSUPPORTED) {
@@ -2440,12 +2443,14 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
         return applyFiniteAmmo(ped, carry >= 0 ? carry : ammo);  // no hash to name: weapon 0 (in hand) as before
     }
     if (!any) {
-        // 0.5.13 review F5: the Heavy collection (armSetForTier 2, tiers 3+) can include a launcher, so when the caller
-        // says allowLaunchers false (a repair / restore / resupply of a known ordinary-gun fighter) the last-resort
-        // set is Basic (ped_arm_set 0: a pump shotgun and a pistol, no launcher) instead of Heavy. The tiers that
-        // already use Basic or Gunslinger are unchanged, and the caller's usual verify / melee fallback still follows.
+        // 0.5.13 review F5/follow-up: the Heavy collection (armSetForTier 2, tiers 3+) can include a launcher, so
+        // when the weapon draw would not pick one (launcherOk = allowLaunchers && carryRounds < 0 is false: caller
+        // said allowLaunchers false, or a carried count is being kept) the last-resort set is Basic (ped_arm_set 0:
+        // a pump shotgun and a pistol, no launcher) instead of Heavy. Basic/Gunslinger tiers are unchanged, and the
+        // caller's usual verify / melee fallback still follows.
         const int fallbackSet = armSetForTier(tier);
-        g_api->ped_arm_set(g_api->context, ped, (fallbackSet == 2 && !allowLaunchers) ? 0 : fallbackSet);
+        g_api->ped_arm_set(g_api->context, ped,
+                           (fallbackSet == 2 && !(allowLaunchers && carryRounds < 0)) ? 0 : fallbackSet);
         if (finite) return applyFiniteAmmo(ped, carry >= 0 ? carry : ammoBudget());  // arm_set: cap weapon in hand
     }
     return KEROSENE_OK;
@@ -2546,9 +2551,6 @@ int32_t removeWeaponWaitFor(KeroHandle ped, uint32_t weaponHash) {
     if (!hasRemoveWeaponWait()) return KEROSENE_UNSUPPORTED;
     return g_api->ped_remove_weapon_wait(g_api->context, ped, weaponHash);
 }
-// 0.5.13 review F2: bounded ped_info re-reads after the old-gun removal wait (a transient read failure must not drop
-// the upgrade and leave a living fighter gunless).
-const int kPostRemovalInfoTries = 3;
 
 // 0.5.13 (A): tier of the give loadout the fallback hands out. Escalation on: the war's current tier at the
 // moment the worker processes the item (g_escTier; so a repair never drops a fighter below its tier and an
@@ -2680,7 +2682,9 @@ int ensureWorkerWeapon(KeroHandle ped, int type, int32_t ammoRc, const char* why
         return resolveUnconfirmed(ped, type, why, gunHash, countSeen, gunHashOut);
     }
     if (deferAllowed && deferWeaponRecheck(ped, type, false, gunHash, epoch, upgrade)) return WPN_RECHECK;
-    return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, -1);
+    // 0.5.13 review follow-up: the fallback repair of a fighter whose last known gun is an ordinary T4 gun draws no
+    // launcher (unknown hash 0 keeps the full mix).
+    return noWeaponFallback(ped, type, why, true, countSeen, gunHashOut, -1, !isOrdinaryT4Gun(gunHash));
 }
 
 // Worker fiber: the engine loadout (ped_arm_set index), the finite cap when the war runs finite, then verify.
@@ -3819,7 +3823,9 @@ void armJob(void* user) {
                     // 0.5.13 review B4/M2: normal current-tier loadout after a launcher role ended. carryRounds is
                     // the restored round count (the saved pre-launcher rifle count, else the launcher rounds left,
                     // else the launcher budget): the new primary is tracked with min(budget, carry); carry 0 is
-                    // tracked at 0 rounds and left to When Empty. -1 = no carry known (non-finite mode).
+                    // tracked at 0 rounds with FINITE only (no STRIP, review B2: the dry new gun stays in hand and
+                    // When Empty owns him, also on a host that strips a 0-round STRIP set at once). -1 = no carry.
+                    // carry 0 reaches giveWeaponsFor / applyFiniteAmmo, or the ped_arm_set fallback set at 0.
                     int32_t rc = KEROSENE_OK;
                     int w = WPN_UNKNOWN;
                     bool gaveRan = false;
@@ -3979,38 +3985,69 @@ void armJob(void* user) {
                             // The removal waits on the game (seconds at worst). Check again before any give: gives to
                             // a dead ped or after the war stopped would fail and count towards the session weapon
                             // blacklist. The rounds are read again too, so a failed give cannot refund shots.
-                            // 0.5.13 review F2: a single transient ped_info failure here (after the old gun is already
-                            // removed) must not drop the upgrade and leave a living fighter without his gun. Re-read a
-                            // small bounded number of times. Only a stopped/cancelled war, a stale epoch or a ped known
-                            // dead (a successful read with alive != 1) gives nothing; a ped whose reads all failed while
-                            // the war is still current carries on (the give below, or its old-gun re-give / carry-over
-                            // repair, then leaves him armed).
-                            bool knownDead = false;
+                            // 0.5.13 review F2/follow-up 5: one ped_info read; KEROSENE_BAD_HANDLE means the ped is
+                            // gone and a successful read with alive != 1 means dead: both drop at once. Any other
+                            // failure is not a death verdict, so with the war still current the upgrade carries on
+                            // (the give below, or its old-gun re-give / dry handling, then leaves him armed).
+                            bool goneOrDead = false;
                             if (g_live && itemEpoch == g_warEpoch.load() && !g_cancelSpawn && g_warActive) {
-                                for (int attempt = 0; attempt < kPostRemovalInfoTries; ++attempt) {
-                                    KeroPedInfoV1 nowInfo{};
-                                    nowInfo.size = sizeof nowInfo;
-                                    if (g_api->ped_info(g_api->context, it.h, &nowInfo) != KEROSENE_OK) continue;
-                                    if (nowInfo.alive == 1) break;
-                                    knownDead = true;
-                                    break;
-                                }
+                                KeroPedInfoV1 nowInfo{};
+                                nowInfo.size = sizeof nowInfo;
+                                const int32_t infoRc = g_api->ped_info(g_api->context, it.h, &nowInfo);
+                                if (infoRc == KEROSENE_BAD_HANDLE || (infoRc == KEROSENE_OK && nowInfo.alive != 1))
+                                    goneOrDead = true;
                             }
-                            if (!g_live || itemEpoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive || knownDead) {
+                            if (!g_live || itemEpoch != g_warEpoch.load() || g_cancelSpawn || !g_warActive || goneOrDead) {
                                 dropUpgrade();
                                 continue;
                             }
                             int32_t left = 0;
                             if (g_api->ped_ammo_get(g_api->context, it.h, it.gunHash, &left) == KEROSENE_OK)
                                 oldRounds = std::min(oldRounds, left);
-                            // 0.5.13 review F3: 0 rounds left is dry. Never carry 0 into the new-tier give / old-gun
-                            // re-give: a set of 0 with STRIP_WHEN_EMPTY is spent at once on the host strip-at-0 fix
-                            // (the new gun would be stripped right away) and was never stripped on older hosts (a dry
-                            // gun the addon must not report as a landed upgrade). Drop it like the dry check above and
-                            // let When Empty / the repair pass own him.
+                            // 0.5.13 review B1: 0 rounds left after the wait (old gun removed, or removal not
+                            // confirmed) is dry. Never drop him without a usable gun and never leave a 0-round
+                            // STRIP entry: untrack first (this also neutralises a strip job already queued for the
+                            // old gun: the job only runs while the entry is still a spent one for that hash), track
+                            // the old hash at 0 with FINITE only so When Empty owns him, then give the old gun back
+                            // equipped as that dry tracked gun. If the re-give fails, untrack it again (never track a
+                            // gun he lacks) and use the existing melee bat fallback.
                             if (oldRounds <= 0) {
-                                postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_UNKNOWN, 0, 3, itemEpoch, false, 0, false,
-                                               it.seq);
+                                restoreGameAmmo(it.h);
+                                const int32_t dryRc = applyFiniteAmmo(it.h, 0, it.gunHash);
+                                const int32_t eqRc = reequipTrackedGun(it.h, it.gunHash);
+                                if (dryRc == KEROSENE_OK && eqRc == KEROSENE_OK) {
+                                    // The equip may land late: a weapon-0 read that is not OK yet changes nothing
+                                    // (do not untrack). Once the old gun is in hand, ped_ammo_get(0) reads the
+                                    // tracked dry gun and When Empty takes over.
+                                    int32_t dryInHand = 0;
+                                    const bool inHandNow =
+                                        hasAmmoGet() &&
+                                        g_api->ped_ammo_get(g_api->context, it.h, 0u, &dryInHand) == KEROSENE_OK;
+                                    logf(KEROSENE_LOG_INFO,
+                                         "escalation upgrade: type %d old gun %08X dry (0 round(s) left) after %s; "
+                                         "old gun re-given, tracked at 0 (FINITE only), When Empty owns him%s",
+                                         it.type, unsigned(it.gunHash),
+                                         oldRemoved ? "the confirmed removal" : "an unconfirmed removal",
+                                         inHandNow ? " (confirmed in hand)" : " (equip not yet readable)");
+                                    postAmmoResult(it.h, ARM_ARM, KEROSENE_OK, WPN_ARMED, it.gunHash, 1, itemEpoch,
+                                                   false, 0, false, it.seq);
+                                } else {
+                                    restoreGameAmmo(it.h);  // never track a gun he lacks
+                                    uint32_t dryHash = 0;
+                                    const int wDry =
+                                        noWeaponFallback(it.h, it.type, "upgrade dry", false, true, &dryHash, -1, false);
+                                    logf(KEROSENE_LOG_WARNING,
+                                         "escalation upgrade: type %d old gun %08X dry after %s; dry track rc %d, "
+                                         "old-gun re-give rc %d; melee bat fallback: %s",
+                                         it.type, unsigned(it.gunHash),
+                                         oldRemoved ? "the confirmed removal" : "an unconfirmed removal", int(dryRc),
+                                         int(eqRc),
+                                         wDry == WPN_MELEE     ? "bat given"
+                                         : wDry == WPN_UNARMED ? "bat give failed"
+                                                               : "nothing given (no ped_give_weapon)");
+                                    postAmmoResult(it.h, ARM_ARM, wDry == WPN_MELEE ? KEROSENE_OK : KEROSENE_ERROR,
+                                                   wDry, 0, 3, itemEpoch, false, 0, false, it.seq);
+                                }
                                 continue;
                             }
                         }
@@ -4238,28 +4275,37 @@ void pumpArmQueue() {
             ctx->items.push_back(copy);
             g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
         }
-        // Pass 2: upgrade items, only in the room left and only in small paced batches. 0.5.13 review F4: at most one
-        // old-gun-removal-capable upgrade item per job (on a host with ped_remove_weapon_wait, an upgrade item that
-        // names a tracked gun can spend up to 270 frames waiting on the single serial worker). After taking one, the
-        // pass stops: any later upgrade / restore item stays queued in its order for the next job, so ordinary
-        // spawning and arming jobs get a turn between removals and nothing is dropped or reordered.
+        // Pass 2: restore and upgrade items, only in the room left and only in small paced batches. 0.5.13 review
+        // F4/follow-up: ARM_RESTORE items go first (a launcher role ended: he needs his normal gun back), then the
+        // upgrade items; at most one old-gun-removal-capable upgrade item per job (on a host with
+        // ped_remove_weapon_wait it can spend up to 270 frames waiting on the single serial worker). After taking
+        // one, the pass stops: any later upgrade / restore item stays queued in its order for the next job, so
+        // ordinary spawning and arming jobs get a turn between removals and nothing is dropped or reordered.
         if (int(ctx->items.size()) < kArmBatchMax && now >= g_upgradeNextAt) {
             const bool canRemoveOld = hasRemoveWeaponWait();
-            for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < kArmBatchMax &&
-                                        upgrades < kUpgradeBatch;) {
-                const ArmItem& it = g_armPending[i];
-                if (it.notBefore > now || !((it.keepRounds && it.kind == ARM_ARM) || it.kind == ARM_RESTORE)) {
-                    ++i;
-                    continue;
+            bool stopPass2 = false;
+            for (int sub = 0; sub < 2 && !stopPass2; ++sub) {  // 0: ARM_RESTORE, 1: upgrade ARM_ARM
+                for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < kArmBatchMax &&
+                                            upgrades < kUpgradeBatch;) {
+                    const ArmItem& it = g_armPending[i];
+                    const bool wantRestore = it.kind == ARM_RESTORE;
+                    const bool wantUpgrade = it.keepRounds && it.kind == ARM_ARM;
+                    if (it.notBefore > now || (sub == 0 ? !wantRestore : !wantUpgrade)) {
+                        ++i;
+                        continue;
+                    }
+                    const bool removalCapable = canRemoveOld && wantUpgrade && it.gunHash != 0;
+                    ArmItem copy = it;
+                    if (!copy.epoch) copy.epoch = ctx->epoch;
+                    ctx->items.push_back(copy);
+                    g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
+                    ++upgrades;
+                    usedUpgrade = true;
+                    if (removalCapable) {
+                        stopPass2 = true;  // one removal-capable upgrade per job; the rest wait for the next job
+                        break;
+                    }
                 }
-                const bool removalCapable = canRemoveOld && it.keepRounds && it.kind == ARM_ARM && it.gunHash != 0;
-                ArmItem copy = it;
-                if (!copy.epoch) copy.epoch = ctx->epoch;
-                ctx->items.push_back(copy);
-                g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
-                ++upgrades;
-                usedUpgrade = true;
-                if (removalCapable) break;  // one removal-capable upgrade per job; the rest wait for the next job
             }
         }
     }

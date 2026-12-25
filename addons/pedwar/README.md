@@ -1032,12 +1032,16 @@ exactly as before. **Old hosts (no `ped_remove_weapon_wait`, ABI 1.18 and older)
 previous build: after a landed upgrade to a different hash the old gun stays in the inventory untracked (Kerosene
 tracks one entry per ped and the new hash replaces it), and the game AI selecting it again could bypass the round
 cap - unverified and unresolved. On a new host the removal itself is unverified in game (whether the game's NPC
-removal behaves for every ped, and a stored copy would not be taken at all). At most one old-gun-removal upgrade
-runs per worker job, so spawning and arming jobs get a turn between removals. After the removal wait the war and
-ped check is re-read up to 3 times when the read fails (a single failed read does not drop the upgrade); only a
-stopped or cancelled war, a stale war epoch or a ped read as dead drops it without a give. An upgrade whose old
-gun reads 0 rounds left after the wait is dropped as dry (When Empty owns him) and never carries 0 into the new
-give. A failed upgrade may leave the T0
+removal behaves for every ped, and a stored copy would not be taken at all). Pass 2 of a worker job takes restore
+items first and then upgrades, with at most one old-gun-removal-capable upgrade per job, so spawning and arming jobs
+get a turn between removals. After the removal wait one `ped_info` read is made: gone (`KEROSENE_BAD_HANDLE`) or read
+as dead drops the upgrade without a give, as do a stopped or cancelled war and a stale war epoch; any other read
+failure does not drop it while the war is current. An upgrade whose old gun reads 0 rounds left after the wait (or
+after an unconfirmed removal) never drops him gunless and never uses STRIP at 0: it untracks the ped first (which
+also neutralises a strip job already queued for the old gun), tracks the old hash at 0 with FINITE only, gives the
+old gun back equipped as that dry tracked gun (When Empty then owns him; a late equip that is not yet readable
+changes nothing and the next check reads the tracked dry gun), and if the re-give fails untracks it again (never
+tracking a gun he lacks) and uses the melee bat fallback. A failed upgrade may leave the T0
 sidearm it tried (or engine-collection weapons from `ped_arm_set` on a total give failure) untracked in the
 inventory. The war summary reports `upgrades N, kept old gun K`.
 
