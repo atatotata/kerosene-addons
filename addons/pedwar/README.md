@@ -384,7 +384,7 @@ Addons > Ped War
     ---- Aircraft ----
     Aircraft                         send an air wave once the war reaches tier 3 (needs Escalation and Max
                                      tier 3+; default off; needs the air World API)
-    Max aircraft                     1-2 alive at once (default 1)
+    Max aircraft                     1-2 active at once (default 1); leaving ones take no slot (Max + 2 total)
     Aircraft behaviour               Circle & shoot | Land & rappel (default Circle & shoot)
     Anti-air (gangs)                 gang factions put rocket gunners on incoming aircraft while Escalation
                                      is on and Max tier is 3 or more (default on)
@@ -1164,10 +1164,16 @@ combat and launchers as described below (and whether those actually fire from a 
 At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
 crew against the ped cap. A crew is a pilot and two gunners spawned 150-250 m out at 70 m altitude in the
 faction's sector. **Circle & shoot** orbits the nearest enemy centroid at 50 m radius and 40 m altitude,
-re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** lands
-near the faction anchor, rappels each passenger below 40 m (or after 15 s) and turns them into ordinary
-fighters, then circles. An aircraft whose pilot dies, or that sits below 2 m for 10 s while not landing, is
-removed. Stop paths despawn aircraft along with cars.
+re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** flies
+to the faction anchor at 40 m, lands only close to it, and lets each passenger off only below 15 m and close
+to the anchor, then holds at the anchor until every passenger is down or for a bounded time. If the landing
+takes too long it drops nobody and falls back to **Circle & shoot** with the gunners aboard.
+Dropped passengers get no orders or weapon changes until they are off the ropes.
+The helicopter then flies far from the zone and the player and is removed once far enough or after a timeout,
+logging `leaving` and `left` with the reason, distance and altitude. A leaving helicopter takes no Max aircraft
+slot (at most two extra in total), still counts as a world vehicle and keeps its pilot in the ped cap, and is
+counted as neither lost nor downed on that removal. An aircraft whose pilot dies, or that sits below 2 m for
+10 s while not landing or leaving, is removed. Stop paths despawn aircraft along with cars.
 
 ## Finite ammo
 
