@@ -1760,8 +1760,8 @@ constexpr double kAirEmptyGraceS = 4.0;        // Circle & shoot: leave after th
 // point until the 1 Hz vehicle_info watch delivers a read (posOk); the approach start, the near-anchor LAND and the
 // drop check all require posOk. Host air_task numbers (api_air_task): GOTO = TASK_HELI_MISSION goslow/goto with
 // speed as given, arrival radius 20 m, maxHeight int(altitude) and minHeight 40 (so 40/40 at kAirApproachAlt); LAND
-// = mission 20 with speed 15, radius 20 m, maxHeight 0 / minHeight 0, i.e. the game picks its own cruise height and
-// climbs (the old build issued LAND at 0-11 m measured anchor-to-anchor from 200+ m out, so the heli climbed to
+// = mission 20 with speed 15, radius 20 m, maxHeight 0 / minHeight 0, and whether that
+// descends from close range is unverified (the old build issued LAND at 0-11 m measured anchor-to-anchor from 200+ m out, so the heli climbed to
 // 90-140 m and the fixed 15 s descent limit expired).
 constexpr float kAirApproachAlt = 40.f;        // GOTO altitude cap for the approach
 constexpr float kAirApproachSpeed = 30.f;      // GOTO speed for the approach (normal cruise)
@@ -1948,6 +1948,8 @@ struct AircraftRun {
     float landPrevAlt = -1.f;               // altitude at the previous watch read while in AIR_LAND (-1 = none yet)
     double circleDriftTimer = 0.0;          // AIR_CIRCLE: time spent beyond the drift distance from the zone
     double circleLogAt = -1e9;              // rate limit for the clamped-centre log line
+    float circleDriftBest = 1e9f;           // closest distance this drift episode; getting closer restarts the timer
+    double landLogAt = -1e9;                // rate limit for the landing progress log line
     KeroHandle rappelPed[kAirCrewCap] = {};
     // 0.5.13-dev round 3: per converted passenger, 0 = on the ropes (pending), 1 = down/outside alive (cleared,
     // armed, first order given), 2 = died or gone (flag cancelled), 3 = still aboard at hold timeout (despawned
@@ -8851,6 +8853,12 @@ void updateAircraft(double dt) {
                         a.landDescentLimit = std::min(kAirLandHardS, a.landDescentLimit + kAirFallBonusS);
                     }
                     a.landPrevAlt = h;
+                    if (g_elapsed - a.landLogAt >= 5.0) {
+                        a.landLogAt = g_elapsed;
+                        logf(KEROSENE_LOG_INFO, "air %d: landing progress (%s): alt %.0f m, %.0f m from anchor, %.0f s",
+                             a.index, a.landFinal ? "LAND" : "approach", double(h), double(airAnchorDist(a)),
+                             a.stateTimer);
+                    }
                 }
                 a.pilotOk = false;
                 if (handleValid(info.driver)) {
@@ -9184,8 +9192,16 @@ void updateAircraft(double dt) {
             if (a.state == AIR_CIRCLE) {
                 const float dz = dist3(a.pos, g_zoneCentre);
                 const float driftMax = float(g_radius) + kAirCircleDriftPad;
-                if (!a.posOk || dz <= driftMax) a.circleDriftTimer = 0.0;
-                else a.circleDriftTimer += dt;
+                if (!a.posOk || dz <= driftMax) {
+                    a.circleDriftTimer = 0.0;
+                    a.circleDriftBest = 1e9f;
+                } else if (dz < a.circleDriftBest - 5.f) {
+                    // Still flying in (or coming back): every restart needs 5 m of new progress, so this is bounded.
+                    a.circleDriftTimer = 0.0;
+                    a.circleDriftBest = dz;
+                } else {
+                    a.circleDriftTimer += dt;
+                }
                 if (a.circleDriftTimer >= kAirCircleDriftS) {
                     char why[96];
                     std::snprintf(why, sizeof why, "drifted %.0f m from zone for %.0f s", double(dz),
