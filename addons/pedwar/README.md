@@ -74,8 +74,9 @@ and safety caps are all menu settings and are saved between sessions.
   helps against wanted cops in Target and Join faction A too); tier upgrades swap a fighter to the new tier gun with a fresh finite budget (see [Escalation](#escalation)).
 - **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
   engage it (an Escalation toggle, on by default). Gunners keep their slot while alive and are ordered at the
-  aircraft only while the launcher is in hand (up to 3 re-equip tries, then the role ends and the fighter returns to
-  normal orders). A launcher fighter with no aircraft or vehicle target still fights normal targets and may fire
+  aircraft only while the launcher is in hand; re-equips are bounded (3 per role, 8 per war, never reset by
+  confirmation) and a spent budget ends the role after a short grace or two empty-handed reads, restoring the
+  fighter's ordinary gun with a longer cooldown (unverified in game). A launcher fighter with no aircraft or vehicle target still fights normal targets and may fire
   the launcher at people on foot. During a police truce anti-air crews may target a rival partner gang's aircraft
   (not their own, same-camp or player-allied factions); ground relations and the truce itself are unchanged.
 - **Finite ammo (0.5.5)** - every armed fighter can be given a limited ammo budget (60, 120, 240 or 480 rounds) and
@@ -587,12 +588,18 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   confirms it and feeds the log, but is not taken as proof the launcher is lost (0.5.13-dev, unverified in game):
   the addon cannot see which other gun is held, so a missed read is recorded as "not in hand", not as a proven
   cause. A worker re-equip (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) is queued while he is not
-  holding it, at most 3 per role assignment and 8 per war; only tracked launcher rounds going down resets that.
-  Once the budget is spent the gunner keeps the aircraft order only for a short grace (8 s) or until two pass
-  reads with no held value at all; then the role ends through the failed-role path with a 120 s cooldown and the
-  normal restore runs (saved rounds carried), so he never stays on a sidearm in a crew slot. At most 6 new
+  holding it, at most 3 per role assignment (reset only when tracked launcher rounds go down, i.e. the launcher
+  really fired) and 8 per war (never reset).
+  Once the budget is spent the gunner keeps the aircraft order only for a short grace (8 s) or until two counted
+  pass reads with no held value at all (counted reads at least 1.5 s apart); then the role ends through the
+  failed-role path with a 120 s cooldown (also used when the third re-equip itself fails, since the budget is
+  spent then) and the normal restore runs (saved rounds carried), so he never stays on a sidearm in a crew slot.
+  At most 6 new
   gunners are picked per aircraft per war, and a fighter at the 8-per-war
-  cap is never picked again. A vehicle buster without the launcher in hand gets no vehicle order (his normal foot
+  cap is never picked again. Vehicle busters (and any ex-gunner who still tracks a launcher outside a crew) get
+  the same upkeep from one 3 s periodic pass (`launcherRoleUpkeepPass`) whatever orders they get; with no vehicle
+  target in range only "nothing in hand" is acted on, so a buster holding another gun never spends budget or
+  starts the grace for that. A buster without the launcher in hand gets no vehicle order (his normal foot
   order runs). New log lines (0.5.13-dev): `launcher hold: ... not in hand: episode ...`, at most every 10 s per
   fighter, with fighter id, role, seconds since the last in-hand read, how long after that read the first missed
   read came and the target distance then, the weapon-0 return code (0 tracked launcher in hand, 11 another gun or
@@ -703,16 +710,17 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   rappel the seat marker clears before the ground arm item and he is a normally capped Fighter). No API can clear a seated passenger's old order (limit).
 - A friendly AA gunner on foot who targets the player is cleared with the normal wrapper and re-ordered at his
   aircraft next tick (role ends if no valid aircraft). Launcher re-equips have a per-fighter, per-war total cap of 8
-  and 3 per role assignment, not reset by confirmation (since 0.5.13-dev only the launcher being fired resets
-  them); when the budget is spent the role is kept only for an 8 s grace or until two pass reads find nothing in
-  hand, then it ends through the failed-role path (restore with saved rounds, 120 s cooldown), at most 6 new
-  gunners are picked per aircraft, and a fighter at the per-war cap is never picked as a gunner again
-  (unverified in game).
+  (never reset) and 3 per role assignment (reset only when tracked launcher rounds drop, i.e. the launcher really
+  fired); when the budget is spent the role is kept only for an 8 s grace or until two counted pass reads (at
+  least 1.5 s apart) find nothing in hand, then it ends through the failed-role path (restore with saved rounds,
+  120 s cooldown, also on a failed third re-equip), at most 6 new gunners are picked per aircraft, a fighter at
+  the per-war cap is never picked as a gunner again, and busters outside an anti-air crew get their upkeep from
+  the 3 s `launcherRoleUpkeepPass` with no-target mode acting only on "nothing in hand" (unverified in game).
 - The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
   a truce with no deaths for 60 s logs a diagnostic line.
 - Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order (and the seated-uncapped marker is cleared first). Firing from the seat is unverified in game. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints living passengers of live aircraft with seat combat on at end and failed calls. Car, boat and moving-war crews show the same seated-firing symptom in principle (armed the same way without vehicle-combat attributes) but were not changed.
 - Seat guns (0.5.13-dev, build-validated only, not verified in game): each aircraft passenger (never the pilot; the pilot and car, boat and moving-war crews are unchanged) first tries a stronger gun and falls back to the normal T2-capped seat gun. Order: AdB M350, then Kozlov KZ-59, then Duke 556 (aircraft only spawn at tier 3 and up). Each candidate is tried once per passenger: the game is given the gun, the held weapon is read after a 3 s settle, and if that read is not "held" the gun is re-equipped once and read again about 1 s later. "Held" keeps the gun. Only the second read, with a successful re-equip, can be "no" (refused: another gun is in hand); empty hands give no held value, which is "unknown" like anything else and never condemns a gun. A refused gun is skipped for later aircraft only after two different aircraft refused it this session (two passengers of one helicopter count once; air seats only; ground fighters are unaffected), and the skip is logged. After the list, or after 25 s from spawn, the passenger gets the normal seat gun once; late trials are dropped. Landing, rappel, death, war stop and old hosts leave no tracking behind, and passengers end untracked with the game's own ammo. Logs: one line per verdict `air N: seat S seat gun <name> (<hash>): held yes|no|unknown (read rc A then B, re-equip rc E, give rc G, track rc T)` (-1 = not taken), the skip line, and a war summary of held, refused, unknown, normal seat gun and skipped. Seat use of rifles/MGs is unverified in game. 0.5.13-dev seat gun check and seat audit (build-validated only, not verified in game; no claim that shotguns are fixed): Ped War's own handling hands a seated aircraft passenger only one of the allowed seat guns (M350, KZ-59, Duke 556 or VF5 SMG), with the VF5 tried first for any fallback or repair, and never a shotgun, launcher, sidearm or unmanaged loadout from the game's arm sets. After the gun is confirmed held or given, it is re-read about every 5 s; a missing gun gets up to three quick re-equips, then one switch to the VF5 if it was another gun, then a quiet slow re-equip every 30 s, and the passenger is never capped to finite ammo. About 2 s after spawn every seat is read again; a living passenger read outside the aircraft on two reads at least 1 s apart is despawned and removed from the crew count, while a dead passenger is left to the normal cleanup. A known wrong gun in hand cannot be removed here because the addon cannot read which gun is held, and the host's weapon-removal call only confirms the requested gun is gone but may take another weapon of the same carry class along the way; that needs a host change.
-- Air approach (0.5.13-dev, build-validated only, not verified in game): aircraft use their real spawn point until the first position read, and **Land & rappel** only starts approaching, issues LAND and drops on fresh reads (below 15 m within 25 m of the anchor; a blocked anchor still falls back to **Circle & shoot** with nobody dropped). Landing limits scale with distance, height and speed, extend while altitude really falls and are capped (worst case 100 s per attempt). The circle centre is clamped near the live zone centre (zone radius plus 50 m, or the zone centre with no enemy), and a circling aircraft beyond zone radius plus 100 m for 18 s leaves through the normal leave path and frees its slot.
+- Air approach (0.5.13-dev, build-validated only, not verified in game): aircraft use their real spawn point until the first position read (an aircraft still in approach mode with no position read after 10 s gets the circle task once, logged once, instead of waiting), and **Land & rappel** only starts approaching, issues LAND and drops on fresh reads (below 15 m within 25 m of the anchor; a blocked anchor still falls back to **Circle & shoot** with nobody dropped). Landing limits scale with distance, height and speed, extend while altitude really falls and are capped (worst case 100 s per attempt). The circle centre is clamped near the live zone centre (zone radius plus 50 m, or the zone centre with no enemy), and a circling aircraft beyond zone radius plus 100 m for 18 s leaves through the normal leave path and frees its slot.
 
 ## Manhunt (0.5.13-dev, build-validated only, not verified in game)
 
@@ -1254,9 +1262,11 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   never fresh rounds) are tried before the normal current-tier repair replaces it, carrying the remaining rounds
   over instead of a fresh budget; the summary counts launchers replaced by a repair. That re-equip count carries
   across repair episodes. Since 0.5.13-dev (unverified in game) a fighter with a live launcher role (anti-air
-  gunner, vehicle buster) is left to the role upkeep and no repair episode starts for him, so a launcher that is
+  gunner, vehicle buster) is left to the role upkeep (the anti-air crew loop, or the 3 s `launcherRoleUpkeepPass`
+  for every other launcher role fighter) and no repair episode starts for him, so a launcher that is
   merely not in the hand is not replaced; when his re-equip budget is spent the role itself ends through
-  `failLauncherRole` (restore with the saved rounds, long cooldown) instead of a repair, and a random launcher
+  `failLauncherRole` (restore with the saved rounds, long cooldown; two empty-handed reads at least 1.5 s apart,
+  or the grace) instead of a repair, and a random launcher
   carrier still goes through this repair. Every automatic repair (tracked-gun re-equip/carry-over, or an untracked empty-handed
   fighter) is a budgeted repair episode decided on the UI side: exponential
   back-off between episodes (10 s, 20 s, 40 s, ..., capped) and a hard cap of three episodes per fighter; after
@@ -1628,8 +1638,9 @@ With no vehicle target in range it falls back to the normal nearest-enemy target
 waiting for a car), and the wanted-cop buster preference above is unchanged for busters that do not hold a
 launcher. `backupOrderPass` leaves confirmed launcher fighters and dry ones to the vehicle pass and When Empty.
 Only while the tracked launcher is the weapon in hand is it ordered onto the vehicle target (`ped_ammo_get(hash)`
-and `ped_ammo_get(0)` both OK); otherwise a worker re-equip puts the tracked launcher back in hand (no ammo set,
-no refill; at most 3 attempts per role assignment, then the role ends as below). The World API has no
+and `ped_ammo_get(0)` both OK); otherwise the foot order runs and the 3 s `launcherRoleUpkeepPass` queues the
+worker re-equip (no ammo set, no refill; at most 3 attempts per role assignment and 8 per war, then the role
+ends as below). The World API has no
 vehicle-target combat task, so the fighter still targets a ped; whether the game fires the launcher at the vehicle
 and whether rockets hit is up to the game (an exposed shoot-at-entity / vehicle-target task would be a host
 addition). **Launchers may still be fired at people on foot:** there is no holster or weapon-switch API, so with
@@ -1641,7 +1652,8 @@ repeatedly, or a Melee bat / other gun really landed) the launcher hash is clear
 and no saved pre-launcher count is known, one paced `ARM_RESTORE` item gives the current-tier loadout carrying the
 saved pre-launcher rifle count exactly (else `min(budget, remaining launcher rounds)`) over, so a role change never
 hands out a fresh full budget (a saved 0 is tracked at 0 rounds and left to When Empty); a failed role (see above)
-counts in `launcherFails` and ends the buster role, and the ex-fighter is left out of launcher roles for 15 s.
+counts in `launcherFails` and ends the buster role, and the ex-fighter is left out of launcher roles for 15 s (120 s
+when the role ended with its re-equip budget spent).
 **Launcher notes.** When a wanted cop's car disappears or they get out, the next target pick simply treats them as
 ordinary wanted cops (or as a foot target for a launcher fighter with no vehicle in range).
 
