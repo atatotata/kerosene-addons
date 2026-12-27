@@ -686,6 +686,30 @@ int ammoMeleeTries = 0;
     // confirmed in-hand read); no new launcher role is assigned before launcherCooldownUntil (just failed or
     // ended, restoring the normal loadout); resupplyTrackFails bounds launcher resupplies whose tracking failed.
     int launcherGives = 0;
+    // 0.5.13-dev launcher hold: the launcher stays this fighter's tracked gun while the gun in hand reads as
+    // something else (the addon sees only whether the tracked launcher is the gun in hand; which other gun the
+    // game holds is not visible). launcherHandAt = g_elapsed of the last in-hand confirmation; launcherSeenRounds
+    // = latest tracked-rounds read for launcherSeenHash (baseline, -1 = none yet; a drop is a launcher shot and
+    // earns fresh re-equip attempts, a refill raises it); launcherSeenHash = hash launcherSeenRounds belongs to;
+    // launcherEquipSpent = the re-equip budget of this role is used up (launcherSpentAt = when it ran out);
+    // launcherEmptyReads = consecutive "no held value" (weapon-0 rc 2) pass reads while spent; launcherLostAt =
+    // start of the open "not in hand" episode (-1e9 = none), launcherLostAfter = seconds from the last in-hand
+    // read to the first missed read of it (-1 = never in hand), launcherLostDist = target distance (m) at that
+    // first missed read; launcherEpisodeLogAt = last episode line; launcherOrder/At/Dist = the last order given
+    // to this launcher fighter (kind, g_elapsed, target distance in m).
+    double launcherHandAt = -1e9;
+    int launcherSeenRounds = -1;
+    uint32_t launcherSeenHash = 0;
+    bool launcherEquipSpent = false;
+    double launcherSpentAt = -1e9;
+    int launcherEmptyReads = 0;
+    double launcherLostAt = -1e9;
+    double launcherLostAfter = -1.0;
+    float launcherLostDist = -1.f;
+    double launcherEpisodeLogAt = -1e9;
+    const char* launcherOrder = "none";
+    double launcherOrderAt = -1e9;
+    float launcherOrderDist = -1.f;
     double launcherCooldownUntil = 0.0;
     int resupplyTrackFails = 0;
     int launcherFails = 0;
@@ -1018,6 +1042,10 @@ int g_aaGunners = 0, g_aaDowned = 0;  // anti-air counters (defined here: update
 int g_launcherConfirmed = 0, g_launcherAirOrders = 0, g_launcherVehicleOrders = 0, g_launcherFootOrders = 0;
 int g_launcherEquipOrders = 0, g_launcherResupplies = 0, g_launcherDrySkips = 0, g_launcherAssigns = 0;
 int g_launcherRoleEnds = 0, g_launcherArmFails = 0;
+// 0.5.13-dev launcher hold: per-war totals for the summary. lost/recovered = "not in hand" episodes opened and
+// closed again; roundsFired = tracked launcher rounds that went down (the game really fired it); equipSpent =
+// roles that used up their re-equip budget and keep the launcher without further re-equips.
+int g_launcherLost = 0, g_launcherRecovered = 0, g_launcherRoundsFired = 0, g_launcherEquipSpent = 0;
 // 0.5.13 review: When Empty resupply outcomes for the war summary (queued, succeeded = g_ammoResupplied, failed
 // = worker answered non-OK, died while running back = died with the resupply empty state and not yet counting).
 int g_resupplyQueued = 0, g_resupplyFailed = 0, g_resupplyDied = 0;
@@ -3268,6 +3296,85 @@ bool ammoFighterEligible(const Fighter& f) {
     if (f.faction < 0 || f.faction >= g_planCount) return false; // only real plan factions have an anchor
     return true;
 }
+
+// ---- 0.5.13-dev launcher hold: shared launcher bookkeeping and diagnostics ---------------------------------
+// Tracked launcher rounds by hash. The tracker answers for the hash whether or not the launcher is the gun in
+// hand (ped_ammo_get(ped, 0) is the only in-hand read, and it is OK only while the tracked gun is the held
+// one), so this can be read while weapon 0 answers for something other than the tracked launcher.
+bool launcherTrackedRounds(const Fighter& f, uint32_t hash, int32_t* out) {
+    if (!g_api || !hasAmmoGet() || !hash) return false;
+    int32_t r = 0;
+    if (g_api->ped_ammo_get(g_api->context, f.h, hash, &r) != KEROSENE_OK) return false;
+    if (out) *out = r;
+    return true;
+}
+// Tracked rounds going down means the game really fired the launcher while it was in hand. That, and only that,
+// earns fresh re-equip attempts for the role: an in-hand read does not (the 2026-12-27 log shows every re-equip
+// confirmed in hand and the weapon-0 read back to "not the tracked launcher" within a 3 s AA pass, tracked
+// launcher rounds never dropping). The baseline is the latest read in either direction (a refill raises it, only
+// a drop counts) and is reset when the tracked hash changes.
+void launcherNoteRounds(Fighter& f, uint32_t hash, int32_t trackedRounds) {
+    if (trackedRounds < 0 || !hash) return;
+    if (f.launcherSeenHash != hash) {
+        f.launcherSeenHash = hash;
+        f.launcherSeenRounds = trackedRounds;
+        return;
+    }
+    if (trackedRounds < f.launcherSeenRounds) {
+        g_launcherRoundsFired += f.launcherSeenRounds - trackedRounds;
+        f.launcherGives = 0;
+        f.launcherEquipSpent = false;
+        f.launcherSpentAt = -1e9;
+        f.launcherEmptyReads = 0;
+    }
+    f.launcherSeenRounds = trackedRounds;
+}
+// Last order given to a launcher-role fighter (AA aircraft order, vehicle order, foot fight, hold, pursuit).
+void launcherNoteOrder(Fighter& f, const char* kind, float dist) {
+    if (!f.launcherHash) return;
+    f.launcherOrder = kind;
+    f.launcherOrderAt = g_elapsed;
+    f.launcherOrderDist = dist;
+}
+// One rate-limited line per open "launcher not in hand" episode (kLauncherEpisodeLineS per fighter): fighter id,
+// role, seconds since the launcher was last confirmed in hand, how long after that last in-hand read the first
+// missed read came and the target distance at that moment, the weapon-0 read's return code (what the only
+// in-hand signal the addon has said), last order kind and age, target kind and distance, tracked rounds, in
+// vehicle / in combat flags. f.launcherLostAt must be set by the caller.
+constexpr double kLauncherEpisodeLineS = 10.0;
+void launcherEpisodeLine(Fighter& f, const char* role, const char* targetKind, float targetDist, int32_t rounds,
+                         int weapon0Rc) {
+    if (g_elapsed - f.launcherEpisodeLogAt < kLauncherEpisodeLineS) return;
+    f.launcherEpisodeLogAt = g_elapsed;
+    char handAge[40];
+    if (f.launcherHandAt > -1e8) std::snprintf(handAge, sizeof handAge, "%.1f s ago", g_elapsed - f.launcherHandAt);
+    else std::snprintf(handAge, sizeof handAge, "never");
+    char firstMiss[96];
+    if (f.launcherLostAfter >= 0.0)
+        std::snprintf(firstMiss, sizeof firstMiss, "first missed %.1f s after the last in-hand read (target %.0f m)",
+                      f.launcherLostAfter, double(f.launcherLostDist >= 0.f ? f.launcherLostDist : 0.f));
+    else
+        std::snprintf(firstMiss, sizeof firstMiss, "first missed with no earlier in-hand read");
+    const char* rcText = weapon0Rc == KEROSENE_OK            ? "tracked gun in hand"
+                         : weapon0Rc == KEROSENE_UNSUPPORTED ? "another gun or unarmed"
+                         : weapon0Rc == KEROSENE_BAD_ARG     ? "nothing in hand"
+                                                             : "other";
+    char orderAge[40];
+    if (f.launcherOrderAt > -1e8) std::snprintf(orderAge, sizeof orderAge, "%.1f s ago", g_elapsed - f.launcherOrderAt);
+    else std::snprintf(orderAge, sizeof orderAge, "never");
+    char orderDist[24];
+    if (f.launcherOrderDist >= 0.f) std::snprintf(orderDist, sizeof orderDist, " (%.0f m)", double(f.launcherOrderDist));
+    else orderDist[0] = '\0';
+    const uint32_t lh = f.launcherHash ? f.launcherHash : f.gunHash;
+    logf(KEROSENE_LOG_INFO,
+         "launcher hold: faction %d ped %016llX%016llX role %s launcher %08X not in hand: episode %.1f s, last in "
+         "hand %s, %s, last order %s%s %s, target %s %.0f m, weapon-0 rc %d (%s), %d round(s) tracked, in vehicle "
+         "%d, in combat %d",
+         f.faction, (unsigned long long)f.h.a, (unsigned long long)f.h.b, role, unsigned(lh),
+         g_elapsed - f.launcherLostAt, handAge, firstMiss, f.launcherOrder, orderDist, orderAge, targetKind,
+         double(targetDist), weapon0Rc, rcText, int(rounds), f.inVehicle ? 1 : 0, f.inCombat ? 1 : 0);
+}
+
 // 0.5.5: an empty fighter walking back to its anchor (retreat or resupply) is left out of retargeting and
 // the stalemate push/pursuit orders, which would otherwise turn it back into the fight.
 bool ammoWalkingBack(const Fighter& f) { return f.ammoEmptyAction >= 1 || f.dropping; }  // round 3: dropping = no orders
@@ -3458,6 +3565,16 @@ void clearLauncherRole(Fighter& f) {
     f.launcherInHand = false;
     f.launcherEquipPending = false;
     f.launcherGives = 0;
+    // 0.5.13-dev launcher hold: the episode and attempt state belongs to the role.
+    f.launcherHandAt = -1e9;
+    f.launcherSeenRounds = -1;
+    f.launcherSeenHash = 0;
+    f.launcherEquipSpent = false;
+    f.launcherSpentAt = -1e9;
+    f.launcherEmptyReads = 0;
+    f.launcherLostAt = -1e9;
+    f.launcherLostAfter = -1.0;
+    f.launcherLostDist = -1.f;
 }
 // 0.5.13 review B4: end a fighter's launcher role and return him to the normal war loadout. A fighter who was
 // rolled a buster and still holds the buster launcher (Hauners H-AT) keeps that role. Otherwise the launcher
@@ -3467,7 +3584,15 @@ void clearLauncherRole(Fighter& f) {
 // own small budget). A dry launcher (0 left) is left to When Empty (Melee/Retreat/Resupply own him). A short
 // cooldown keeps the fighter from being picked for a launcher role again right away.
 constexpr double kLauncherFailCooldownS = 15.0;
-constexpr int kLauncherEquipMax = 3;        // launcher re-equip attempts per role assignment
+// 0.5.13-dev launcher hold (review round 2): a role whose re-equip budget ran out is retired through
+// failLauncherRole (normal restore) after kLauncherSpentGraceS without the launcher being fired, or after
+// kLauncherEmptyReadsMax consecutive pass reads that nothing at all is in hand (weapon-0 rc 2: one such read is
+// not proof), and its fighter then sits out kLauncherSpentCooldownS before he may be picked again. The AA pick
+// allows kAaPicksPerAircraftMax new gunners per aircraft, so one circling aircraft cannot churn the faction.
+constexpr double kLauncherSpentGraceS = 8.0;
+constexpr double kLauncherSpentCooldownS = 120.0;
+constexpr int kLauncherEmptyReadsMax = 2;
+constexpr int kLauncherEquipMax = 3;        // launcher re-equips per role assignment (0.5.13-dev: fired launcher resets)
 constexpr int kLauncherEquipTotalMax = 8;   // 0.5.13 review 8: per-fighter, per-war total re-equip cap (never reset)
 void queueArmRestore(KeroHandle ped, int type, int carryRounds) {
     if (!g_api || !g_live || !handleValid(ped)) return;
@@ -3498,6 +3623,9 @@ void endLauncherRole(Fighter& f, const char* why) {
         // (failLauncherRole), so they take the normal restore below.
         f.launcherEquipPending = false;
         f.launcherGives = 0;
+        f.launcherEquipSpent = false;
+        f.launcherSpentAt = -1e9;
+        f.launcherEmptyReads = 0;
         f.launcherCooldownUntil = g_elapsed + kLauncherFailCooldownS;
         if (ammoWarnDue(AMMO_WARN_LAUNCHER))
             logf(KEROSENE_LOG_INFO, "launcher: faction %d fighter keeps buster launcher %08X (%s)", f.faction,
@@ -3506,7 +3634,10 @@ void endLauncherRole(Fighter& f, const char* why) {
     }
     f.launcherSavedRounds = -1;
     clearLauncherRole(f);
-    f.launcherCooldownUntil = g_elapsed + kLauncherFailCooldownS;
+    // 0.5.13-dev launcher hold: keep a longer cooldown set by the caller (failLauncherRole with
+    // kLauncherSpentCooldownS retires a gunner whose re-equip budget ran out without a shot).
+    if (f.launcherCooldownUntil < g_elapsed + kLauncherFailCooldownS)
+        f.launcherCooldownUntil = g_elapsed + kLauncherFailCooldownS;
     ++g_launcherRoleEnds;
     if (!warAmmoOn()) {
         queueArmRestore(f.h, f.type, -1);  // no finite tracking: plain restore of the normal loadout
@@ -3538,9 +3669,11 @@ void endLauncherRole(Fighter& f, const char* why) {
 // 0.5.13 review H1/M1: a failed launcher role ends for good this war. The fighter is no longer a buster (no
 // re-arm, out of the buster queue), counted in launcherFails (2 = never picked as an AA gunner again this war;
 // not reset by success, not counted for a crew drop, melee strip or a holdout leaving), out of the AA crew
-// (aaRole off: the next AA pass drops the slot), and endLauncherRole restores the normal loadout.
+// (aaRole off: the next AA pass drops the slot), and endLauncherRole restores the normal loadout. 0.5.13-dev
+// launcher hold: cooldownS names the cooldown; a role retired because its re-equip budget ran out without a shot
+// passes the longer kLauncherSpentCooldownS so the same man is not picked again right away.
 constexpr int kLauncherFailsMax = 2;
-void failLauncherRole(Fighter& f, const char* why) {
+void failLauncherRole(Fighter& f, const char* why, double cooldownS = kLauncherFailCooldownS) {
     f.buster = false;
     f.busterArmed = false;
     for (std::size_t i = 0; i < g_busterArmQueued.size();) {
@@ -3550,31 +3683,37 @@ void failLauncherRole(Fighter& f, const char* why) {
             ++i;
     }
     f.aaRole = false;
-    f.launcherCooldownUntil = g_elapsed + kLauncherFailCooldownS;
+    f.launcherCooldownUntil = g_elapsed + cooldownS;
     ++f.launcherFails;
     endLauncherRole(f, why);
 }
 // 0.5.13 launcher roles: put the already tracked launcher back in hand (worker; re-equip only, no ammo set).
-// 0.5.13 review B1: at most kLauncherEquipMax attempts per role assignment (reset only by a confirmed in-hand
-// read); after the last one the role ends and the fighter returns to normal orders. pending stays set until the
-// worker result comes back; if that takes over 4 s (lost item) one retry is queued.
+// 0.5.13-dev launcher hold: at most kLauncherEquipMax re-equips per role assignment and kLauncherEquipTotalMax
+// per fighter and war. An in-hand read does NOT reset the role's attempts any more (2026-12-27 log: every
+// re-equip answered in hand and weapon 0 was back to "not the tracked launcher" within a 3 s AA pass, tracked
+// launcher rounds never dropping; 8 re-equips per role, then role ended and the launcher replaced). Only the
+// tracked rounds going down (the launcher was really fired; launcherNoteRounds) resets them. When the budget is
+// spent, launcherRoleUpkeep keeps the role only until its grace runs out or he reads empty-handed twice; the
+// re-equip stopped message is logged once. Returns true only when a re-equip item was queued.
+// pending stays set until the worker result comes back; if that takes over 4 s (lost item) one retry is queued.
 bool queueLauncherEquip(Fighter& f) {
     if (!f.launcherHash || !hasGiveWeapon()) return false;
-    // 0.5.13 review 4: an in-flight re-equip is left to finish before the total cap is checked, so the 8th
-    // (last allowed) re-equip is not cancelled by its own pending flag.
+    // 0.5.13 review 4: an in-flight re-equip is left to finish before the cap is checked, so the last allowed
+    // re-equip is not cancelled by its own pending flag.
     if (f.launcherEquipPending && g_elapsed - f.launcherEquipAt < 4.0) return false;
-    // 0.5.13 review 8: per-fighter, per-war total re-equip cap (kLauncherEquipTotalMax = 8). It is NOT reset by a
-    // confirmed in-hand read, so a gunner who keeps dropping his launcher cannot add one untracked round every
-    // ~12 s for the whole war; reaching it ends the launcher role (saved rifle rounds restored, not picked again).
-    if (f.launcherEquipTotal >= kLauncherEquipTotalMax) {
-        if (ammoWarnDue(AMMO_WARN_LAUNCHER))
-            logf(KEROSENE_LOG_WARNING, "launcher: faction %d fighter reached %d re-equips this war; launcher role ended",
-                 f.faction, kLauncherEquipTotalMax);
-        failLauncherRole(f, "re-equip total cap reached");
-        return false;
-    }
-    if (f.launcherGives >= kLauncherEquipMax) {
-        failLauncherRole(f, "re-equip attempts exhausted");
+    if (f.launcherGives >= kLauncherEquipMax || f.launcherEquipTotal >= kLauncherEquipTotalMax) {
+        if (!f.launcherEquipSpent) {
+            f.launcherEquipSpent = true;
+            f.launcherSpentAt = g_elapsed;
+            f.launcherEmptyReads = 0;
+            ++g_launcherEquipSpent;
+            if (ammoWarnDue(AMMO_WARN_LAUNCHER))
+                logf(KEROSENE_LOG_INFO,
+                     "launcher: faction %d fighter's launcher %08X is out of re-equip budget (%d/%d role, %d/%d "
+                     "war); the role ends if tracked rounds do not drop within %.0f s",
+                     f.faction, unsigned(f.launcherHash), f.launcherGives, kLauncherEquipMax, f.launcherEquipTotal,
+                     kLauncherEquipTotalMax, kLauncherSpentGraceS);
+        }
         return false;
     }
     ArmItem it;
@@ -3591,6 +3730,62 @@ bool queueLauncherEquip(Fighter& f) {
         logf(KEROSENE_LOG_INFO,
              "launcher: faction %d fighter's launcher %08X is not in hand; queued re-equip %d/%d", f.faction,
              unsigned(f.launcherHash), f.launcherGives, kLauncherEquipMax);
+    return true;
+}
+// 0.5.13-dev launcher hold (review round 2): the shared upkeep of a launcher-role fighter (anti-air gunner,
+// vehicle buster), called on each upkeep pass with the pass's in-hand read (weapon0Rc is what ped_ammo_get(ped,
+// 0) answered: OK = the tracked launcher is the gun in hand, 11 = something else is held or he is unarmed, 2 =
+// no held value at all). Returns true when the fighter keeps his role and should get his order this pass.
+// - In hand: closes the open episode, records launcherHandAt, clears the empty-handed streak.
+// - Not in hand: opens (or continues) the episode and writes the rate-limited episode line, asks for a re-equip
+//   while the budget lasts (a queued re-equip waits for its result, so the pass issues no order that pass).
+// - Budget spent: one BAD_ARG read is not proof of an empty hand (holster/move/aim transitions read that way),
+//   so kLauncherEmptyReadsMax consecutive pass reads at rc 2, or kLauncherSpentGraceS after the budget ran out
+//   with the launcher not fired, end the role through failLauncherRole with the long kLauncherSpentCooldownS:
+//   aaRole/buster off, normal restore (ARM_RESTORE with the saved or remaining rounds), no re-pick right away.
+bool launcherRoleUpkeep(Fighter& f, const char* role, const char* targetKind, float targetDist, bool inHand,
+                        int weapon0Rc, int32_t rounds) {
+    if (inHand) {
+        if (f.launcherLostAt > -1e8) {
+            f.launcherLostAt = -1e9;
+            f.launcherLostAfter = -1.0;
+            f.launcherLostDist = -1.f;
+            ++g_launcherRecovered;
+        }
+        f.launcherHandAt = g_elapsed;
+        f.launcherEmptyReads = 0;
+        return true;
+    }
+    if (f.launcherLostAt < -1e8) {
+        f.launcherLostAt = g_elapsed;
+        f.launcherLostAfter = f.launcherHandAt > -1e8 ? g_elapsed - f.launcherHandAt : -1.0;
+        f.launcherLostDist = targetDist;
+        ++g_launcherLost;
+    }
+    launcherEpisodeLine(f, role, targetKind, targetDist, rounds, weapon0Rc);
+    if (!f.launcherEquipSpent) {
+        queueLauncherEquip(f);  // sets launcherEquipSpent when the caps are hit
+        // Queued: no order this pass (an order under an in-flight re-equip only races its result).
+        if (!f.launcherEquipSpent && f.launcherEquipPending) return false;
+        if (!f.launcherEquipSpent) {
+            // Nothing could be queued (no give API): start the grace here so the role still ends bounded.
+            f.launcherEquipSpent = true;
+            f.launcherSpentAt = g_elapsed;
+            f.launcherEmptyReads = 0;
+        }
+    }
+    if (weapon0Rc == KEROSENE_BAD_ARG)
+        ++f.launcherEmptyReads;
+    else
+        f.launcherEmptyReads = 0;
+    if (f.launcherEmptyReads >= kLauncherEmptyReadsMax) {
+        failLauncherRole(f, "re-equip budget spent, nothing in hand", kLauncherSpentCooldownS);
+        return false;
+    }
+    if (g_elapsed - f.launcherSpentAt >= kLauncherSpentGraceS) {
+        failLauncherRole(f, "re-equip budget spent, launcher not fired", kLauncherSpentCooldownS);
+        return false;
+    }
     return true;
 }
 // Melee: give the proven melee weapon after Kerosene strips the empty gun; sidearm also re-gives, equips and tracks
@@ -3624,6 +3819,15 @@ const double kRepairBackoffBase = 10.0;
 const double kRepairBackoffMax = 120.0;
 void maybeQueueRepair(Fighter& f) {
     if (!hasGiveWeapon() || f.repairExhausted) return;
+    // 0.5.13-dev launcher hold: a fighter with a live launcher role (anti-air gunner, vehicle buster) is owned
+    // by the role upkeep. queueLauncherEquip re-equips his launcher on its own bounded budget; when that budget
+    // is spent and he reads nothing in hand twice, or the launcher is not fired within the grace, the upkeep
+    // ends the role through failLauncherRole, whose endLauncherRole restores the loadout with the rounds
+    // carried. The repair chain must not run beside it: in the 2026-12-27 log both re-equipped the same launcher
+    // seconds apart (repair re-equip 2/3 at 03:13:37.454, AA "has launcher in hand -> aircraft" at
+    // 03:13:37.830) and a repair then replaced a launcher that still tracked 10 rounds with an ordinary gun
+    // ("replaced by a repair 5").
+    if (f.launcherHash != 0) return;
     // 0.5.13 follow-up F2: never start a repair episode while a recheck for this fighter is pending or was just
     // posted (a tracked launcher's recheck chain); the empty pass used to start a fresh episode mid-chain.
     if (recheckPendingFor(f.h)) return;
@@ -3774,6 +3978,15 @@ void applyAmmoResults() {
                 f.launcherInHand = (r.weapon == WPN_ARMED);
                 f.launcherEquipPending = false;
                 f.launcherGives = 0;
+                f.launcherEquipSpent = false;
+                f.launcherSpentAt = -1e9;
+                f.launcherEmptyReads = 0;
+                f.launcherSeenRounds = -1;  // resupply: fresh count, launcherNoteRounds reads it on the next pass
+                f.launcherSeenHash = 0;
+                f.launcherHandAt = f.launcherInHand ? g_elapsed : -1e9;
+                f.launcherLostAt = -1e9;
+                f.launcherLostAfter = -1.0;
+                f.launcherLostDist = -1.f;
                 f.launcherRoleSeq = r.seq;
                 f.resupplyTrackFails = 0;
                 ++g_launcherResupplies;
@@ -3815,6 +4028,15 @@ void applyAmmoResults() {
                         f.launcherHash = r.launcherHash;
                         f.gunHash = r.launcherHash;
                         f.launcherRoleSeq = r.seq;
+                        f.launcherSeenRounds = -1;
+                        f.launcherSeenHash = 0;
+                        f.launcherEquipSpent = false;
+                        f.launcherSpentAt = -1e9;
+                        f.launcherEmptyReads = 0;
+                        f.launcherHandAt = g_elapsed;
+                        f.launcherLostAt = -1e9;
+                        f.launcherLostAfter = -1.0;
+                        f.launcherLostDist = -1.f;
                         ++g_launcherConfirmed;
                         if (ammoWarnDue(AMMO_WARN_LAUNCHER))
                             logf(KEROSENE_LOG_INFO, "launcher: faction %d fighter armed with launcher %08X", f.faction,
@@ -3829,7 +4051,12 @@ void applyAmmoResults() {
             f.launcherEquipPending = false;
             if (r.launcherOk) {
                 f.launcherInHand = true;
-                f.launcherGives = 0;  // confirmed in hand: the attempt budget resets (0.5.13 review B1)
+                // 0.5.13-dev launcher hold: the attempt budget is NOT reset here any more. The 2026-12-27 log
+                // shows every re-equip answering in hand (tracked launcher read OK on weapon 0 at once) and
+                // weapon 0 back to "not the tracked launcher" within one 3 s AA pass (the held hash is not
+                // visible to the addon, so which gun that is stays an inference), so only tracked launcher
+                // rounds going down (launcherNoteRounds: the launcher really fired) resets the attempts.
+                f.launcherHandAt = g_elapsed;
                 if (ammoWarnDue(AMMO_WARN_LAUNCHER))
                     logf(KEROSENE_LOG_INFO, "launcher: faction %d fighter's launcher %08X confirmed in hand",
                          f.faction, unsigned(r.launcherHash));
@@ -3896,14 +4123,33 @@ void ammoEmptyPass() {
         // carry-over repair), never as armed and never as empty; trackedRounds == 0 is a dry gun and goes to the
         // ordinary When Empty handling.
         int32_t trackedRounds = -1;
-        if (rc == KEROSENE_BAD_ARG && f.gunHash && hasAmmoGet()) {
+        // 0.5.13-dev launcher hold: a random carrier's tracked launcher (gunHash is a launcher, no role:
+        // launcherHash == 0) is read on every check, held or not, so the episode line and the fired-rounds count
+        // work for him too. A role fighter's launcher rounds (launcherHash) are read the same way; the AA pass
+        // notes them too while he is up.
+        const bool randomLauncher = f.launcherHash == 0 && f.gunHash != 0 && isLauncherRoleHash(f.gunHash);
+        if ((rc == KEROSENE_BAD_ARG || randomLauncher) && f.gunHash && hasAmmoGet()) {
             int32_t tracked = 0;
             if (g_api->ped_ammo_get(g_api->context, f.h, f.gunHash, &tracked) == KEROSENE_OK) trackedRounds = tracked;
+        }
+        if (f.launcherHash != 0) {
+            int32_t roleRounds = -1;
+            if (launcherTrackedRounds(f, f.launcherHash, &roleRounds)) launcherNoteRounds(f, f.launcherHash, roleRounds);
+        } else if (randomLauncher && trackedRounds >= 0) {
+            launcherNoteRounds(f, f.gunHash, trackedRounds);
         }
         if (rc == KEROSENE_OK && total > 0) {
             // Rounds again (resupply landed, or picked a weapon up): clear the empty state quietly. 0.5.12 review:
             // a real gun is in hand again, so the bat-only / unarmed flags and the CHASE pin go too.
             clearNoGunFlags(f);
+            // 0.5.13-dev launcher hold: the tracked launcher reads in hand with rounds again: close the episode.
+            if (f.launcherLostAt > -1e8) {
+                f.launcherLostAt = -1e9;
+                f.launcherLostAfter = -1.0;
+                f.launcherLostDist = -1.f;
+                f.launcherHandAt = g_elapsed;
+                if (f.launcherHash != 0 || randomLauncher) ++g_launcherRecovered;
+            }
             if (f.ammoResupplyCounting) {
                 f.ammoResupplyCounting = false;
                 ++g_ammoResupplied;  // counted here, on the UI fiber, once the worker's refill is visible
@@ -3944,6 +4190,18 @@ void ammoEmptyPass() {
             // / Resupply behaviour - queueing an arm check there could hand it fresh T0 guns and undo that. One
             // check per empty episode, then one re-check every 10 s while it is still marked unarmed (the re-check
             // skips the deferral and is not counted again in the summary).
+            // 0.5.13-dev launcher hold diagnostics: a random carrier's tracked launcher with rounds left is out
+            // of hand while he holds another gun (UNSUPPORTED) or nothing (BAD_ARG). One line per episode window
+            // so the next log tells whether it comes back into the hand or stays away.
+            if (randomLauncher && trackedRounds > 0) {
+                if (f.launcherLostAt < -1e8) {
+                    f.launcherLostAt = g_elapsed;
+                    f.launcherLostAfter = f.launcherHandAt > -1e8 ? g_elapsed - f.launcherHandAt : -1.0;
+                    f.launcherLostDist = -1.f;
+                    ++g_launcherLost;
+                }
+                launcherEpisodeLine(f, "random carrier", "none", -1.f, trackedRounds, int(rc));
+            }
             // 0.5.13 final review M-B: nothing in hand with the fighter never having reached the empty state (tracked
             // gun unconfirmed, or untracked): one budgeted repair episode (exponential back-off, hard cap, then one
             // bat attempt at most). A fighter Kerosene stripped mid-episode or holding the bat / its re-given
@@ -11470,6 +11728,10 @@ void updateAirWaves(double dt) {
 // Non-law factions put their nearest two (three at tier 3+) gunners on an incoming air-wave aircraft.
 constexpr float kAaTrigger = 300.f;
 constexpr float kAaKeep = 400.f;
+// 0.5.13-dev launcher hold (review round 2): new anti-air gunners one aircraft may take this war (g_aaPicksByAir):
+// 2-3 slots of fresh gunners per circling aircraft, so one aircraft that outlasts the re-equip budget of its
+// crews cannot churn through the whole faction.
+constexpr int kAaPicksPerAircraftMax = 6;
 struct AaCrew {
     int airIndex = -1;
     KeroHandle gunners[3] = {};
@@ -11477,6 +11739,11 @@ struct AaCrew {
     double graceUntil = 0.0;  // 0.5.13 review B4: short grace while the aircraft is briefly lost (no churn)
 };
 AaCrew g_aa[kMaxFactions];
+// 0.5.13-dev launcher hold (review round 2): aircraft index -> new anti-air gunners picked for it this war (bound
+// kAaPicksPerAircraftMax, see updateAntiAir). Kept for the whole war, across crew drops and crew changes, so one
+// aircraft that outlasts the re-equip budget of several crews cannot churn through the faction's fighters; cleared
+// with the other AA roles (clearAaRoles at war start and stop).
+std::vector<std::pair<int, int>> g_aaPicksByAir;
 double g_aaTimer = 0.0;
 
 struct AaArmCtx {
@@ -11576,6 +11843,7 @@ void clearAaRoles() {
     for (Fighter& f : g_fighters)
         if (f.aaRole) f.aaRole = false;
     for (int i = 0; i < kMaxFactions; ++i) g_aa[i] = AaCrew{};
+    g_aaPicksByAir.clear();  // 0.5.13-dev launcher hold: the per-aircraft pick bound is per war
     g_aaGunners = 0;
 }
 
@@ -11654,13 +11922,19 @@ KeroHandle aircraftPilot(const AircraftRun& a) {
 // ped, so the launcher is in hand only when the tracker holds the launcher HASH (ped_ammo_get(hash) OK) AND the
 // weapon in hand is the tracked one (ped_ammo_get(ped, 0) OK). 0.5.13 review B3: a tracked rifle in hand also
 // answers OK to the weapon-0 read alone, so the hash read is required too (never mistake a rifle for the
-// launcher). Without finite tracking there is no read: the equipped give of the arm job is trusted.
-bool launcherInHandNow(const Fighter& f) {
+// launcher). 0.5.13-dev launcher hold: the weapon-0 return code is handed back in weapon0Rc: OK = the tracked
+// launcher is the gun in hand, 11 (UNSUPPORTED) = another gun is held or he is unarmed (which gun is not visible
+// to the addon), 2 (BAD_ARG) = no held value at all. Without finite tracking there is no read: the equipped give
+// of the arm job is trusted.
+bool launcherInHandNow(const Fighter& f, int* weapon0Rc = nullptr) {
+    if (weapon0Rc) *weapon0Rc = KEROSENE_UNSUPPORTED;
     if (!warAmmoOn() || !hasAmmoGet() || !f.launcherHash) return true;
     if (!g_api) return false;
     int32_t tracked = 0, total = 0;
-    return g_api->ped_ammo_get(g_api->context, f.h, f.launcherHash, &tracked) == KEROSENE_OK &&
-           g_api->ped_ammo_get(g_api->context, f.h, 0u, &total) == KEROSENE_OK;
+    const bool has = g_api->ped_ammo_get(g_api->context, f.h, f.launcherHash, &tracked) == KEROSENE_OK;
+    const int rc0 = g_api->ped_ammo_get(g_api->context, f.h, 0u, &total);
+    if (weapon0Rc) *weapon0Rc = rc0;
+    return has && rc0 == KEROSENE_OK;
 }
 
 // 0.5.13 review B4: an aircraft that is briefly lost (left the keep radius, pilot read failed, going down) does
@@ -11798,7 +12072,19 @@ void updateAntiAir() {
         const bool aircraftChanged = crew.airIndex != air->index;
         if (aircraftChanged) crew.airIndex = air->index;
         AaArmCtx* arm = nullptr;
-        while (crew.gunnerCount < wanted) {
+        // 0.5.13-dev launcher hold (review round 2): at most kAaPicksPerAircraftMax new gunners per aircraft this
+        // war (g_aaPicksByAir, not reset by crew drops); a man at the per-war cap (kLauncherEquipTotalMax) is
+        // never picked again.
+        int* picksUsed = nullptr;
+        for (auto& e : g_aaPicksByAir)
+            if (e.first == air->index) picksUsed = &e.second;
+        if (!picksUsed) {
+            if (g_aaPicksByAir.size() < 256) {
+                g_aaPicksByAir.emplace_back(air->index, 0);
+                picksUsed = &g_aaPicksByAir.back().second;
+            }
+        }
+        while (crew.gunnerCount < wanted && picksUsed && *picksUsed < kAaPicksPerAircraftMax) {
             size_t pick = size_t(-1);
             float best = 1e9f;
             for (size_t i = 0; i < g_fighters.size(); ++i) {
@@ -11814,6 +12100,7 @@ void updateAntiAir() {
                     continue;
                 if (g_elapsed < f.launcherCooldownUntil) continue;
                 if (f.launcherFails >= kLauncherFailsMax) continue;  // 0.5.13 review M1: failed launcher roles
+                if (f.launcherEquipTotal >= kLauncherEquipTotalMax) continue;  // 0.5.13-dev: out of re-equip budget for good
                 const float d = dist3(f.pos, air->pos);
                 if (d < best) {
                     best = d;
@@ -11829,8 +12116,18 @@ void updateAntiAir() {
             f.launcherInHand = false;
             f.launcherEquipPending = false;
             f.launcherGives = 0;
+            f.launcherEquipSpent = false;
+            f.launcherSpentAt = -1e9;
+            f.launcherEmptyReads = 0;
+            f.launcherSeenRounds = -1;
+            f.launcherSeenHash = 0;
+            f.launcherLostAt = -1e9;
+            f.launcherLostAfter = -1.0;
+            f.launcherLostDist = -1.f;
+            f.launcherOrder = "none";
             f.orderedPlayer = false;  // 0.5.13 wanted alliance: AA gunners are ordered at the pilot, not the player
             crew.gunners[crew.gunnerCount++] = f.h;
+            ++*picksUsed;
             if (!arm) arm = new AaArmCtx;
             arm->epoch = g_warEpoch.load();
             arm->peds.push_back(f.h);  // only newly added gunners are armed
@@ -11848,6 +12145,14 @@ void updateAntiAir() {
                     nf->launcherHash = 0;
                     nf->launcherInHand = false;
                     nf->launcherEquipPending = false;
+                    nf->launcherEquipSpent = false;
+                    nf->launcherSpentAt = -1e9;
+                    nf->launcherEmptyReads = 0;
+                    nf->launcherSeenRounds = -1;
+                    nf->launcherSeenHash = 0;
+                    nf->launcherLostAt = -1e9;
+                    nf->launcherLostAfter = -1.0;
+                    nf->launcherLostDist = -1.f;
                     nf->launcherSavedRounds = -1;  // 0.5.13 review F: no pre-launcher count kept for an arm that never ran
                     nf->launcherCooldownUntil = g_elapsed + 2.0;
                     for (int k = 0; k < crew.gunnerCount && k < 3; ++k)
@@ -11876,27 +12181,33 @@ void updateAntiAir() {
         liveGunners += crew.gunnerCount;
         // Refresh the fight order every 3 s. 0.5.13: the target is the live pilot's ped handle (ped_fight accepts
         // only a taskable ped; the old air->veh fallback always answered BAD_HANDLE). A dry gunner is left to When
-        // Empty (Melee bat, or the run back to the anchor / launcher resupply: ammoWalkingBack). The launcher has
-        // to be the weapon in hand: if the tracker says another weapon is held, the gunner is not ordered to
-        // fight this pass and a worker re-equip puts the tracked launcher back in hand (no ammo set, no refill);
-        // after kLauncherEquipMax unconfirmed attempts the role ends (queueLauncherEquip / applyAmmoResults).
+        // Empty (Melee bat, or the run back to the anchor / launcher resupply: ammoWalkingBack). 0.5.13-dev
+        // launcher hold: weapon 0 answers OK only while the tracked launcher is the gun in hand, and in the
+        // 2026-12-27 log it was back to "not the tracked launcher" within a pass of every re-equip (which gun the
+        // game has in hand is not visible to the addon: an inference, not a fact). So "not in hand" is not a lost
+        // launcher: the role upkeep (launcherRoleUpkeep) keeps the launcher tracked, spends at most
+        // kLauncherEquipMax re-equips per role (fresh only when tracked rounds go down = the launcher fired), and
+        // once the budget is spent retires the role through failLauncherRole (normal restore, long cooldown)
+        // after the grace or two empty-handed reads, so a gunner is never left on a sidearm in a crew slot.
         for (int k = 0; k < crew.gunnerCount; ++k) {
             Fighter* f = fighterForHandle(crew.gunners[k]);
             if (!f || !f->alive || f->despawned) continue;
             if (ammoWalkingBack(*f) || f->ammoEmptyAction == 0) continue;  // dry: When Empty owns him
             if (f->launcherHash == 0) continue;  // arm result not back yet, or no launcher landed
+            int32_t rounds = -1;
+            if (launcherTrackedRounds(*f, f->launcherHash, &rounds)) launcherNoteRounds(*f, f->launcherHash, rounds);
             if (f->launcherEquipPending && g_elapsed - f->launcherEquipAt < 4.0) continue;
-            if (!launcherInHandNow(*f)) {
-                queueLauncherEquip(*f);
-                continue;
-            }
-            if (!f->launcherInHand) {
+            const float airDist = dist3(f->pos, air->pos);
+            int rc0 = KEROSENE_UNSUPPORTED;
+            const bool inHand = launcherInHandNow(*f, &rc0);
+            if (!launcherRoleUpkeep(*f, "anti-air", "aircraft", airDist, inHand, rc0, rounds)) continue;
+            if (inHand && !f->launcherInHand) {
                 f->launcherInHand = true;
-                f->launcherGives = 0;
                 if (ammoWarnDue(AMMO_WARN_LAUNCHER))
                     logf(KEROSENE_LOG_INFO, "launcher: faction %d AA gunner has launcher %08X in hand -> aircraft",
                          f->faction, unsigned(f->launcherHash));
             }
+            launcherNoteOrder(*f, "aircraft", airDist);
             if (g_api->ped_fight(g_api->context, f->h, pilot) == KEROSENE_OK) ++g_launcherAirOrders;
         }
     }
@@ -11985,12 +12296,19 @@ bool launcherVehicleOrderPass(Fighter& f, const std::vector<VehicleTarget>& targ
         ++g_launcherFootOrders;  // no vehicle in range: normal foot targeting below
         return false;
     }
-    if (!launcherInHandNow(f)) {
-        // Launcher holstered or another gun in hand: ask the worker to put the tracked launcher back in hand
-        // (re-equip only, no ammo set and no refill) and let the normal foot order run this pass.
-        queueLauncherEquip(f);
-        return false;
-    }
+    // 0.5.13-dev launcher hold (review round 2): same episode bookkeeping as the AA pass. "Not in hand" is not a
+    // lost launcher: the launcher stays tracked in the inventory with its rounds and the re-equip budget is
+    // bounded. A buster without the launcher in hand does NOT get the vehicle order: this pass returns false and
+    // the normal foot order runs as before 0.5.13-dev (he keeps the launcher and fights with whatever he has).
+    // Once the budget is spent, launcherRoleUpkeep ends the role through failLauncherRole (restore + long
+    // cooldown) after the grace or two empty-handed reads, and the foot order resumes with his ordinary gun.
+    int32_t rounds = -1;
+    if (launcherTrackedRounds(f, f.launcherHash, &rounds)) launcherNoteRounds(f, f.launcherHash, rounds);
+    int rc0 = KEROSENE_UNSUPPORTED;
+    const bool inHand = launcherInHandNow(f, &rc0);
+    if (!launcherRoleUpkeep(f, "vehicle", "vehicle", dist, inHand, rc0, rounds)) return false;
+    if (!inHand) return false;  // no launcher in hand: normal foot order below
+    launcherNoteOrder(f, "vehicle", dist);
     if (g_api->ped_fight(g_api->context, f.h, vt) == KEROSENE_OK) {
         if (!f.launcherInHand) {
             f.launcherInHand = true;
@@ -12448,6 +12766,7 @@ void startWar() {
     g_launcherConfirmed = g_launcherAirOrders = g_launcherVehicleOrders = g_launcherFootOrders = 0;
     g_launcherEquipOrders = g_launcherResupplies = g_launcherDrySkips = g_launcherAssigns = 0;
     g_launcherRoleEnds = g_launcherArmFails = 0;
+    g_launcherLost = g_launcherRecovered = g_launcherRoundsFired = g_launcherEquipSpent = 0;
     g_resupplyQueued = g_resupplyFailed = g_resupplyDied = 0;
     // 0.5.13 launcher frequency: per-war counters and permit reservations start clean (an in-flight token from
     // the previous war sees the epoch bump below and never touches these counts).
@@ -12817,6 +13136,10 @@ void stopWar(const char* reason) {
     const int lEquips = g_launcherEquipOrders, lResupplies = g_launcherResupplies;
     const int lDrySkips = g_launcherDrySkips, lAssigns = g_launcherAssigns;
     const int lRoleEnds = g_launcherRoleEnds, lArmFails = g_launcherArmFails;
+    // 0.5.13-dev launcher hold: "not in hand" episodes opened and closed again, re-equip budgets spent (role
+    // kept, launcher stays tracked), and tracked launcher rounds that went down (the game really fired it).
+    const int lHoldLost = g_launcherLost, lHoldRecovered = g_launcherRecovered;
+    const int lHoldSpent = g_launcherEquipSpent, lHoldFired = g_launcherRoundsFired;
     const int rQueued = g_resupplyQueued, rFailed = g_resupplyFailed, rDied = g_resupplyDied;
     // 0.5.13 launcher frequency summary: configured share, launchers landed by source, limit refusals, AA
     // assignments during a truce.
@@ -13069,6 +13392,11 @@ void stopWar(const char* reason) {
          "re-equip orders %d, launcher resupplies %d, dry skipped %d, role ends %d, arm fails %d",
          lAssigns, lConfirmed, lAirOrders, lVehOrders, lFootOrders, lEquips, lResupplies, lDrySkips, lRoleEnds,
          lArmFails);
+    if (lHoldLost > 0 || lHoldRecovered > 0 || lHoldSpent > 0 || lHoldFired > 0)
+        logf(KEROSENE_LOG_INFO,
+             "launcher hold: lost %d, recovered %d, replaced %d, re-equip budget spent %d, launcher rounds fired %d "
+             "(episode lines at most every %.0f s per fighter)",
+             lHoldLost, lHoldRecovered, lRepairReplaced, lHoldSpent, lHoldFired, kLauncherEpisodeLineS);
     if (ammoEmpty > 0)
         logf(KEROSENE_LOG_INFO,
              "ammo: resupply outcomes: queued %d, succeeded %d, failed %d, died before refill %d", rQueued,
@@ -13310,6 +13638,7 @@ void retargetStep() {
                 KeroVec3 here{};
                 pedCurrentPos(f, here);  // 0.5.13 review f: hold at the current ped position, not a stale poll
                 g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
+                launcherNoteOrder(f, "hold", -1.f);
                 if (truceHold) f.truceGoTo = true;
                 if (playerHold) {
                     f.orderedPlayer = false;
@@ -13346,6 +13675,7 @@ void retargetStep() {
             ++j.noGunOrders;
             ++j.noGunMelee;
         }
+        launcherNoteOrder(f, f.meleeFallback ? "bat fight" : "foot fight", -1.f);
         g_api->ped_fight(g_api->context, f.h, target);
     }
     if (j.cursor >= j.handles.size()) {
@@ -13534,12 +13864,14 @@ const char* issueFighterOrder(Fighter& f) {
     const KeroHandle target = chooseTarget(f, g_havePlayer);
     if (handleValid(target)) {
         g_api->ped_fight(g_api->context, f.h, target);
+        launcherNoteOrder(f, "foot fight", -1.f);
         f.orderedPlayer = sameHandle(target, g_player);
         return "normal target";
     }
     KeroVec3 here{};
     pedCurrentPos(f, here);
     g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
+    launcherNoteOrder(f, "hold", -1.f);
     f.orderedPlayer = false;
     ++g_hostileHold;
     return "hold order";
@@ -13571,6 +13903,7 @@ void processPlayerReissues() {
                 const KeroHandle pilot = air ? aircraftPilot(*air) : KeroHandle{};
                 if (air && handleValid(pilot) && g_api->ped_fight(g_api->context, f.h, pilot) == KEROSENE_OK) {
                     ++g_reissued;
+                    launcherNoteOrder(f, "aircraft", dist3(f.pos, air->pos));
                     if (done++ < 4 && ammoWarnDue(AMMO_WARN_FIGHTS))
                         logf(KEROSENE_LOG_INFO, "hostile: faction %d AA gunner re-ordered after a clear -> aircraft %d",
                              f.faction, air->index);
@@ -14406,6 +14739,7 @@ void pursuitPass(double dt) {
                     ++g_engagedCount;  // engaged fighters accrue no pursuit failures
                     if (orders < kPursuitBudget) {
                         g_api->ped_fight(g_api->context, f.h, tPed);
+                        launcherNoteOrder(f, "pursuit fight", d);
                         ++orders;
                         ++g_pursuitOrders;
                         ++g_pursuitFights;
@@ -14429,6 +14763,7 @@ void pursuitPass(double dt) {
                         point.y = tPos.y + uy * engage + ux * lateral;
                         point.z = tPos.z;
                         g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
+                        launcherNoteOrder(f, "pursuit move", d);
                         ++orders;
                         ++g_pursuitOrders;
                     }
@@ -16144,6 +16479,17 @@ void backupOrderPass() {
                     f.launcherArmTried = true;
                     f.launcherInHand = false;
                     f.launcherEquipPending = false;
+                    f.launcherGives = 0;
+                    f.launcherEquipSpent = false;
+                    f.launcherSpentAt = -1e9;
+                    f.launcherEmptyReads = 0;
+                    f.launcherSeenRounds = -1;
+                    f.launcherSeenHash = 0;
+                    f.launcherHandAt = -1e9;
+                    f.launcherLostAt = -1e9;
+                    f.launcherLostAfter = -1.0;
+                    f.launcherLostDist = -1.f;
+                    f.launcherOrder = "none";
                     break;
                 }
             }
@@ -19889,6 +20235,7 @@ void addonShutdown() {
     g_upgradeRearmed = 0;
     for (int i = 0; i < kMaxFactions; ++i) g_launcherPermits[i].store(0);  // queued/result permits are dropped above
     g_launcherRepairReplaced.store(0);
+    g_launcherLost = g_launcherRecovered = g_launcherRoundsFired = g_launcherEquipSpent = 0;
     resetWaveReserve(g_warEpoch.load());  // 0.5.13 review M1
     {
         std::lock_guard<std::mutex> lock(g_ammoResultMutex);
