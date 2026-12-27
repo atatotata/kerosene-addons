@@ -1754,16 +1754,44 @@ constexpr double kAirEmptyGraceS = 4.0;        // Circle & shoot: leave after th
 // every non-LAND mode to minHeight 40) at a normal speed, then LANDs once horizontally within kAirApproachNearDist
 // and descends; the passengers only rappel below kAirDropAlt (15 m: well under the old 40 m trigger, about a
 // three-storey fall at worst and usually far less with the rappel rope, a height peds are expected to survive in
-// this game - unverified), while within kAirDropNearDist of the anchor. The approach limit scales with distance
-// and is capped (kAirApproachMaxS + kAirLandSeconds <= 60 s); a timeout never drops: the helicopter falls back
-// once to Circle & shoot with its gunners still aboard.
+// this game - unverified), while within kAirDropNearDist of the anchor. A timeout never drops: the helicopter falls
+// back once to Circle & shoot with its gunners still aboard.
+// 0.5.13-dev air approach: no decision is taken from an unread position. The aircraft position is the real spawn
+// point until the 1 Hz vehicle_info watch delivers a read (posOk); the approach start, the near-anchor LAND and the
+// drop check all require posOk. Host air_task numbers (api_air_task): GOTO = TASK_HELI_MISSION goslow/goto with
+// speed as given, arrival radius 20 m, maxHeight int(altitude) and minHeight 40 (so 40/40 at kAirApproachAlt); LAND
+// = mission 20 with speed 15, radius 20 m, maxHeight 0 / minHeight 0, i.e. the game picks its own cruise height and
+// climbs (the old build issued LAND at 0-11 m measured anchor-to-anchor from 200+ m out, so the heli climbed to
+// 90-140 m and the fixed 15 s descent limit expired).
 constexpr float kAirApproachAlt = 40.f;        // GOTO altitude cap for the approach
 constexpr float kAirApproachSpeed = 30.f;      // GOTO speed for the approach (normal cruise)
-constexpr float kAirApproachNearDist = 30.f;   // horizontally this close to the anchor: issue LAND
+constexpr float kAirApproachNearDist = 30.f;   // horizontally this close to the anchor: issue LAND (GOTO radius is 20)
 constexpr float kAirDropAlt = 15.f;            // drop only below this altitude above ground
 constexpr float kAirDropNearDist = 25.f;       // ... and within this horizontal distance of the anchor
-constexpr float kAirApproachMinS = 12.0;       // approach limit floor (also used when spawn distance is unknown)
-constexpr float kAirApproachMaxS = 45.0;       // approach limit cap; + kAirLandSeconds final descent = 60 s bound
+// Limits: scale with distance, height and speed. Approach: distance at 15 m/s effective (half the 30 m/s GOTO
+// speed) + (alt - 40 m) at 3 m/s + 5 s, clamp 12-45 s. Descent: near distance at 10 m/s effective (LAND 15 m/s)
+// + alt at 3 m/s + 4 s, clamp 12-40 s. While altitude really falls between watch reads (kAirFallDrop per read) the
+// current limit grows by kAirFallBonusS per read up to its hard cap: 55 s approach, 45 s descent. Worst case per
+// landing attempt is therefore 55 + 45 = 100 s before the clean fallback; a typical 220 m approach from 70 m is
+// about 31 s + about 30 s.
+constexpr float kAirApproachMinS = 12.f;
+constexpr float kAirApproachMaxS = 45.f;
+constexpr double kAirApproachHardS = 55.0;     // hard cap with the falling-altitude extension
+constexpr float kAirLandMinS = 12.f;
+constexpr float kAirLandMaxS = 40.f;           // computed final-descent limit cap
+constexpr double kAirLandHardS = 45.0;         // hard cap with the falling-altitude extension
+constexpr float kAirFallDrop = 1.5f;           // altitude drop per 1 Hz watch read that counts as really falling
+constexpr double kAirFallBonusS = 4.0;         // limit extension granted per watch while altitude really falls
+// Orbit bound: the circle centre may sit at most zone radius + kAirCircleCentrePad from the zone centre (the zone
+// is the war's active area; adding the 50 m circle radius lets the orbit still touch the zone edge, 100 m at the
+// smallest 50 m zone, 170 m at the default 120 m zone, 350 m at the largest 300 m zone, inside kAaKeep 400 m).
+// A circling aircraft farther than zone radius + kAirCircleDriftPad (twice the circle radius: still reachable by a
+// legal clamped orbit at zone radius + pad centre) for kAirCircleDriftS despite the 10 s re-orders leaves through
+// the normal leave path and frees its slot (not counted lost).
+constexpr float kAirCircleCentrePad = kAirCircleRadius;
+constexpr float kAirCircleDriftPad = 2.f * kAirCircleRadius;
+constexpr double kAirCircleDriftS = 18.0;
+constexpr double kAirCircleCentreLogS = 10.0;  // rate limit of the clamped-centre log line
 constexpr double kAirRappelHoldRefreshS = 4.0; // re-issue LAND at the anchor while passengers use the ropes
 constexpr float kAirRappelGroundAlt = 2.5f;    // a passenger out of the aircraft this low counts as down
 constexpr double kAirRappelWaitS = 15.0;       // bounded hold: leave even if a passenger never gets down
@@ -1773,7 +1801,6 @@ constexpr double kAirCombatRefreshS = 15.0; // 0.5.13 review 5: forced re-order 
 constexpr double kAirOrderRefreshS = 4.0;  // 0.5.13 air combat: passenger re-order interval (ped_fight no longer restarts every tick)
 constexpr float kAirCloserSwap = 12.f;     // 0.5.13 air combat: swap a valid target early when the new one is this much closer
 constexpr double kAirTaskSeconds = 10.0;
-constexpr double kAirLandSeconds = 15.0;    // 0.5.13-dev landing repair: max final descent wait after LAND is issued (no drop on timeout)
 constexpr double kAirLowSeconds = 10.0;
 
 enum AirState { AIR_FLY = 0, AIR_LAND, AIR_RAPPEL, AIR_CIRCLE, AIR_LEAVE };
@@ -1854,6 +1881,10 @@ struct AircraftRun {
     double stateTimer = 0.0, taskTimer = 0.0, watchTimer = 0.0, lowTimer = 0.0;
     float altitude = 0.f, dist = 0.f, spawnDist = 0.f;
     bool exists = true;
+    // 0.5.13-dev air approach: posOk is set by the first successful vehicle_info watch read. a.pos / a.altitude
+    // start at the real spawn point/height (r.spawnPos / r.altitude, never the anchor) and are only overwritten by
+    // that read; approach start, near-anchor LAND and the drop check require posOk.
+    bool posOk = false;
     bool pilotOk = true;
     bool pilotLogged = false;
     bool crewConverted = false;
@@ -1913,7 +1944,10 @@ struct AircraftRun {
     // read-only here, and their done flags, indexed 0..rappelCount-1).
     float leaveDirX = 1.f, leaveDirY = 0.f;
     bool landFinal = false;
-    double landApproachLimit = 0.0;
+    double landApproachLimit = 0.0, landDescentLimit = 0.0;
+    float landPrevAlt = -1.f;               // altitude at the previous watch read while in AIR_LAND (-1 = none yet)
+    double circleDriftTimer = 0.0;          // AIR_CIRCLE: time spent beyond the drift distance from the zone
+    double circleLogAt = -1e9;              // rate limit for the clamped-centre log line
     KeroHandle rappelPed[kAirCrewCap] = {};
     // 0.5.13-dev round 3: per converted passenger, 0 = on the ropes (pending), 1 = down/outside alive (cleared,
     // armed, first order given), 2 = died or gone (flag cancelled), 3 = still aboard at hold timeout (despawned
@@ -1932,7 +1966,7 @@ struct AirSpawnResult {
     int crewCount = 0;
     float spawnDist = 0.f;
     float altitude = 0.f;
-    KeroVec3 home{};
+    KeroVec3 spawnPos{};  // 0.5.13-dev air approach: real spawn point (ctx->at), not the anchor
     char model[32] = {};
 };
 
@@ -1948,7 +1982,6 @@ struct AirSpawnCtx {
     KeroVec3 at{};
     float heading = 0.f;
     float spawnDist = 0.f;
-    KeroVec3 home{};
 };
 
 std::vector<AircraftRun> g_aircraft;
@@ -7923,7 +7956,7 @@ void airSpawnJob(void* user) {
     r.crewCount = made > kAirCrewCap ? kAirCrewCap : int(made);
     r.spawnDist = ctx->spawnDist;
     r.altitude = ctx->at.z;
-    r.home = ctx->home;
+    r.spawnPos = ctx->at;
     std::snprintf(r.model, sizeof r.model, "%s", ctx->modelName);
     {
         std::lock_guard<std::mutex> lock(g_airMutex);
@@ -7955,9 +7988,28 @@ bool airEnemyDist(const AircraftRun& a, int c, const KeroHandle& h, float& distO
     }
     return false;
 }
+// 0.5.13-dev air approach: largest horizontal distance of the circle centre from the zone centre.
+float airCircleCentreMax() { return float(g_radius) + kAirCircleCentrePad; }
+
+// 0.5.13-dev air approach: the circle centre is the enemy centroid, clamped to airCircleCentreMax() around the
+// live zone centre (Follow mode moves it; the 10 s re-order re-clamps); with no living enemy it is the zone centre
+// itself. The aircraft position is never used as the centre. A clamped centre is logged, rate limited.
 void airIssueCircle(AircraftRun& a) {
     KeroVec3 at{};
-    if (!enemyCentroid(a.faction, at)) at = a.pos;
+    if (!enemyCentroid(a.faction, at)) at = g_zoneCentre;
+    const float dx = at.x - g_zoneCentre.x, dy = at.y - g_zoneCentre.y;
+    const float d = std::sqrt(dx * dx + dy * dy);
+    const float maxD = airCircleCentreMax();
+    if (d > maxD) {
+        const float s = maxD / d;
+        at.x = g_zoneCentre.x + dx * s;
+        at.y = g_zoneCentre.y + dy * s;
+        if (g_elapsed - a.circleLogAt >= kAirCircleCentreLogS) {
+            a.circleLogAt = g_elapsed;
+            logf(KEROSENE_LOG_INFO, "air %d: circle centre %.0f m from zone clamped to %.0f m (zone radius %d m)",
+                 a.index, double(d), double(maxD), g_radius);
+        }
+    }
     if (at.z == 0.f) at.z = a.pos.z;
     g_api->air_task(g_api->context, a.veh, KEROSENE_AIR_CIRCLE, at, KEROSENE_HANDLE_NONE, 25.f,
                     kAirCircleRadius, kAirCircleAlt);
@@ -7981,9 +8033,20 @@ float airAnchorDist(const AircraftRun& a) {
     return std::sqrt(dx * dx + dy * dy);
 }
 
-float airApproachLimitFor(float dist) {
-    const float t = dist / kAirApproachSpeed * 2.5f + 6.f;
-    return t < kAirApproachMinS ? kAirApproachMinS : (t > kAirApproachMaxS ? kAirApproachMaxS : t);
+// Approach limit: horizontal distance at half the GOTO speed (turns, acceleration) plus the height above
+// kAirApproachAlt at 3 m/s plus 5 s, clamped to [kAirApproachMinS, kAirApproachMaxS] (hard cap kAirApproachHardS).
+double airApproachLimitFor(float dist, float alt) {
+    const float climb = alt > kAirApproachAlt ? (alt - kAirApproachAlt) / 3.f : 0.f;
+    const float t = dist / (kAirApproachSpeed * 0.5f) + climb + 5.f;
+    return double(t < kAirApproachMinS ? kAirApproachMinS : (t > kAirApproachMaxS ? kAirApproachMaxS : t));
+}
+
+// Final-descent limit (after LAND is issued): near distance at 10 m/s effective (LAND speed 15 m/s) plus the
+// altitude above ground at 3 m/s plus 4 s, clamped to [kAirLandMinS, kAirLandMaxS] (hard cap kAirLandHardS).
+double airDescentLimitFor(float dist, float alt) {
+    const float descent = alt > 0.f ? alt / 3.f : 0.f;
+    const float t = dist / 10.f + descent + 4.f;
+    return double(t < kAirLandMinS ? kAirLandMinS : (t > kAirLandMaxS ? kAirLandMaxS : t));
 }
 
 void airApproachTask(AircraftRun& a) {
@@ -7998,12 +8061,15 @@ void airApproachTask(AircraftRun& a) {
 // Landing timeout: never drop from height; fall back once to Circle & shoot with the gunners still aboard (their
 // seat guns are already set up) and let the Circle & shoot rules run from there (empty-crew leave, losses).
 void airLandFallback(AircraftRun& a, const char* why) {
-    logf(KEROSENE_LOG_INFO, "air %d: landing abandoned (%s timeout, alt %.0f m, %.0f m from anchor), "
+    logf(KEROSENE_LOG_INFO, "air %d: landing abandoned (%s, alt %.0f m, %.0f m from anchor), "
          "falling back to Circle & shoot", a.index, why, double(a.altitude), double(airAnchorDist(a)));
+    a.landFinal = false;
+    a.landPrevAlt = -1.f;
+    a.landDescentLimit = 0.0;
     airIssueCircle(a);
     a.state = AIR_CIRCLE;
     a.stateTimer = 0.0;
-    a.landFinal = false;
+    a.circleDriftTimer = 0.0;
 }
 
 // Safe drop reached: rappel the passengers, then hold at the anchor (AIR_RAPPEL) until they are on the ground.
@@ -8691,8 +8757,10 @@ void drainAircraft() {
         a.seatAuditAt = steadyNowSeconds() + kAirSeatAuditS;
         a.spawnDist = r.spawnDist;
         a.altitude = r.altitude;
-        a.dist = r.spawnDist;
-        a.pos = r.home;
+        a.dist = dist3(r.spawnPos, g_zoneCentre);
+        // 0.5.13-dev air approach: the real spawn point (ctx->at). Until the first vehicle_info watch read
+        // (posOk) this is the only position there is; the anchor is never stored as the aircraft position.
+        a.pos = r.spawnPos;
         std::snprintf(a.model, sizeof a.model, "%s", r.model);
         for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
             if (!handleValid(a.crew[i])) continue;
@@ -8762,6 +8830,7 @@ void updateAircraft(double dt) {
                 vehicleGone = true;
             } else {
                 a.exists = true;
+                a.posOk = true;  // 0.5.13-dev air approach: a real position read has arrived
                 a.pos = info.pos;
                 a.dist = dist3(info.pos, g_zoneCentre);
                 if (a.state == AIR_LEAVE) {  // 0.5.13-dev air leave: 1 Hz distance from the player for the removal check
@@ -8770,6 +8839,19 @@ void updateAircraft(double dt) {
                 }
                 const float h = g_api->entity_height_above_ground(g_api->context, a.veh);
                 a.altitude = h;
+                // 0.5.13-dev air approach: while the altitude really falls between watch reads (about 1 Hz), the
+                // current landing limit grows by kAirFallBonusS up to its hard cap. A hovering or climbing
+                // aircraft gets nothing, so a blocked or roofed anchor still times out at the computed limit.
+                if (a.state == AIR_LAND && h >= 0.f) {
+                    const bool falling = a.landPrevAlt >= 0.f && h <= a.landPrevAlt - kAirFallDrop;
+                    if (falling && !a.landFinal && h > kAirApproachAlt && a.landApproachLimit < kAirApproachHardS) {
+                        a.landApproachLimit = std::min(kAirApproachHardS, a.landApproachLimit + kAirFallBonusS);
+                    }
+                    if (falling && a.landFinal && h >= kAirDropAlt && a.landDescentLimit < kAirLandHardS) {
+                        a.landDescentLimit = std::min(kAirLandHardS, a.landDescentLimit + kAirFallBonusS);
+                    }
+                    a.landPrevAlt = h;
+                }
                 a.pilotOk = false;
                 if (handleValid(info.driver)) {
                     KeroPedInfoV1 ped{};
@@ -8814,35 +8896,53 @@ void updateAircraft(double dt) {
         }
         if (a.state == AIR_FLY) {
             if (g_escAirMode == 1) {
-                airApproachTask(a);  // 0.5.13-dev landing repair: GOTO the anchor low first, LAND only when close
-                a.state = AIR_LAND;
-                a.landFinal = false;
-                a.landApproachLimit = double(airApproachLimitFor(airAnchorDist(a)));
-                logf(KEROSENE_LOG_INFO, "air %d: landing approach to anchor (%.0f m away, limit %.0f s)", a.index,
-                     double(airAnchorDist(a)), a.landApproachLimit);
+                // 0.5.13-dev air approach: decide nothing from an unread position. The approach starts only once
+                // the first vehicle_info read (posOk) has given the real position; until then the aircraft keeps
+                // its spawn GOTO-less hover for a second or two.
+                if (a.posOk) {
+                    airApproachTask(a);  // GOTO the anchor low first, LAND only when close
+                    a.state = AIR_LAND;
+                    a.landFinal = false;
+                    a.landPrevAlt = -1.f;
+                    a.landDescentLimit = 0.0;
+                    const float d0 = airAnchorDist(a);
+                    a.landApproachLimit = airApproachLimitFor(d0, a.altitude);
+                    logf(KEROSENE_LOG_INFO,
+                         "air %d: landing approach to anchor (%.0f m away, alt %.0f m, limit %.0f s)", a.index,
+                         double(d0), double(a.altitude), a.landApproachLimit);
+                    a.stateTimer = 0.0;
+                }
             } else {
                 airIssueCircle(a);
                 a.state = AIR_CIRCLE;
+                a.stateTimer = 0.0;
+                a.circleDriftTimer = 0.0;
             }
-            a.stateTimer = 0.0;
         } else if (a.state == AIR_LAND) {
+            // 0.5.13-dev air approach: near-anchor LAND, drop and timeout checks use the watched real position and
+            // altitude only (posOk); the approach start already required it.
             const float hd = airAnchorDist(a);
             if (!a.landFinal) {
                 if (a.taskTimer >= kAirTaskSeconds) airApproachTask(a);
-                if (hd <= kAirApproachNearDist) {
+                if (!a.posOk) {
+                    // no real position read yet: keep flying the approach, decide nothing
+                } else if (hd <= kAirApproachNearDist) {
                     airLandingTask(a);
                     a.landFinal = true;
                     a.stateTimer = 0.0;
+                    a.landDescentLimit = airDescentLimitFor(hd, a.altitude);
+                    logf(KEROSENE_LOG_INFO, "air %d: LAND issued (alt %.0f m, %.0f m from anchor, descent limit %.0f s)",
+                         a.index, double(a.altitude), double(hd), a.landDescentLimit);
                 } else if (a.stateTimer >= a.landApproachLimit) {
-                    airLandFallback(a, "approach");
+                    airLandFallback(a, "approach timeout");
                 }
             } else {
                 if (a.taskTimer >= kAirTaskSeconds) airLandingTask(a);
-                const bool low = a.altitude >= 0.f && a.altitude < kAirDropAlt;
+                const bool low = a.posOk && a.altitude >= 0.f && a.altitude < kAirDropAlt;
                 if (low && hd <= kAirDropNearDist) {
                     airStartRappel(a);
-                } else if (a.stateTimer >= kAirLandSeconds) {
-                    airLandFallback(a, "descent");
+                } else if (a.stateTimer >= a.landDescentLimit) {
+                    airLandFallback(a, "descent timeout");
                 }
             }
         } else if (a.state == AIR_RAPPEL) {
@@ -9075,6 +9175,22 @@ void updateAircraft(double dt) {
                 if (allDead && a.emptyTimer >= kAirEmptyGraceS) {
                     rappelAircraftPassengers(a);
                     airStartLeaving(a, "no living passenger");
+                }
+            }
+            // 0.5.13-dev air approach: a circling aircraft that stays beyond zone radius + kAirCircleDriftPad
+            // (kAirCircleDriftS, although the 10 s re-order keeps aiming it at the clamped centre near the live
+            // zone) leaves through the normal leave path, so its slot frees; not counted as lost, no flapping
+            // (the timer resets inside the bound and AIR_FLY / AIR_LAND never accumulate it).
+            if (a.state == AIR_CIRCLE) {
+                const float dz = dist3(a.pos, g_zoneCentre);
+                const float driftMax = float(g_radius) + kAirCircleDriftPad;
+                if (!a.posOk || dz <= driftMax) a.circleDriftTimer = 0.0;
+                else a.circleDriftTimer += dt;
+                if (a.circleDriftTimer >= kAirCircleDriftS) {
+                    char why[96];
+                    std::snprintf(why, sizeof why, "drifted %.0f m from zone for %.0f s", double(dz),
+                                  a.circleDriftTimer);
+                    airStartLeaving(a, why);
                 }
             }
         } else {  // 0.5.13-dev air leave: AIR_LEAVE
@@ -11322,7 +11438,6 @@ void updateAirWaves(double dt) {
     ctx->at.z = kAirSpawnAlt;
     ctx->heading = angle + kPi;
     ctx->spawnDist = dist;
-    ctx->home = (faction >= 0 && faction < g_planCount) ? g_anchor[faction] : g_zoneCentre;
     ++g_airWavesSent;
     logf(KEROSENE_LOG_INFO, "air wave %d: %s for faction %d, tier %d", g_airWavesSent, name, faction, tier);
     g_airJobs.fetch_add(1);
