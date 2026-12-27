@@ -582,13 +582,23 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   gone. **Engaging:** every 3 s each gunner is ordered `ped_fight` onto the live pilot's ped
   handle (the pilot is re-read from the aircraft; the old vehicle-handle fallback always
   answered `KEROSENE_BAD_HANDLE` because `ped_fight` takes a taskable ped only; the pilot target is only a ped
-  that belongs to that aircraft's own `crew[]`). The launcher stays tracked by hash; the in-hand read (weapon 0, OK
-  only while that tracked gun is held) confirms it and feeds the log, but is no longer taken as proof the
-  launcher is lost (0.5.13-dev, unverified in game): the gunner keeps his aircraft order with whatever weapon the
-  game gives him and the launcher stays tracked in his inventory with its rounds. A worker re-equip
-  (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) is queued while he is not holding it, at most 3 per role
-  assignment and 8 per war; only tracked launcher rounds going down (he really fired it) resets that, and a spent
-  budget keeps the role with no further re-equips. A dry gunner goes through When Empty instead (see
+  that belongs to that aircraft's own `crew[]`). The launcher stays tracked by hash; the weapon-0 read (OK only
+  while that tracked gun is in hand; its return code 11 = another gun or unarmed, 2 = no held value, is logged)
+  confirms it and feeds the log, but is not taken as proof the launcher is lost (0.5.13-dev, unverified in game):
+  the addon cannot see which other gun is held, so a missed read is recorded as "not in hand", not as a proven
+  cause. A worker re-equip (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) is queued while he is not
+  holding it, at most 3 per role assignment and 8 per war; only tracked launcher rounds going down resets that.
+  Once the budget is spent the gunner keeps the aircraft order only for a short grace (8 s) or until two pass
+  reads with no held value at all; then the role ends through the failed-role path with a 120 s cooldown and the
+  normal restore runs (saved rounds carried), so he never stays on a sidearm in a crew slot. At most 6 new
+  gunners are picked per aircraft (reset when the crew takes another aircraft), and a fighter at the 8-per-war
+  cap is never picked again. A vehicle buster without the launcher in hand gets no vehicle order (his normal foot
+  order runs). New log lines (0.5.13-dev): `launcher hold: ... not in hand: episode ...`, at most every 10 s per
+  fighter, with fighter id, role, seconds since the last in-hand read, how long after that read the first missed
+  read came and the target distance then, the weapon-0 return code (0 tracked launcher in hand, 11 another gun or
+  unarmed, 2 nothing in hand), last order kind and age, target kind and distance, tracked rounds, in-vehicle and
+  in-combat flags; and a war summary `launcher hold: lost, recovered, replaced, re-equip budget spent, launcher
+  rounds fired` (a drop in tracked rounds is counted as fired; a baseline that rises on a refill is not). A dry gunner goes through When Empty instead (see
   [Finite ammo](#finite-ammo)). Whether the rockets
   hit the aircraft is up to the game. A crew whose aircraft is gone or has no valid pilot is held for a 10 s grace
   before it is released, so a short gap causes no crew churn and no role ends; an aircraft that still exists but is
@@ -694,7 +704,10 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
 - A friendly AA gunner on foot who targets the player is cleared with the normal wrapper and re-ordered at his
   aircraft next tick (role ends if no valid aircraft). Launcher re-equips have a per-fighter, per-war total cap of 8
   and 3 per role assignment, not reset by confirmation (since 0.5.13-dev only the launcher being fired resets
-  them); at the cap the role is kept and the fighter keeps his launcher in the inventory without more re-equips.
+  them); when the budget is spent the role is kept only for an 8 s grace or until two pass reads find nothing in
+  hand, then it ends through the failed-role path (restore with saved rounds, 120 s cooldown), at most 6 new
+  gunners are picked per aircraft, and a fighter at the per-war cap is never picked as a gunner again
+  (unverified in game).
 - The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
   a truce with no deaths for 60 s logs a diagnostic line.
 - Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order (and the seated-uncapped marker is cleared first). Firing from the seat is unverified in game. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints living passengers of live aircraft with seat combat on at end and failed calls. Car, boat and moving-war crews show the same seated-firing symptom in principle (armed the same way without vehicle-combat attributes) but were not changed.
@@ -1241,7 +1254,9 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   over instead of a fresh budget; the summary counts launchers replaced by a repair. That re-equip count carries
   across repair episodes. Since 0.5.13-dev (unverified in game) a fighter with a live launcher role (anti-air
   gunner, vehicle buster) is left to the role upkeep and no repair episode starts for him, so a launcher that is
-  merely not in the hand is not replaced; a random launcher carrier still goes through this repair. Every automatic repair (tracked-gun re-equip/carry-over, or an untracked empty-handed
+  merely not in the hand is not replaced; when his re-equip budget is spent the role itself ends through
+  `failLauncherRole` (restore with the saved rounds, long cooldown) instead of a repair, and a random launcher
+  carrier still goes through this repair. Every automatic repair (tracked-gun re-equip/carry-over, or an untracked empty-handed
   fighter) is a budgeted repair episode decided on the UI side: exponential
   back-off between episodes (10 s, 20 s, 40 s, ..., capped) and a hard cap of three episodes per fighter; after
   that no more guns are given to that fighter - at most one bat attempt, logged once. No new episode is started
