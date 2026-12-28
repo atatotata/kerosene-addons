@@ -1823,7 +1823,7 @@ int effectiveEscTierFor(int type) {
     return g_escTier.load();
 }
 // Arm/queue paths branch on the effective tier being set (escalation on, or the surge override for a partner).
-bool surgeTierGearOnFor(int type) { return g_escalation != 0 || (surgePartnerType(type) && g_surgeGear.load() != 0); }
+bool surgeTierGearOnFor(int type) { return effectiveEscTierFor(type) >= 0; }
 // Worker-safe: the T4 launcher draw frequency while the surge runs is at least High (index 2); the saved setting
 // (g_launcherFreqIdx) is never changed.
 int launcherFreqIdxForDraw() {
