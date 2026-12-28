@@ -652,6 +652,8 @@ int ammoMeleeTries = 0;
     // g_elapsed when configureFighter first configured this fighter
     int hostileFixes = 0;
     // correction attempts for targeting the player while friendly (0 = never detected)
+    int partnerFixes = 0;  // 0.5.13-dev partner safety: corrections for (likely) fighting the story partner
+    bool partnerHeldCounted = false;  // a clean partner probe after a correction was counted (held after correction)
     int forgetRetries = 0;   // ped_forget_player BAD_ARG (unsafe moment) retries for the current correction
     // 0.5.13 ally assist: a locally called ally Fighter (own side, never recruited/relocated/ordered by the war passes).
     bool allyAssist = false;
@@ -754,6 +756,7 @@ Fighter* findFighterByHandle(const KeroHandle& h);  // 0.5.13-dev perf spread: s
 void retargetStep();  // 0.5.13-dev perf spread: one budgeted step of the spread retarget pass
 int clearFighterTasks(Fighter& f, bool playerAlive);  // 0.5.13 ABI 1.15: ped_forget_player/ped_clear_tasks wrapper (non-const: forget OK resets hurtByPlayerLast)
 bool hasForgetPlayerApi();  // 0.5.13 ABI 1.15: ped_forget_player present (once-per-war API line reads it)
+enum { CLEAR_RESULT_OK = 0, CLEAR_RESULT_REFUSED = 1, CLEAR_RESULT_FAILED = 2 };  // clearFighterTasks results (0.5.13-dev: shared with the partner probe)
 bool retaliationWindowOpen(const Fighter& f);  // 0.5.13 review 6: open non-alliance retaliation window on foot
 bool isPartnerFaction(int i);  // defined with the recruit classifier; used by the truce matrix, enemy test and side helper
 void releaseTruceCop(Fighter& f, const char* why, bool died);
@@ -775,6 +778,12 @@ void updateWantedAlliance(bool warStarting);
 bool hasPedTargetsPlayer();
 // 0.5.13: ABI minor 14 ped_targets_player probe (defined with the probe)
 bool pedCurrentPos(const Fighter& f, KeroVec3& out);  // 0.5.13 review f: fresh ped position for hold orders
+// 0.5.13-dev partner safety: defined after the hostile-to-player probe or with their own passes; used earlier.
+int correctHostileFighter(Fighter& f, bool recur);  // shared correction tail (player probe + partner probe)
+bool wantsPlayer(int faction);
+bool isLawTypeFaction(int faction);
+const char* spawnKindName(int kind);
+bool isOurPed(KeroHandle h);
 void backupOrderPass();
 std::vector<Fighter> g_pending;
 std::mutex g_pendingMutex;
@@ -2264,6 +2273,134 @@ uint64_t modelKey(const char* name) {
     h2 = fmix64(h2);
     h1 += h2;
     return h1;
+}
+
+// ---- 0.5.13-dev partner safety (story partner: Jason or Lucia) -------------------------------------------------
+// The addon has no API call that names a ped's combat target (ped_targets_player is fixed to the player's ped) and
+// no relation write between an owned side and a non-player relationship group (player_side_relation/_ex only touch
+// the player's group). So the story partner is recognised by her story model (the game's own lead models,
+// modelKey("player_jason") / modelKey("player_lucia")), cached by handle and revalidated about once a second, and
+// protected in two ways: no war pass adopts, recruits, orders or targets her or a vehicle she is in; and fighters of
+// a side friendly to the player that are IN_COMBAT right next to her (or sharing her vehicle) while she is in
+// combat or was just hurt and no live enemy fighter is near them are corrected the same way a fighter targeting the
+// player is corrected. When her relationship group differs from the player's that is logged as the open cause.
+constexpr float kPartnerFindRadius = 60.f;   // peds_near_wide scan radius around the player while looking for her
+constexpr float kPartnerKeepRadius = 90.f;   // the cached partner is dropped beyond this distance from the player
+constexpr float kPartnerCombatNear = 20.f;   // a fighter this close to her counts as "near" for the partner probe
+constexpr double kPartnerFindEveryS = 1.0;   // revalidate rate for the cached partner (1-2 budgeted ped_info reads)
+constexpr double kPartnerFindMissS = 3.0;    // retry interval for a full identification scan when she is not found
+constexpr float kPartnerHurtWindowS = 5.0f;  // her health drop counts as a partner signal for this long
+constexpr int kPartnerScanCap = 32;          // handles per identification scan
+constexpr int kPartnerScanInfoPerTick = 2;   // budgeted ped_info reads per tick while a scan runs
+constexpr int kPartnerProbePerTick = 1;      // fighters examined by the partner probe per tick
+constexpr double kPartnerWarnEveryS = 10.0;  // throttle for repeated partner log lines
+struct PartnerFind {
+    bool active = false;
+    KeroHandle list[kPartnerScanCap]{};
+    int count = 0, cursor = 0;
+    int wantKind = 0;        // 0 = the player's model is not a story lead (either lead accepted, nearest; both = none)
+    KeroPedInfoV1 player{};  // the player's ped_info at scan start (position, side, model)
+    bool hasJ = false, hasL = false;  // nearest living Jason / Lucia model seen (wantKind == 0 only)
+    KeroHandle candJ = KEROSENE_HANDLE_NONE, candL = KEROSENE_HANDLE_NONE;
+    KeroPedInfoV1 infoJ{}, infoL{};
+    float distJ = 0.f, distL = 0.f;
+};
+KeroHandle g_partner = KEROSENE_HANDLE_NONE;  // cached story partner handle
+bool g_partnerOk = false;                     // cached partner is valid (see partnerTick for the checks)
+uint64_t g_partnerModel = 0;
+uint32_t g_partnerSide = 0, g_partnerHomeSide = 0, g_partnerPlayerSide = 0;
+bool g_partnerSideMatch = false;
+KeroVec3 g_partnerPos{};
+float g_partnerDist = 0.f;
+bool g_partnerInVeh = false;
+KeroHandle g_partnerVeh = KEROSENE_HANDLE_NONE;
+bool g_partnerInCombat = false;
+float g_partnerHealth = 0.f, g_partnerMaxHealth = 0.f;
+double g_partnerHurtAt = -1e9;
+double g_partnerTimer = 0.0;
+PartnerFind g_partnerFind;
+bool g_partnerSideLogged = false;
+int g_partnerRoleNote = -1;
+double g_partnerAmbLogAt = -1e9, g_partnerScanLogAt = -1e9, g_partnerCombatLogAt = -1e9, g_partnerFixLogAt = -1e9;
+double g_partnerBlockLogAt = -1e9;
+size_t g_partnerCursor = 0;
+// per-war totals (partnerResetCounters resets them at war start)
+int g_partnerFound = 0, g_partnerLostN = 0, g_partnerSideDiff = 0, g_partnerAmbiguous = 0;
+int g_partnerCombatSeen = 0, g_partnerCombatNear = 0, g_partnerCombatSameVeh = 0, g_partnerCombatEnemyNear = 0;
+int g_partnerCombatNoSignal = 0;
+int g_partnerDetected = 0, g_partnerCorrected = 0, g_partnerBusy = 0, g_partnerRefused = 0, g_partnerRecur = 0;
+int g_partnerHeldOk = 0;
+int g_partnerBlockedOrders = 0, g_partnerBlockedScans = 0;
+uint64_t partnerJasonKey() {
+    static const uint64_t k = modelKey("player_jason");  // joaat 0x072B3FF4 (host game.cpp lead hashes)
+    return k;
+}
+uint64_t partnerLuciaKey() {
+    static const uint64_t k = modelKey("player_lucia");  // joaat 0xD058819F
+    return k;
+}
+// 1 Jason's lead model, 2 Lucia's, 0 anything else.
+int leadKind(uint64_t model) { return model == partnerJasonKey() ? 1 : (model == partnerLuciaKey() ? 2 : 0); }
+bool isLeadModel(uint64_t model) { return model != 0 && leadKind(model) != 0; }
+const char* leadModelName(uint64_t model) {
+    const int k = leadKind(model);
+    return k == 1 ? "Jason" : (k == 2 ? "Lucia" : "unknown");
+}
+bool partnerKnown() { return g_partnerOk && handleValid(g_partner); }
+bool isPartnerHandle(const KeroHandle& h) { return handleValid(h) && partnerKnown() && sameHandle(h, g_partner); }
+bool isPartnerVehicleHandle(const KeroHandle& v) {
+    return handleValid(v) && g_partnerInVeh && handleValid(g_partnerVeh) && sameHandle(v, g_partnerVeh);
+}
+// A ped the war must never adopt, recruit, order or target: the cached partner, or any living ped using a story
+// lead model (the player's own ped never reaches these checks because PEDFLAG_PLAYER is tested first). A random
+// ped never matches, so this cannot block ordinary peds.
+bool partnerBlocked(const KeroHandle& h, const KeroPedInfoV1& info) {
+    if (isPartnerHandle(h)) return true;
+    if (info.flags & KEROSENE_PEDFLAG_PLAYER) return false;
+    return info.alive != 0 && isLeadModel(info.model);
+}
+// Every fight order goes through here: an order that would name the cached partner is refused and counted.
+int32_t partnerSafePedFight(void* ctx, const KeroHandle& ped, const KeroHandle& target) {
+    if (!g_api) return KEROSENE_NOT_ACTIVE;
+    if (isPartnerHandle(target)) {
+        ++g_partnerBlockedOrders;
+        if (g_elapsed - g_partnerBlockLogAt >= kPartnerWarnEveryS) {
+            g_partnerBlockLogAt = g_elapsed;
+            logf(KEROSENE_LOG_INFO, "partner: blocked a fight order that named the cached partner (total blocked %d)",
+                 g_partnerBlockedOrders);
+        }
+        return KEROSENE_BAD_ARG;
+    }
+    (void)ctx;  // (the callers pass g_api->context, the same value)
+    return g_api->ped_fight(g_api->context, ped, target);
+}
+// Fresh per-war state; the cache itself is cleared silently here because stopWar already logged the loss.
+void partnerResetCounters() {
+    g_partner = KEROSENE_HANDLE_NONE;
+    g_partnerOk = false;
+    g_partnerModel = 0;
+    g_partnerSide = g_partnerHomeSide = g_partnerPlayerSide = 0;
+    g_partnerSideMatch = false;
+    g_partnerPos = KeroVec3{};
+    g_partnerDist = 0.f;
+    g_partnerInVeh = false;
+    g_partnerVeh = KEROSENE_HANDLE_NONE;
+    g_partnerInCombat = false;
+    g_partnerHealth = g_partnerMaxHealth = 0.f;
+    g_partnerHurtAt = -1e9;
+    g_partnerTimer = kPartnerFindEveryS;  // first find on the first war tick
+    g_partnerFind = PartnerFind{};
+    g_partnerSideLogged = false;
+    g_partnerRoleNote = -1;
+    g_partnerAmbLogAt = g_partnerScanLogAt = g_partnerCombatLogAt = g_partnerFixLogAt = -1e9;
+    g_partnerBlockLogAt = -1e9;
+    g_partnerCursor = 0;
+    g_partnerFound = g_partnerLostN = g_partnerSideDiff = g_partnerAmbiguous = 0;
+    g_partnerCombatSeen = g_partnerCombatNear = g_partnerCombatSameVeh = g_partnerCombatEnemyNear = 0;
+    g_partnerCombatNoSignal = 0;
+    g_partnerDetected = g_partnerCorrected = g_partnerBusy = g_partnerRefused = g_partnerRecur = 0;
+    g_partnerHeldOk = 0;
+    g_partnerBlockedOrders = g_partnerBlockedScans = 0;
 }
 
 bool hasWorld(const KeroseneApiV1* api) {
@@ -4277,7 +4414,7 @@ void ammoEmptyPass() {
             // 0.5.13 review 1: a melee order on the player is remembered so retargetAll releases him (clear + new
             // order) when the player stops being a valid target; the melee state and weapon are untouched.
             f.orderedPlayer = handleValid(target) && sameHandle(target, g_player);
-            if (handleValid(target)) g_api->ped_fight(g_api->context, f.h, target);
+            if (handleValid(target)) partnerSafePedFight(g_api->context, f.h, target);
             continue;
         }
         // Retreat and resupply both walk back to the faction's anchor.
@@ -4386,7 +4523,7 @@ void clearFighterDropping(Fighter& f) {
     const KeroHandle target = chooseTarget(f, g_havePlayer);
     if (!handleValid(target)) return;
     f.orderedPlayer = sameHandle(target, g_player);
-    g_api->ped_fight(g_api->context, f.h, target);
+    partnerSafePedFight(g_api->context, f.h, target);
 }
 void droppingExpiryPass() {
     for (Fighter& f : g_fighters) {
@@ -8263,7 +8400,7 @@ void airSpawnJob(void* user) {
 // 0.5.13 air combat: one place where a seated passenger's attack order is issued (ped_fight, TASK_COMBAT_PED at
 // the target ped). Seat firing is enabled separately through ped_vehicle_combat (ABI 1.17, airSetSeatCombat).
 bool airOrderPassenger(AircraftRun& a, int c, const KeroHandle& target) {
-    const int32_t rc = g_api->ped_fight(g_api->context, a.crew[c], target);
+    const int32_t rc = partnerSafePedFight(g_api->context, a.crew[c], target);
     if (rc == KEROSENE_OK) {
         ++a.attackOrders;
         ++g_airAttackOrders;
@@ -10124,7 +10261,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
         ++g_spawnedTotal;
         g_api->ped_go_to(g_api->context, f.h, where, 1.5f);
         const KeroHandle enemy = nearestEnemyPed(t.faction, f.holdout, info.pos);
-        if (handleValid(enemy)) g_api->ped_fight(g_api->context, f.h, enemy);
+        if (handleValid(enemy)) partnerSafePedFight(g_api->context, f.h, enemy);
     }
     t.crewConverted = true;
     if (added > 0) ++g_trUnloaded[t.type];
@@ -12260,7 +12397,7 @@ void updateAntiAir() {
                          f->faction, unsigned(f->launcherHash));
             }
             launcherNoteOrder(*f, "aircraft", airDist);
-            if (g_api->ped_fight(g_api->context, f->h, pilot) == KEROSENE_OK) ++g_launcherAirOrders;
+            if (partnerSafePedFight(g_api->context, f->h, pilot) == KEROSENE_OK) ++g_launcherAirOrders;
         }
     }
     if (needRetask) retargetAll();  // 0.5.13 review M3 + follow-up: role change -> replace the ex-gunners' old orders now
@@ -12283,6 +12420,7 @@ struct VehicleTarget {
     int faction = -1;
     bool holdout = false;
     KeroVec3 pos{};
+    KeroHandle veh{};  // 0.5.13-dev partner safety: the addon car/aircraft (skipped when it is the partner's vehicle)
 };
 
 // Refresh the occupied-vehicle list once per retarget pass (every 3 s): Fighters riding in a vehicle (wanted
@@ -12309,13 +12447,13 @@ void collectVehicleTargets(std::vector<VehicleTarget>& out) {
         for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i)
             if (sameHandle(c.crew[i], vi.driver)) inCrew = true;
         if (!inCrew) continue;
-        out.push_back(VehicleTarget{vi.driver, c.faction, c.crewHoldout[0], c.pos});
+        out.push_back(VehicleTarget{vi.driver, c.faction, c.crewHoldout[0], c.pos, c.veh});
     }
     for (const AircraftRun& a : g_aircraft) {
         if (!a.exists || a.altitude < 0.f || a.altitude > kAvAirAltMax) continue;
         const KeroHandle pilot = aircraftPilot(a);
         if (!handleValid(pilot)) continue;
-        out.push_back(VehicleTarget{pilot, a.faction, a.crewHoldout[0], a.pos});
+        out.push_back(VehicleTarget{pilot, a.faction, a.crewHoldout[0], a.pos, a.veh});
     }
 }
 
@@ -12327,6 +12465,7 @@ KeroHandle chooseVehicleTarget(const Fighter& f, const std::vector<VehicleTarget
     KeroHandle best{};
     float bestD = kAvRange;
     for (const VehicleTarget& t : targets) {
+        if (isPartnerHandle(t.h) || isPartnerVehicleHandle(t.veh)) continue;  // 0.5.13-dev: never the partner or her vehicle
         const float d = dist3(f.pos, t.pos);
         if (d > bestD) continue;
         if (!areEnemiesEx(f.faction, f.holdout, t.faction, t.holdout)) continue;
@@ -12360,7 +12499,7 @@ bool launcherVehicleOrderPass(Fighter& f, const std::vector<VehicleTarget>& targ
     // at least kLauncherEmptyReadGapS apart, and the foot order resumes with his ordinary gun.
     if (!launcherInHandNow(f)) return false;  // no launcher in hand: normal foot order below
     launcherNoteOrder(f, "vehicle", dist);
-    if (g_api->ped_fight(g_api->context, f.h, vt) == KEROSENE_OK) {
+    if (partnerSafePedFight(g_api->context, f.h, vt) == KEROSENE_OK) {
         if (!f.launcherInHand) {
             f.launcherInHand = true;
             if (ammoWarnDue(AMMO_WARN_LAUNCHER))
@@ -12489,7 +12628,7 @@ struct RecruitJob {
     KeroHandle list[kRecruitScanCap];
     int rOwn = 0, rInfo = 0, rDead = 0, rFlags = 0, rLaw = 0, rGang = 0, rGangGroup = 0, rGangModel = 0,
         rOther = 0, rAdoptFail = 0, rNoSide = 0, rLawNoSide = 0, rGangNoSide = 0, rAdded = 0, rGangSex = 0,
-        rLawSex = 0, rLawTruce = 0, rLawBackup = 0, rBudgetFull = 0;
+        rLawSex = 0, rLawTruce = 0, rLawBackup = 0, rBudgetFull = 0, rPartner = 0;  // rPartner: 0.5.13-dev story partner skips
     int firstCategory = -1;
     uint32_t firstSide = 0;
 };
@@ -12829,6 +12968,7 @@ void startWar() {
     g_hostileHeldOk = 0;
     g_forgetOk = g_forgetRefused = g_forgetFailed = 0;
     g_playerLostLogged = false;
+    partnerResetCounters();  // 0.5.13-dev partner safety: forget the last war's partner and totals
     g_backupOrderTimer = -0.33;  // 0.5.13 perf: staggered first due (see pickPeriodicPass)
     g_backupOrderCursor = 0;
     g_backupStarts = 0;
@@ -13157,6 +13297,354 @@ void startWar() {
     }
 }
 
+// ---- 0.5.13-dev partner safety: cache upkeep and the partner correction pass -----------------------------------
+// Drop the cached partner (if any) and log the loss with the last known identity. At most once per loss.
+void partnerClear(const char* why) {
+    if (!g_partnerOk && !handleValid(g_partner)) return;
+    const uint32_t side = g_partnerSide, home = g_partnerHomeSide, ps = g_partnerPlayerSide;
+    const float d = g_partnerDist;
+    const bool match = g_partnerSideMatch;
+    g_partnerOk = false;
+    g_partner = KEROSENE_HANDLE_NONE;
+    g_partnerModel = 0;
+    g_partnerInVeh = false;
+    g_partnerInCombat = false;
+    g_partnerVeh = KEROSENE_HANDLE_NONE;
+    g_partnerHealth = g_partnerMaxHealth = 0.f;
+    g_partnerSideMatch = false;
+    g_partnerRoleNote = -1;
+    g_partnerFind.active = false;
+    ++g_partnerLostN;
+    logf(KEROSENE_LOG_INFO,
+         "partner: lost (%s); was side %08X, home side %08X, player side %08X (%s), %.0f m from the player", why,
+         unsigned(side), unsigned(home), unsigned(ps), match ? "match" : "different", double(d));
+}
+// One line per partner when her relationship group is not the player's: that is the open cause the API cannot fix.
+void partnerNoteSideDiff() {
+    if (g_partnerSideMatch || g_partnerSideLogged) return;
+    g_partnerSideLogged = true;
+    ++g_partnerSideDiff;
+    logf(KEROSENE_LOG_INFO,
+         "partner: her side %08X differs from the player's side %08X; the addon can only write relations between an "
+         "owned side and the player's group, so no relation towards her group is set (host call needed); active "
+         "protections: no adopt/recruit/order/target, and corrections when a friendly fighter is in combat next to her",
+         unsigned(g_partnerSide), unsigned(g_partnerPlayerSide));
+}
+// Cache a freshly identified (or revalidated) partner and log the identity on a first find.
+void partnerFound(const KeroHandle& h, const KeroPedInfoV1& pi, const KeroPedInfoV1& pl) {
+    g_partner = h;
+    g_partnerOk = handleValid(h);
+    g_partnerModel = pi.model;
+    g_partnerSide = pi.side;
+    g_partnerHomeSide = pi.home_side;
+    g_partnerPlayerSide = pl.side;
+    g_partnerPos = pi.pos;
+    g_partnerDist = dist3(pi.pos, pl.pos);
+    g_partnerInVeh = pi.in_vehicle != 0;
+    g_partnerVeh = pi.vehicle;
+    g_partnerInCombat = (pi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
+    g_partnerHealth = float(pi.health);
+    g_partnerMaxHealth = float(pi.max_health);
+    g_partnerHurtAt = -1e9;
+    g_partnerSideMatch = pi.side != 0 && pl.side != 0 && pi.side == pl.side;
+    g_partnerSideLogged = false;
+    g_partnerRoleNote = -1;
+    g_partnerFind.active = false;
+    g_partnerTimer = 0.0;
+    ++g_partnerFound;
+    logf(KEROSENE_LOG_INFO,
+         "partner: found %s at %.0f m from the player; side %08X, home side %08X, player side %08X (%s); player model "
+         "%s; in vehicle %d, in combat %d",
+         leadModelName(pi.model), double(g_partnerDist), unsigned(pi.side), unsigned(pi.home_side),
+         unsigned(pl.side), g_partnerSideMatch ? "match" : "DIFFERENT",
+         isLeadModel(pl.model) ? leadModelName(pl.model) : "not a story lead", pi.in_vehicle ? 1 : 0,
+         g_partnerInCombat ? 1 : 0);
+    partnerNoteSideDiff();
+}
+// Start an identification scan around the player: one handle-only native query, then budgeted ped_info reads.
+void partnerFindStart(const KeroPedInfoV1& pl) {
+    PartnerFind& f = g_partnerFind;
+    f = PartnerFind{};
+    f.player = pl;
+    const int pk = leadKind(pl.model);
+    f.wantKind = pk == 1 ? 2 : (pk == 2 ? 1 : 0);
+    int n = 0;
+    if (g_api && KEROSENE_API_HAS(g_api, peds_near_wide) && g_api->peds_near_wide)
+        n = int(g_api->peds_near_wide(g_api->context, pl.pos, kPartnerFindRadius, f.list, uint32_t(kPartnerScanCap)));
+    else if (g_api)
+        n = int(g_api->peds_near(g_api->context, pl.pos, kPartnerFindRadius, f.list, uint32_t(kPartnerScanCap)));
+    f.count = clampInt(n, 0, kPartnerScanCap);
+    f.cursor = 0;
+    f.active = f.count > 0;
+    if (f.count == 0 && g_elapsed - g_partnerScanLogAt >= kPartnerWarnEveryS) {
+        g_partnerScanLogAt = g_elapsed;
+        logf(KEROSENE_LOG_INFO, "partner: no ped returned within %.0f m of the player (scan empty); treated as none",
+             double(kPartnerFindRadius));
+    }
+}
+// Advance the identification scan by at most kPartnerScanInfoPerTick budgeted ped_info reads. With a story-lead
+// player model only the other lead model can match, and the first living match is taken (list is nearest first);
+// with any other player model the nearest living ped of either lead model is taken unless BOTH lead models are
+// present, which is ambiguous and treated as none. A random ped is never accepted.
+void partnerFindStep() {
+    PartnerFind& f = g_partnerFind;
+    if (!f.active) return;
+    int reads = 0;
+    while (f.cursor < f.count && reads < kPartnerScanInfoPerTick) {
+        if (!pedInfoBudgetTake()) return;  // shared budget empty: resume on a later tick
+        const KeroHandle h = f.list[f.cursor++];
+        ++reads;
+        if (!handleValid(h) || sameHandle(h, g_player) || isOurPed(h)) continue;
+        KeroPedInfoV1 ci{};
+        if (hostPedInfo(h, &ci) != KEROSENE_OK) continue;
+        if (!ci.alive) continue;
+        if (ci.flags & KEROSENE_PEDFLAG_PLAYER) continue;
+        if (!isLeadModel(ci.model)) continue;
+        const float d = dist3(ci.pos, f.player.pos);
+        if (d > kPartnerFindRadius) continue;
+        const int kind = leadKind(ci.model);
+        if (f.wantKind) {
+            if (kind != f.wantKind) continue;
+            f.cursor = f.count;
+            partnerFound(h, ci, f.player);
+            return;
+        }
+        if (kind == 1 && !f.hasJ) { f.hasJ = true; f.candJ = h; f.infoJ = ci; f.distJ = d; }
+        if (kind == 2 && !f.hasL) { f.hasL = true; f.candL = h; f.infoL = ci; f.distL = d; }
+        if (f.hasJ && f.hasL) break;  // both lead models nearby: ambiguous, no need to read more
+    }
+    if (f.cursor < f.count && reads >= kPartnerScanInfoPerTick) return;  // more handles next tick
+    f.active = false;
+    if (f.hasJ && f.hasL) {
+        ++g_partnerAmbiguous;
+        if (g_elapsed - g_partnerAmbLogAt >= kPartnerWarnEveryS) {
+            g_partnerAmbLogAt = g_elapsed;
+            logf(KEROSENE_LOG_INFO,
+                 "partner: not identified: the player's model is not a story lead and both lead models are nearby "
+                 "(Jason at %.0f m, Lucia at %.0f m); treated as none",
+                 double(f.distJ), double(f.distL));
+        }
+    } else if (f.hasJ) {
+        partnerFound(f.candJ, f.infoJ, f.player);
+        return;
+    } else if (f.hasL) {
+        partnerFound(f.candL, f.infoL, f.player);
+        return;
+    }
+    if (!g_partnerOk) g_partnerTimer = -(kPartnerFindMissS - kPartnerFindEveryS);  // retry the scan in kPartnerFindMissS
+}
+// Called every war tick: revalidates the cached partner about once a second (2 budgeted ped_info reads: the player
+// and her) or runs the budgeted identification scan when she is unknown. She is dropped when the handle is gone,
+// dead, is the player's ped now, no longer uses a lead model, is not the other lead for a story-lead player (player
+// character switch) or is farther than kPartnerKeepRadius from the player. A player who is not a story lead accepts
+// whichever single lead model is near.
+void partnerTick(double dt) {
+    if (!g_api || !g_world) return;
+    if (g_partnerFind.active) partnerFindStep();
+    g_partnerTimer += dt;
+    if (g_partnerTimer < kPartnerFindEveryS) return;
+    if (!g_havePlayer || !handleValid(g_player)) {
+        if (g_partnerOk) partnerClear("player ped lost");
+        g_partnerFind.active = false;
+        g_partnerTimer = 0.0;
+        return;
+    }
+    if (!pedInfoBudgetTake()) return;  // shared budget empty this tick: retry on the next one
+    KeroPedInfoV1 pl{};
+    if (hostPedInfo(g_player, &pl) != KEROSENE_OK || !pl.alive) {
+        if (g_partnerOk) partnerClear("player ped unreadable");
+        g_partnerTimer = 0.0;
+        return;
+    }
+    g_partnerTimer = 0.0;
+    if (g_partnerOk) {
+        if (!pedInfoBudgetTake()) {
+            g_partnerTimer = kPartnerFindEveryS;
+            return;
+        }
+        KeroPedInfoV1 pi{};
+        if (hostPedInfo(g_partner, &pi) != KEROSENE_OK) { partnerClear("gone (ped_info failed)"); return; }
+        if (!pi.alive) { partnerClear("dead"); return; }
+        if (pi.flags & KEROSENE_PEDFLAG_PLAYER) { partnerClear("now the player's ped (character switch or player swap)"); return; }
+        if (!isLeadModel(pi.model)) { partnerClear("model is no longer a story lead model"); return; }
+        const int pk = leadKind(pl.model);
+        const int want = pk == 1 ? 2 : (pk == 2 ? 1 : 0);
+        if (want != 0 && leadKind(pi.model) != want) { partnerClear("player character changed (the other lead is the player now)"); return; }
+        const float d = dist3(pi.pos, pl.pos);
+        if (d > kPartnerKeepRadius) { partnerClear("too far from the player"); return; }
+        if (pi.health < g_partnerHealth - 0.5f) g_partnerHurtAt = g_elapsed;
+        g_partnerModel = pi.model;
+        g_partnerSide = pi.side;
+        g_partnerHomeSide = pi.home_side;
+        g_partnerPlayerSide = pl.side;
+        g_partnerPos = pi.pos;
+        g_partnerDist = d;
+        g_partnerInVeh = pi.in_vehicle != 0;
+        g_partnerVeh = pi.vehicle;
+        g_partnerInCombat = (pi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
+        g_partnerHealth = float(pi.health);
+        g_partnerMaxHealth = float(pi.max_health);
+        const bool match = pi.side != 0 && pl.side != 0 && pi.side == pl.side;
+        if (match != g_partnerSideMatch) {
+            g_partnerSideMatch = match;
+            g_partnerSideLogged = false;
+            logf(KEROSENE_LOG_INFO, "partner: side relation vs the player changed: her side %08X, player side %08X (%s)",
+                 unsigned(pi.side), unsigned(pl.side), match ? "match" : "DIFFERENT");
+        }
+        partnerNoteSideDiff();
+        if (g_role == 2 && !g_wantedAllyActive) {
+            if (g_partnerRoleNote != 2) {
+                g_partnerRoleNote = 2;
+                logf(KEROSENE_LOG_INFO,
+                     "partner: role Target: fighters near her are not corrected (no friendly side in this role); no "
+                     "war order names her or a vehicle she is in");
+            }
+        } else if (g_partnerRoleNote == 2) {
+            g_partnerRoleNote = -1;
+        }
+        return;
+    }
+    if (g_partnerFind.active) return;
+    partnerFindStart(pl);
+    if (g_partnerFind.active) partnerFindStep();
+}
+// 0.5.13-dev partner safety: round-robin over living non-law fighters of sides friendly to the player
+// (!wantsPlayer), one fighter per tick from the shared ped_info budget (Target role without the wanted alliance
+// has no friendly side and is skipped). A fighter counts as a partner case when its ped_info says IN_COMBAT, it is
+// within kPartnerCombatNear of the cached partner (or in her vehicle), she is in combat too or her health dropped
+// within kPartnerHurtWindowS, and no living enemy fighter is within kPartnerCombatNear of the fighter (a normal
+// firefight next to her is left alone). The addon cannot read WHO the fighter is fighting (ped_targets_player is
+// fixed to the player's ped), so every detection logs the circumstances. Correction reuses the hostile-to-player
+// tail (correctHostileFighter: ped_forget_player / ped_clear_tasks, next-tick re-order, shared per-fighter back-off).
+void partnerFightPass() {
+    if (!g_api || !g_partnerOk || !handleValid(g_partner) || !g_havePlayer || g_fighters.empty()) return;
+    if (g_role == 2 && !g_wantedAllyActive) return;  // Target role without the alliance: no friendly side
+    const size_t total = g_fighters.size();
+    size_t last = g_partnerCursor % total;
+    int checked = 0;
+    for (size_t k = 0; k < total && checked < kPartnerProbePerTick; ++k) {
+        const size_t idx = (g_partnerCursor + k) % total;
+        last = idx;
+        Fighter& f = g_fighters[idx];
+        if (!f.alive || f.despawned || f.animal || !handleValid(f.h)) continue;
+        if (f.truceCop || f.wantedCop || isLawTypeFaction(f.faction)) continue;  // never re-tasked
+        if (wantsPlayer(f.faction)) continue;  // side not friendly to the player in this role/alliance
+        if (f.allyAssist) continue;
+        if (f.pendingReissue) continue;  // the re-order from a clear goes out first
+        if (g_elapsed < f.playerFixUntil || g_elapsed < f.playerBackoffUntil) continue;
+        // Cheap position filter with the fighter's last known position; the budgeted ped_info read below confirms.
+        if (dist3(f.pos, g_partnerPos) > kPartnerCombatNear + 25.f) {
+            if (f.partnerFixes > 0 && !f.partnerHeldCounted) { f.partnerHeldCounted = true; ++g_partnerHeldOk; }
+            continue;
+        }
+        if (!pedInfoBudgetTake()) return;  // shared budget empty: resume next tick from the same cursor
+        ++checked;
+        KeroPedInfoV1 fi{};
+        if (hostPedInfo(f.h, &fi) != KEROSENE_OK || !fi.alive) continue;
+        if (fi.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        const bool sameVeh =
+            g_partnerInVeh && fi.in_vehicle && handleValid(fi.vehicle) && handleValid(g_partnerVeh) &&
+            sameHandle(fi.vehicle, g_partnerVeh);
+        const float d = dist3(fi.pos, g_partnerPos);
+        const bool inCombat = (fi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
+        if (!inCombat || (!sameVeh && d > kPartnerCombatNear)) {
+            // Clean probe after the back-off: a previous partner correction held.
+            if (f.partnerFixes > 0 && !f.partnerHeldCounted) { f.partnerHeldCounted = true; ++g_partnerHeldOk; }
+            continue;
+        }
+        ++g_partnerCombatSeen;
+        if (sameVeh) ++g_partnerCombatSameVeh;
+        else ++g_partnerCombatNear;
+        if (g_elapsed - g_partnerCombatLogAt >= kPartnerWarnEveryS) {
+            g_partnerCombatLogAt = g_elapsed;
+            const uint32_t fSide = (KEROSENE_API_HAS(g_api, ped_get_side) && g_api->ped_get_side)
+                                       ? g_api->ped_get_side(g_api->context, f.h) : 0u;
+            logf(KEROSENE_LOG_INFO,
+                 "partner: faction %d (%s, role %s, side %08X) in combat %.0f m from the partner%s; her side %08X, "
+                 "player side %08X (%s); partner in combat %d, hurt %.1f s ago",
+                 f.faction, spawnKindName(f.spawnKind), roleName(), unsigned(fSide), double(d),
+                 sameVeh ? " (same vehicle as her)" : "", unsigned(g_partnerSide),
+                 unsigned(g_partnerPlayerSide), g_partnerSideMatch ? "match" : "differs", g_partnerInCombat ? 1 : 0,
+                 g_partnerHurtAt < -1e8 ? -1.0 : g_elapsed - g_partnerHurtAt);
+        }
+        // A live enemy fighter close by means an ordinary firefight next to her: leave that fighter alone.
+        bool enemyNear = false;
+        for (const Fighter& o : g_fighters) {
+            if (!o.alive || o.despawned || o.allyAssist || sameHandle(o.h, f.h)) continue;
+            if (!areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout)) continue;
+            if (dist3(o.pos, fi.pos) <= kPartnerCombatNear) { enemyNear = true; break; }
+        }
+        if (enemyNear) {
+            ++g_partnerCombatEnemyNear;
+            continue;
+        }
+        // Partner signal: she is in combat herself (last revalidate, at most about a second old) or was hurt recently.
+        if (!g_partnerInCombat && g_elapsed - g_partnerHurtAt > double(kPartnerHurtWindowS)) {
+            ++g_partnerCombatNoSignal;
+            if (g_elapsed - g_partnerCombatLogAt >= kPartnerWarnEveryS) {
+                g_partnerCombatLogAt = g_elapsed;
+                logf(KEROSENE_LOG_INFO,
+                     "partner: faction %d (%s) in combat %.0f m from her%s, no enemy fighter nearby, but she is not in "
+                     "combat and was not hurt in %.0f s; not corrected",
+                     f.faction, spawnKindName(f.spawnKind), double(d), sameVeh ? " (same vehicle)" : "",
+                     double(kPartnerHurtWindowS));
+            }
+            continue;
+        }
+        // Detection: a fighter of a friendly side in combat next to her with no enemy near and she is in combat/hurt.
+        ++g_partnerDetected;
+        const bool recur = f.partnerFixes > 0;
+        if (recur) ++g_partnerRecur;
+        const char* busy = nullptr;
+        if (fi.in_vehicle || f.inVehicle) busy = "in a vehicle";
+        else if (ammoWalkingBack(f) || f.ammoEmptyAction != -1) busy = "ammo walk-back";
+        else if (f.ammoMeleePending || f.ammoResupplyPending || f.ammoResupplyCounting || f.launcherEquipPending)
+            busy = "pending arm/resupply";
+        if (busy) {
+            f.playerFixUntil = g_elapsed + kHostileProbeCooldownS;
+            ++g_partnerBusy;
+            if (g_elapsed - g_partnerFixLogAt >= kPartnerWarnEveryS) {
+                g_partnerFixLogAt = g_elapsed;
+                logf(KEROSENE_LOG_INFO,
+                     "partner: faction %d (%s) role %s in combat %.0f m from the partner%s (her side %s the player's); "
+                     "not corrected (%s)%s",
+                     f.faction, spawnKindName(f.spawnKind), roleName(), double(d), sameVeh ? " (same vehicle)" : "",
+                     g_partnerSideMatch ? "matches" : "differs from", busy,
+                     recur ? "; seen again after a correction" : "");
+            }
+            continue;
+        }
+        const int crc = correctHostileFighter(f, recur);
+        if (crc == CLEAR_RESULT_REFUSED) {
+            // Unsafe moment: the retry in 1 s is the same detection, not a new one.
+            --g_partnerDetected;
+            if (recur) --g_partnerRecur;
+            ++g_partnerRefused;
+            if (g_elapsed - g_partnerFixLogAt >= kPartnerWarnEveryS) {
+                g_partnerFixLogAt = g_elapsed;
+                logf(KEROSENE_LOG_INFO,
+                     "partner: faction %d still in combat near the partner; ped_forget_player refused (unsafe moment), "
+                     "retry %d/%d in 1 s",
+                     f.faction, f.forgetRetries, kForgetUnsafeRetries);
+            }
+            continue;
+        }
+        ++f.partnerFixes;
+        f.partnerHeldCounted = false;
+        ++g_partnerCorrected;
+        if (g_elapsed - g_partnerFixLogAt >= kPartnerWarnEveryS) {
+            g_partnerFixLogAt = g_elapsed;
+            logf(KEROSENE_LOG_INFO,
+                 "partner: faction %d (%s) role %s corrected: in combat %.0f m from the partner%s%s; her side %s the "
+                 "player's; %s, order next tick; fix #%d",
+                 f.faction, spawnKindName(f.spawnKind), roleName(), double(d), sameVeh ? " (same vehicle)" : "",
+                 recur ? " (correction did not hold)" : "", g_partnerSideMatch ? "matches" : "differs from",
+                 crc == CLEAR_RESULT_OK ? "tasks cleared" : (hasClearTasks() ? "clear failed" : "no task clear"),
+                 f.partnerFixes);
+        }
+    }
+    g_partnerCursor = (last + 1) % total;
+}
 void stopWar(const char* reason) {
     manhuntClearAll(false);  // 0.5.13 manhunt: no hunt order survives a war stop
     endAllyAssist("war stopped");  // 0.5.13 review 2: before the idle early return as well
@@ -13270,6 +13758,7 @@ void stopWar(const char* reason) {
     const double backupSeconds = g_backupSeconds;
 
     g_warActive = false;
+    partnerClear("war stopped");  // 0.5.13-dev partner safety: the cached partner goes with the war (logged once)
     resetSpreadJobs();  // 0.5.13-dev perf spread: abandon every partial scan/order/configure job at once
     g_cancelSpawn = true;
     ++g_warEpoch;
@@ -13508,6 +13997,16 @@ void stopWar(const char* reason) {
          "re-orders next tick %d; forget ok %d, refused (unsafe) %d, failed %d",
          hostileHurtN, retaliWindows, retaliHeld, clearsOk, clearsFailed, reissuedN, forgetOkN, forgetRefusedN,
          forgetFailedN);
+    // 0.5.13-dev partner safety totals: what was seen of the story partner, her side vs the player's, and what the
+    // corrections did. detected/corrected/busy/recur/held are about fighters of sides friendly to the player near her.
+    logf(KEROSENE_LOG_INFO,
+         "partner: found %d, lost %d, side differs from the player %d, ambiguous %d; in combat near her %d (near %d, "
+         "same vehicle %d, enemy nearby %d, no partner signal %d); detected %d, corrected %d, not corrected (busy) %d, "
+         "refused (unsafe) %d, correction did not hold %d, held after correction %d; blocked: orders %d, scan picks %d",
+         g_partnerFound, g_partnerLostN, g_partnerSideDiff, g_partnerAmbiguous, g_partnerCombatSeen,
+         g_partnerCombatNear, g_partnerCombatSameVeh, g_partnerCombatEnemyNear, g_partnerCombatNoSignal,
+         g_partnerDetected, g_partnerCorrected, g_partnerBusy, g_partnerRefused, g_partnerRecur, g_partnerHeldOk,
+         g_partnerBlockedOrders, g_partnerBlockedScans);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
@@ -13636,14 +14135,17 @@ bool wantsPlayer(int faction) {
 }
 
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer) {
-    if (wantsPlayer(f.faction) && withPlayer) return g_player;
+    // 0.5.13-dev partner safety: this function never returns the story partner (she is not a Fighter; the player
+    // fallback is only the player's own ped, and isPartnerHandle is checked defensively below and at every order).
+    if (wantsPlayer(f.faction) && withPlayer && !isPartnerHandle(g_player)) return g_player;
     // 0.5.8 wanted backup: partner-faction fighters prefer live wanted cops (busters: cops still in a vehicle).
     const KeroHandle cop = chooseWantedCopTarget(f);
-    if (handleValid(cop)) return cop;
+    if (handleValid(cop) && !isPartnerHandle(cop)) return cop;
     KeroHandle best = KEROSENE_HANDLE_NONE;
     float bestDist = 1e9f;
     for (const Fighter& other : g_fighters) {
         if (!other.alive || other.despawned || other.allyAssist) continue;  // 0.5.13 M1: never target an ally
+        if (isPartnerHandle(other.h)) continue;  // 0.5.13-dev: the partner is never a target, whatever the side rules say
         // 0.5.6 police truce: a truce police ped is a valid target for every gang side; holdout-aware.
         if (!areEnemiesEx(f.faction, f.holdout, other.faction, other.holdout)) continue;
         const float d = dist3(f.pos, other.pos);
@@ -13758,7 +14260,7 @@ void retargetStep() {
             if (targetPositionFor(target, at) && dist3(f.pos, at) > 6.f) {
                 g_api->ped_go_to(g_api->context, f.h, at, 2.0f);
             } else {
-                g_api->ped_fight(g_api->context, f.h, target);
+                partnerSafePedFight(g_api->context, f.h, target);
             }
             ++j.noGunOrders;
             ++j.noGunUnarmed;
@@ -13772,7 +14274,7 @@ void retargetStep() {
             ++j.noGunMelee;
         }
         launcherNoteOrder(f, f.meleeFallback ? "bat fight" : "foot fight", -1.f);
-        g_api->ped_fight(g_api->context, f.h, target);
+        partnerSafePedFight(g_api->context, f.h, target);
     }
     if (j.cursor >= j.handles.size()) {
         if (!j.deferred.empty()) {
@@ -13866,7 +14368,7 @@ void animalPass() {
             if (!found) continue;
         }
         g_api->ped_go_to(g_api->context, f.h, at, 2.0f);
-        if (dist3(f.pos, at) <= 6.f) g_api->ped_fight(g_api->context, f.h, target);
+        if (dist3(f.pos, at) <= 6.f) partnerSafePedFight(g_api->context, f.h, target);
     }
 }
 
@@ -13921,7 +14423,6 @@ bool pedCurrentPos(const Fighter& f, KeroVec3& out) {
 // fighter (callers check). Neither call touches weapons or the finite-ammo tracker. On forget OK the host's
 // ped_hurt_by_player record is 0, so f.hurtByPlayerLast is reset to 0 too: a later hit is then a fresh 0 -> 1 edge
 // even if the old hit had been recorded as 1 while busy or during the wanted alliance.
-enum { CLEAR_RESULT_OK = 0, CLEAR_RESULT_REFUSED = 1, CLEAR_RESULT_FAILED = 2 };
 bool hasForgetPlayerApi() {
     return g_api && KEROSENE_API_HAS(g_api, ped_forget_player) && g_api->ped_forget_player != nullptr;
 }
@@ -13959,7 +14460,7 @@ int clearFighterTasks(Fighter& f, bool playerAlive) {
 const char* issueFighterOrder(Fighter& f) {
     const KeroHandle target = chooseTarget(f, g_havePlayer);
     if (handleValid(target)) {
-        g_api->ped_fight(g_api->context, f.h, target);
+        partnerSafePedFight(g_api->context, f.h, target);
         launcherNoteOrder(f, "foot fight", -1.f);
         f.orderedPlayer = sameHandle(target, g_player);
         return "normal target";
@@ -13997,7 +14498,7 @@ void processPlayerReissues() {
                         if (a.exists && a.index == wantIdx) { air = &a; break; }
                 }
                 const KeroHandle pilot = air ? aircraftPilot(*air) : KeroHandle{};
-                if (air && handleValid(pilot) && g_api->ped_fight(g_api->context, f.h, pilot) == KEROSENE_OK) {
+                if (air && handleValid(pilot) && partnerSafePedFight(g_api->context, f.h, pilot) == KEROSENE_OK) {
                     ++g_reissued;
                     launcherNoteOrder(f, "aircraft", dist3(f.pos, air->pos));
                     if (done++ < 4 && ammoWarnDue(AMMO_WARN_FIGHTS))
@@ -14120,6 +14621,32 @@ double hostileBackoffFor(int step) {
     static const double kBackoff[4] = {4.0, 8.0, 16.0, 30.0};
     return kBackoff[clampInt(step, 0, 3)];
 }
+// 0.5.13-dev partner safety: the correction tail shared by the player probe (hostilePlayerPass) and the partner probe
+// (partnerFightPass). Clear the friendly fighter's tasks (ped_forget_player while the player is alive, ped_clear_tasks
+// fallback), let the next tick re-order him and put him on the shared per-fighter back-off (4/8/16/30 s, one step up
+// on a repeat after a correction, at least 4 s). BAD_ARG from ped_forget_player (unsafe moment) is not replaced by a
+// plain clear: bounded retry in 1 s (kForgetUnsafeRetries) without counting a correction or raising the step, then
+// the plain clear + back-off. Returns CLEAR_RESULT_REFUSED when only the retry was scheduled (the caller undoes its
+// detection counts); CLEAR_RESULT_OK / CLEAR_RESULT_FAILED when the correction was applied (cleared or not).
+int correctHostileFighter(Fighter& f, bool recur) {
+    int crc = clearFighterTasks(f, g_havePlayer);
+    if (crc == CLEAR_RESULT_REFUSED) {
+        if (f.forgetRetries < kForgetUnsafeRetries) {
+            ++f.forgetRetries;
+            f.playerFixUntil = g_elapsed + 1.0;
+            return CLEAR_RESULT_REFUSED;
+        }
+        crc = clearFighterTasksOnly(f);  // retries exhausted: plain clear, then the normal correction/back-off
+    }
+    f.forgetRetries = 0;
+    f.pendingReissue = true;
+    f.pendingReissueAt = g_elapsed;
+    if (f.aaRole) f.pendingAirReissue = true;  // 0.5.13 B: re-issue his aircraft order next tick
+    if (recur) f.playerBackoffStep = std::min(f.playerBackoffStep + 1, 3);
+    f.playerBackoffUntil = g_elapsed + std::max(hostileBackoffFor(f.playerBackoffStep), kHostileProbeCooldownS);
+    f.playerFixUntil = f.playerBackoffUntil;
+    return crc;
+}
 // 0.5.13 reasoned hostile-to-player pass. Round-robin over living non-law fighters (2 per tick). For a friendly
 // fighter (wantsPlayer false; AA gunners are handled by their crew) that ped_targets_player says is fighting the
 // player: re-apply the side and the side's player relation; count/log the detection with the real distance and the
@@ -14240,34 +14767,22 @@ void hostilePlayerPass() {
         // Non-busy, on foot, friendly: clear now (ped_forget_player while the player is alive, ped_clear_tasks
         // fallback), issue the new order next tick. BAD_ARG (unsafe moment) is not replaced by a plain clear: retry
         // in 1 s without counting a correction or raising the back-off step, bounded, then the plain clear + back-off.
-        int crc = clearFighterTasks(f, g_havePlayer);
+        const int crc = correctHostileFighter(f, recur);
         if (crc == CLEAR_RESULT_REFUSED) {
-            if (f.forgetRetries < kForgetUnsafeRetries) {
-                ++f.forgetRetries;
-                f.playerFixUntil = g_elapsed + 1.0;
-                // 0.5.13 review 4: an unsafe-moment retry is the same detection, not a new detection/recurrence.
-                --g_hostileDetected;
-                if (g_role >= 0 && g_role < 3) --g_hostileByRole[g_role];
-                if (recur) --g_hostileRecur;
-                if (g_elapsed - g_hostileBusyLogAt >= 10.0) {
-                    g_hostileBusyLogAt = g_elapsed;
-                    logf(KEROSENE_LOG_INFO,
-                         "hostile: faction %d role %s still targets the player; ped_forget_player refused (unsafe "
-                         "moment), retry %d/%d in 1 s",
-                         f.faction, roleName(), f.forgetRetries, kForgetUnsafeRetries);
-                }
-                continue;
+            // 0.5.13 review 4: an unsafe-moment retry is the same detection, not a new detection/recurrence.
+            --g_hostileDetected;
+            if (g_role >= 0 && g_role < 3) --g_hostileByRole[g_role];
+            if (recur) --g_hostileRecur;
+            if (g_elapsed - g_hostileBusyLogAt >= 10.0) {
+                g_hostileBusyLogAt = g_elapsed;
+                logf(KEROSENE_LOG_INFO,
+                     "hostile: faction %d role %s still targets the player; ped_forget_player refused (unsafe "
+                     "moment), retry %d/%d in 1 s",
+                     f.faction, roleName(), f.forgetRetries, kForgetUnsafeRetries);
             }
-            crc = clearFighterTasksOnly(f);  // retries exhausted: plain clear, then the normal correction/back-off
+            continue;
         }
-        f.forgetRetries = 0;
         const bool cleared = crc == CLEAR_RESULT_OK;
-        f.pendingReissue = true;
-        f.pendingReissueAt = g_elapsed;
-        if (f.aaRole) f.pendingAirReissue = true;  // 0.5.13 B: re-issue his aircraft order next tick
-        if (recur) f.playerBackoffStep = std::min(f.playerBackoffStep + 1, 3);
-        f.playerBackoffUntil = g_elapsed + std::max(hostileBackoffFor(f.playerBackoffStep), kHostileProbeCooldownS);
-        f.playerFixUntil = f.playerBackoffUntil;
         ++f.hostileFixes;
         ++g_hostileCorrected;
         if (g_elapsed - g_hostileLogAt >= 10.0) {
@@ -14582,7 +15097,7 @@ void pushFaction(int faction) {
             point.z = f.pos.z + (target.z - f.pos.z) * 0.6f;
             g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
             const KeroHandle enemy = chooseTarget(f, false);
-            if (handleValid(enemy)) g_api->ped_fight(g_api->context, f.h, enemy);
+            if (handleValid(enemy)) partnerSafePedFight(g_api->context, f.h, enemy);
         }
     }
 }
@@ -14834,7 +15349,7 @@ void pursuitPass(double dt) {
                 if (d <= engage) {
                     ++g_engagedCount;  // engaged fighters accrue no pursuit failures
                     if (orders < kPursuitBudget) {
-                        g_api->ped_fight(g_api->context, f.h, tPed);
+                        partnerSafePedFight(g_api->context, f.h, tPed);
                         launcherNoteOrder(f, "pursuit fight", d);
                         ++orders;
                         ++g_pursuitOrders;
@@ -15556,6 +16071,7 @@ void truceAdoptStep(TruceJob& j, int& budget) {
         info.size = sizeof info;
         if (hostPedInfo(h, &info) != KEROSENE_OK || info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        if (partnerBlocked(h, info)) { ++g_partnerBlockedScans; continue; }  // 0.5.13-dev: never adopt the story partner
         // A follow-mode zone may have moved since the scan centre was taken: adopt only a cop still inside the
         // truce area around the CURRENT zone centre.
         if (dist3(info.pos, g_zoneCentre) > j.area) continue;
@@ -15828,6 +16344,7 @@ void truceJobStep() {
             if (hostPedInfo(h, &info) != KEROSENE_OK) continue;
             if (info.alive != 1) continue;
             if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+            if (partnerBlocked(h, info)) { ++g_partnerBlockedScans; continue; }  // 0.5.13-dev: never adopt the story partner
             if (!isLawPed(info)) continue;
             const float d = dist3(info.pos, j.centre);
             if (d > j.area) continue;  // peds_near_wide already filters by position; the snapshot path needs the cut
@@ -16198,6 +16715,7 @@ void wantedJobStep() {
         if (dist3(info.pos, nowAt) > j.radius) continue;
         if (info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        if (partnerBlocked(h, info)) { ++g_partnerBlockedScans; continue; }  // 0.5.13-dev: never adopt the story partner
         if (!isLawPed(info)) continue;  // 0.5.9: same broader law predicate as the Police Truce
         const int32_t rc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
         if (rc == KEROSENE_LIMIT) {
@@ -16650,7 +17168,7 @@ void backupOrderPass() {
         if (dist3(f.pos, playerAt) > radius) continue;
         const KeroHandle target = chooseWantedCopInRadius(f, playerAt, radius);
         if (!handleValid(target)) continue;
-        g_api->ped_fight(g_api->context, f.h, target);
+        partnerSafePedFight(g_api->context, f.h, target);
         f.orderedPlayer = false;  // 0.5.13 wanted alliance: ordered at a wanted cop, not the player
         ++orders;
         ++g_backupOrders;
@@ -16724,14 +17242,14 @@ void recruitJobFinish() {
     if (!g_recruitScanLogged && j.scanCount > 0) {
         g_recruitScanLogged = true;
         logf(KEROSENE_LOG_INFO,
-             "recruit scan: found %d, ours %d, info-failed %d, dead %d, flags %d, other-category %d, no-side %d, "
-             "law-no-faction %d, gang-no-faction %d, adopt-failed %d, added %d (law %d, gang %d, "
+             "recruit scan: found %d, ours %d, info-failed %d, dead %d, flags %d, partner %d, other-category %d, "
+             "no-side %d, law-no-faction %d, gang-no-faction %d, adopt-failed %d, added %d (law %d, gang %d, "
              "gang by group %d, gang by model %d, wrong-sex gang %d, wrong-sex law %d, law left for truce %d, "
              "budget-full %d); "
              "first category %d, first side %08X",
-             j.scanCount, j.rOwn, j.rInfo, j.rDead, j.rFlags, j.rOther, j.rNoSide, j.rLawNoSide, j.rGangNoSide,
-             j.rAdoptFail, j.rAdded, j.rLaw, j.rGang, j.rGangGroup, j.rGangModel, j.rGangSex, j.rLawSex, j.rLawTruce,
-             j.rBudgetFull, j.firstCategory, j.firstSide);
+             j.scanCount, j.rOwn, j.rInfo, j.rDead, j.rFlags, j.rPartner, j.rOther, j.rNoSide, j.rLawNoSide,
+             j.rGangNoSide, j.rAdoptFail, j.rAdded, j.rLaw, j.rGang, j.rGangGroup, j.rGangModel, j.rGangSex, j.rLawSex,
+             j.rLawTruce, j.rBudgetFull, j.firstCategory, j.firstSide);
     }
     j = RecruitJob();
 }
@@ -16808,6 +17326,11 @@ void recruitJobStep() {
         }
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) {
             ++j.rFlags;
+            continue;
+        }
+        if (partnerBlocked(h, info)) {  // 0.5.13-dev: the story partner is never recruited, adopted or re-sided
+            ++j.rPartner;
+            ++g_partnerBlockedScans;
             continue;
         }
 
@@ -16901,7 +17424,7 @@ void recruitJobStep() {
             }
             g_api->ped_set_side(g_api->context, h, side);
             const KeroHandle target = nearestEnemyPed(faction, hold, info.pos);
-            if (handleValid(target)) g_api->ped_fight(g_api->context, h, target);
+            if (handleValid(target)) partnerSafePedFight(g_api->context, h, target);
         }
 
         Fighter f{};
@@ -17099,6 +17622,7 @@ void tickWar(double dt) {
                 g_playerRelTimer = 0.0;
                 if (hasPlayerRelation()) applyPlayerRelations();
             }
+            partnerTick(dt);  // 0.5.13-dev partner safety: 1 Hz budgeted cache upkeep of the story partner
             tms.support += qpcMs(t0, qpcNow());
         }
         if (sched == PP_RECRUIT) {
@@ -17180,6 +17704,7 @@ void tickWar(double dt) {
         {
             const long long t0 = qpcNow();
             hostilePlayerPass();
+            partnerFightPass();  // 0.5.13-dev partner safety: one budgeted fighter per tick
             tms.hostile = qpcMs(t0, qpcNow());
         }
     }
@@ -17994,6 +18519,7 @@ bool allyScanStep(AllyScan& s, int budget) {
         info.size = sizeof info;
         if (hostPedInfo(h, &info) != KEROSENE_OK || !info.alive) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        if (partnerBlocked(h, info)) { ++g_partnerBlockedScans; continue; }  // 0.5.13-dev: never an ally-assist target
         if (!isLawPed(info)) continue;
         s.out.push_back({h, info.pos});
     }
@@ -18363,7 +18889,7 @@ void allyRetargetAll() {
         if (f.huntMode != 0) continue;  // 0.5.13 manhunt: ally hunters are ordered by manhuntPass
         const KeroHandle t = allyNearestTarget(f);
         if (handleValid(t)) {
-            g_api->ped_fight(g_api->context, f.h, t);
+            partnerSafePedFight(g_api->context, f.h, t);
             ++engaged;
         }
     }
@@ -19072,6 +19598,7 @@ bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& p
         pi.size = sizeof pi;
         if (!g_api || hostPedInfo(t, &pi) != KEROSENE_OK || !pi.alive) return false;
         if (pi.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) return false;
+        if (partnerBlocked(t, pi)) { ++g_partnerBlockedScans; return false; }  // 0.5.13-dev: never a manhunt target
         if (!isLawPed(pi)) return false;
         pos = pi.pos;
         return true;
@@ -19424,7 +19951,7 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
         if (f.huntMode == 2 && !f.huntClose && g_huntNow - f.huntBestAt >= kHuntStuckS) {
             ++g_huntStuckTotal;
             ++f.huntStuck;
-            g_api->ped_fight(g_api->context, f.h, f.huntTarget);  // fallback: fight from here
+            partnerSafePedFight(g_api->context, f.h, f.huntTarget);  // fallback: fight from here
             ++g_huntOrders; ++g_huntFights;
             f.huntAvoid = f.huntTarget;
             f.huntAvoidUntil = g_huntNow + 16.0;
@@ -19482,7 +20009,7 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
         }
         return;
     }
-    if (g_api->ped_fight(g_api->context, f.h, f.huntTarget) == KEROSENE_OK) { ++g_huntOrders; ++g_huntFights; }
+    if (partnerSafePedFight(g_api->context, f.h, f.huntTarget) == KEROSENE_OK) { ++g_huntOrders; ++g_huntFights; }
     f.huntMode = 1;
     f.huntClose = false;
     f.huntCloseUp = false;
