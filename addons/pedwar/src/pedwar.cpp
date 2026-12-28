@@ -3,6 +3,7 @@
 // post_job worker jobs; the tick only reads, re-tasks and books results.
 #include "kerosene_addon.h"
 #include "indoor_switch.h"  // 0.5.13-dev indoor launcher stow: pure hysteresis / pending guard rules
+#include "truce_arrivals.h"  // 0.5.13-dev truce arrivals: pure donor-choice rules for moving hunters to new arrivals
 
 #include <algorithm>
 #include <atomic>
@@ -987,10 +988,13 @@ constexpr float kTruceFixRivalDist = 30.f;    // a rival partner fighter this cl
 constexpr float kTruceFixPoliceClear = 25.f;  // no live police this close = probably not fighting the police
 constexpr float kTruceFixAnimalClear = 25.f;  // no live animal this close (animals are never interrupted)
 constexpr float kTruceFixPlayerNear = 15.f;   // player this close (no probe available): leave the fighter alone
-// 0.5.13-dev review rule (both distances): in-truce correction only when the nearest rival is at least this much
-// closer than the nearest live police. Logged cases: rival 9 m / police 71 m is strong evidence, rival 29 m /
-// police 27 m is not; on the 67 logged corrections this drops 18 (12 of 33 hunt-fight mode 1, 5 of 28 hunt-move
-// mode 2, 1 mode 0) and keeps 49 (21 mode 1, 23 mode 2, 4 mode 0, 1 mode 3).
+// 0.5.13-dev review 2 rule (both distances) for every mode except mode 1: nearest rival at least this much
+// closer than the nearest live police. Review 1 had only this rule and kept 49 of the 67 logged corrections
+// (mode 1: 21 of 33; mode 2: 23 of 28; mode 0: 4 of 5; mode 3: 1 of 1). Review 2 adds the mode 1 protection
+// (any live police within kHuntFightOut on a plausible floor): on the same 67 rows 32 stay corrected (mode 1:
+// 4 - two at 56-100 m and two beyond 100 m; mode 2: 23; mode 0: 4; mode 3: 1) and 35 are left alone (28 mode 1
+// rows with police at 26-55 m, 1 mode 1 row at <= 25 m, and 6 rows in the 26-55 m band the two-distance rule
+// already spared: 4 mode 0 of which 1 spared, 14 mode 2 of which 5 spared).
 constexpr float kTruceFixPoliceMargin = 12.f;
 constexpr double kTruceSuspectConfirmS = 0.9; // suspicion must hold on a second check at least this much later
 // Ambient (unadopted) law positions in g_huntAmbientPos are copied at TR_FINISH from a scan that starts every
@@ -1000,7 +1004,8 @@ constexpr float kTruceAmbientPosSlack = 12.f;
 constexpr float kTrucePoliceEstRange = 40.f;  // death-split estimate: live officer within this range = likely police fire
 constexpr double kTruceFixLineS = 1.0;        // at most one ceasefire correction line per second
 constexpr int kHuntArrivalMax = 64;           // arrival table size (same as kHuntAmbientMax)
-constexpr int kHuntArrivalPullPerTick = 2;    // hunters moved to new arrivals per tick (order pacing, no bursts)
+constexpr int kHuntArrivalPullPerTick = 2;    // hunters moved to new arrivals per reassignment call (order pacing)
+constexpr double kHuntArrivePassS = 0.2;      // reassignment runs at about 5 Hz and only while an arrival is open
 constexpr double kHuntReassignHoldS = 8.0;    // a hunter moved to an arrival is not moved again for this long
 double g_truceFixLogAt = -1e9, g_truceRefusedLogAtD = -1e9;
 int g_truceCleared = 0, g_truceClearRefused = 0, g_truceClearFailed = 0;
@@ -1020,9 +1025,11 @@ struct HuntArrival {
     double at;
     bool done;
     bool batch;  // arrived since the last arrival line (counts hunters on THIS batch only)
+    bool stale;  // live check failed (died, released or left): not served again until a completed scan notes him
 };
 HuntArrival g_huntArrival[kHuntArrivalMax];
 int g_huntArrivalCount = 0;
+double g_huntArrivePassAt = -1e9;  // last reassignment call (about 5 Hz while an arrival is open)
 int g_huntArrivalsSeen = 0, g_huntHuntersAssigned = 0, g_huntArriveFirstN = 0, g_huntNoTargetLast = 0;
 double g_huntArriveFirstSum = 0.0;
 // 0.5.13-dev arrivals, review: reassignments done, and the end-of-truce classification of arrivals that never
@@ -17841,6 +17848,9 @@ void endTruce(const char* why) {
     g_truceWideReclaimUntil = g_elapsed + 15.0;  // 0.5.13 M3: keep the wider reclaim line so fighters can walk back
     g_truceNoPoliceSec = 0.0;
     clearCrewHoldoutFlags();
+    // 0.5.13-dev review 2: classify the arrivals BEFORE the adopted truce police are released (a released
+    // Fighter entry is erased, so living adopted arrivals would otherwise be counted as "gone").
+    truceCeasefireEnd();
     const int released = releaseAllTrucePolice(why, true);  // ped_release, never despawn
     for (Fighter& f : g_fighters) {
         f.truceGoTo = false;  // next truce gets its own single order
@@ -17855,7 +17865,6 @@ void endTruce(const char* why) {
     applyRelations();
     applyPlayerRelations();  // 0.5.13 review f: player relations stay current across truce changes
     resetPursuitState();
-    truceCeasefireEnd();  // 0.5.13-dev: stop the clear job and the detector, drop the ambient hunt names
     g_retargetTimer = 3.0;
     g_pursueTimer = 1.0;
     logf(KEROSENE_LOG_INFO,
@@ -21217,6 +21226,12 @@ struct HuntClaims {
             if (sameHandle(h[i], t)) return n[i];
         return 0;
     }
+    // 0.5.13-dev review: a hand-over must take the donor's old target down by one, so a target with two hunters
+    // can never be stripped to zero by several pulls in one pass.
+    void remove(const KeroHandle& t) {
+        for (int i = 0; i < count; ++i)
+            if (sameHandle(h[i], t)) { if (n[i] > 0) --n[i]; return; }
+    }
 };
 bool manhuntExcluded(const Fighter& f) {
     if (!f.alive || f.despawned || f.animal || f.inVehicle || f.aaRole || f.wantedCop) return true;
@@ -21262,6 +21277,7 @@ void manhuntResetFighter(Fighter& f) {
     huntResetOrders(f);
     f.huntIdleActs = 0;
     f.huntIdleCoolUntil = 0.0;
+    f.huntHoldUntil = 0.0;  // 0.5.13-dev review: full reset (war stop / toggle off) also clears the arrival hold
 }
 // Clears every hunt state. restoreOrders: normal orders resume at once (retargetAll for war fighters; for allies
 // the normal 70 m retarget plus an own-position hold when no ally target is left, so a hunt task cannot linger).
@@ -21357,12 +21373,16 @@ bool huntIsEnemyProc(const Fighter& o, const Fighter& f, bool ally) {
 bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
     if (!handleValid(h)) return false;
     for (int i = 0; i < g_huntArrivalCount; ++i)
-        if (sameHandle(g_huntArrival[i].h, h)) return false;
+        if (sameHandle(g_huntArrival[i].h, h)) {
+            if (!g_huntArrival[i].done) g_huntArrival[i].stale = false;  // noted again by a completed scan: serve him again
+            return false;
+        }
     if (g_huntArrivalCount < kHuntArrivalMax) {
         g_huntArrival[g_huntArrivalCount].h = h;
         g_huntArrival[g_huntArrivalCount].at = g_huntNow;
         g_huntArrival[g_huntArrivalCount].done = false;
         g_huntArrival[g_huntArrivalCount].batch = true;
+        g_huntArrival[g_huntArrivalCount].stale = false;
         ++g_huntArrivalCount;
     }
     ++g_huntArrivalsSeen;
@@ -21875,29 +21895,36 @@ void huntBuildWarClaims(HuntClaims& claims, int& limit) {
     }
     limit = huntLimit(gangHunters, police);
 }
-// ---- 0.5.13-dev arrival reassignment (review; unverified in game) --------------------------------------------
+// ---- 0.5.13-dev arrival reassignment (review 2; unverified in game) ------------------------------------------
 // Why arrivals waited: manhuntOne picks a target only when a hunter has none and old targets keep slack below
-// the per-target limit (40 hunters on 15 targets: ten targets at the limit of 4, five with nobody), so a new
-// candidate got a hunter only when somebody's target died. Every arrival noted since the truce began is now
-// brought up to a fair share by moving hunters off crowded targets, at most kHuntArrivalPullPerTick per tick,
-// one order each through manhuntOne (same pacing as the pass; no burst).
-//  * Share per arrival: clamp(ceil(gangHunters / policeTargets), 1, kHuntPerTargetMin): 40 hunters on 15
-//    targets -> 3, 6 hunters on 6 targets -> 1, 40 hunters on 13 targets -> 4. The hungriest live arrival
-//    inside the leash (fewest hunters, then oldest) is served first.
-//  * Donor's current target must keep at least one hunter (claims.get(src) >= 2) and must not be an arrival
-//    still below its share, so several arrivals in one scan cannot strip the same target and no live police
-//    target is left with nobody. Fewer hunters than targets: no donor exists, the arrival waits and is
-//    classified at truce end (gone / outside the leash / still waiting).
-//  * Classes, best first, then nearest to the arrival: 0 = mode 3 searching or no live target (nothing lost);
-//    1 = mode 2 moving; 2 = mode 1 fight order whose target is not close on the same floor (not an effective
-//    fight); 3 = mode 1 in an effective fight (target within kHuntFightOut on the same floor) only when his
-//    target is clearly overcrowded (>= 2 * share + 1 hunters). Tracked rounds are not stored per fighter
-//    outside huntIdleCheck, so only distance and floor decide the effective-fight test here.
-//  * Never manhuntExcluded (busy, pendingReissue, launcher, unarmed, wantsPlayer ...), an idle-in-combat window,
-//    or a fighter moved to an arrival within kHuntReassignHoldS (hold time against ping-pong).
-//  * Arrivals beyond the leash (truceAreaRadius() + kHuntBandMargin from the zone) are not hunt targets
-//    (manhuntOne drops such a target on the next visit); counted as outside the leash, never pulled to.
-bool huntArrivalLivePos(const KeroHandle& h, KeroVec3& pos) {
+// the per-target limit, so a new candidate got a hunter only when somebody's target died. Every arrival noted
+// since the truce began is now brought up to a fair share by moving hunters off crowded targets, at most
+// kHuntArrivalPullPerTick moves per call, one order each through manhuntOne (no burst), and the call itself runs
+// at about 5 Hz (kHuntArrivePassS) only while an un-done, non-stale arrival exists.
+//  * Share per arrival: trucearrivals::shareFor(gangHunters, huntableTargets) = clamp(ceil(hunters / targets),
+//    1, 4): 40 hunters on 15 targets -> 3, 6 hunters on 6 targets -> 1. policeTargets counts only huntable
+//    targets: living law fighters plus ambient entries inside the leash. The hungriest arrival (fewest living
+//    hunters, then oldest) is served first.
+//  * The arrival is validated BEFORE any donor is chosen: a Fighter by his polled state, an ambient handle with
+//    one ped_info read (the same check manhuntOne uses). A failed check (died, released, left, not law) or a
+//    position beyond the leash marks the entry stale, so it is not served again until a completed truce scan
+//    notes him again (huntNoteArrival); stale entries are classified at truce end (gone / outside the leash).
+//  * Donor choice is the pure header rule (src\truce_arrivals.h, tested in tests\truce_arrivals_test.cpp):
+//    excluded fighters (manhuntExcluded: busy, pendingReissue, launcher, unarmed, wantsPlayer ...), idle-in-
+//    combat windows, fighters moved to an arrival within kHuntReassignHoldS (hold time against ping-pong), and
+//    fighters inside the avoid window of THIS arrival never donate. A donor with no live target (mode 1 with
+//    no target inside its "let him shoot" window is not free) is class 0; target validation decides that, so a
+//    fighter whose target died counts as class 0, not as moving or fighting. Class 1 = merely moving (mode 0 or
+//    2 with a live target, src >= 2); class 2 = mode 1 fight order that is not an effective fight; class 3 =
+//    mode 1 in an effective fight (target within kHuntFightOut on the same floor) from an overcrowded target
+//    (src >= 3, two remain). The FIRST hunter of an arrival may come from class 0, 1, 2 or (overcrowded only)
+//    3; the SECOND and later hunters only from class 0 or 1, so filling the share never breaks up fights.
+//    Within a class the more crowded source wins, then the nearer fighter. No target is ever taken below two
+//    living hunters, and a tracked arrival still below its share is never stripped.
+//  * On a hand-over the donor's old target loses one claim (HuntClaims::remove) and the arrival gains one; the
+//    pull, the assignment count and the arrival timing are recorded only when manhuntOne really issued an order
+//    on the arrival (mode 1 fight or mode 2 move on it), otherwise the state is put back and nothing is counted.
+bool huntArrivalLivePos(const KeroHandle& h, KeroVec3& pos) {  // stored lookup only (no ped_info)
     if (!handleValid(h)) return false;
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned || o.allyAssist || !sameHandle(o.h, h)) continue;
@@ -21913,81 +21940,111 @@ bool huntArrivalLivePos(const KeroHandle& h, KeroVec3& pos) {
     }
     return false;
 }
+bool huntArrivalValidate(const KeroHandle& h, KeroVec3& pos) {  // one ped_info, only for an ambient handle
+    if (!handleValid(h)) return false;
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned || o.allyAssist || !sameHandle(o.h, h)) continue;
+        if (!huntLawSide(o)) return false;
+        pos = o.pos;
+        return true;
+    }
+    for (int i = 0; i < g_huntAmbientCount; ++i) {
+        if (!sameHandle(g_huntAmbient[i], h)) continue;
+        if (isOurPed(h)) return false;
+        KeroPedInfoV1 pi{};
+        pi.size = sizeof pi;
+        if (!g_api || hostPedInfo(h, &pi) != KEROSENE_OK || !pi.alive) return false;
+        if (pi.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) return false;
+        if (!isLawPed(pi)) return false;
+        pos = pi.pos;
+        return true;
+    }
+    return false;
+}
 // End of the truce (or war, before the summary): classify every arrival that never got a hunt order.
 void huntArrivalFinalize() {
     const float band = truceAreaRadius() + kHuntBandMargin;
     for (int i = 0; i < g_huntArrivalCount; ++i) {
         if (g_huntArrival[i].done) continue;
         KeroVec3 p{};
-        if (!huntArrivalLivePos(g_huntArrival[i].h, p)) ++g_huntArriveGone;
+        if (!huntArrivalValidate(g_huntArrival[i].h, p)) ++g_huntArriveGone;
         else if (dist3(p, g_zoneCentre) > band) ++g_huntArriveOutLeash;
         else ++g_huntArriveNever;
     }
     g_huntArrivalCount = 0;
+    g_huntArrivePassAt = -1e9;
 }
 void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets) {
+    using namespace trucearrivals;
     if (g_huntArrivalCount <= 0 || gangHunters <= 0 || policeTargets <= 0) return;
-    const int share = clampInt((gangHunters + policeTargets - 1) / policeTargets, 1, kHuntPerTargetMin);
+    bool open = false;
+    for (int i = 0; i < g_huntArrivalCount && !open; ++i)
+        if (!g_huntArrival[i].done && !g_huntArrival[i].stale) open = true;
+    if (!open || g_huntNow - g_huntArrivePassAt < kHuntArrivePassS) return;  // nothing open / about 5 Hz
+    g_huntArrivePassAt = g_huntNow;
+    const int share = shareFor(gangHunters, policeTargets);
     const float band = truceAreaRadius() + kHuntBandMargin;
-    for (int round = 0; round < kHuntArrivalPullPerTick; ++round) {
-        // hungriest arrival: live, inside the leash, fewest hunters, then oldest
+    int bad = 0;  // arrivals marked stale in this call (bounded, so a table of dead entries cannot stall a tick)
+    for (int round = 0; round < kHuntArrivalPullPerTick;) {
+        // hungriest open arrival by stored data: fewest living hunters, then oldest
         int want = -1, wantHave = 0;
-        KeroVec3 wpos{};
         for (int i = 0; i < g_huntArrivalCount; ++i) {
-            KeroVec3 p{};
-            if (!huntArrivalLivePos(g_huntArrival[i].h, p)) continue;
-            if (dist3(p, g_zoneCentre) > band) continue;
+            if (g_huntArrival[i].done || g_huntArrival[i].stale) continue;
             const int have = claims.get(g_huntArrival[i].h);
             if (have >= share) continue;
             if (want < 0 || have < wantHave || (have == wantHave && g_huntArrival[i].at < g_huntArrival[want].at)) {
                 want = i;
                 wantHave = have;
-                wpos = p;
             }
         }
-        if (want < 0) return;  // every live arrival inside the leash has its share
+        if (want < 0) return;  // every open arrival has its share
+        // Validate the arrival BEFORE choosing or changing any donor (Fighter: polled state; ambient: one
+        // ped_info). A failed check or a position beyond the leash marks him stale until the next completed scan.
+        KeroVec3 wpos{};
+        const bool live = huntArrivalValidate(g_huntArrival[want].h, wpos);
+        if (arrivalWentStale(true, live) || (live && !arrivalUsable(true, dist3(wpos, g_zoneCentre) <= band))) {
+            g_huntArrival[want].stale = true;
+            if (++bad >= 4) return;
+            continue;
+        }
         const KeroHandle ah = g_huntArrival[want].h;
-        int bestIdx = -1, bestClass = 99;
-        float bestD = 1e9f;
+        const int have = wantHave;
+        int bestIdx = -1;
+        DonorKey bestKey{DC_NONE, 0, 0.f};
         for (size_t idx = 0; idx < g_fighters.size(); ++idx) {
             Fighter& f = g_fighters[idx];
             if (!f.alive || f.despawned || f.allyAssist || !huntGangSide(f)) continue;
-            if (manhuntExcluded(f) || f.huntIdle) continue;
-            if (g_huntNow < f.huntHoldUntil) continue;
             if (sameHandle(f.huntTarget, ah)) continue;
-            int cls = 0;
-            const bool liveT = f.huntMode != 0 && handleValid(f.huntTarget);
-            if (liveT) {
-                const int src = claims.get(f.huntTarget);
-                if (src < 2) continue;  // never leave another live police target with no hunter
-                bool srcArrival = false;
-                for (int i = 0; i < g_huntArrivalCount && !srcArrival; ++i)
-                    if (sameHandle(g_huntArrival[i].h, f.huntTarget)) srcArrival = true;
-                if (srcArrival && src <= share) continue;  // do not strip another arrival that is still short
-                if (f.huntMode == 1) {
-                    KeroVec3 tp{};
-                    const bool eff = huntTargetPos(f, false, f.huntTarget, tp, false) &&
-                                     dist3(f.pos, tp) <= kHuntFightOut &&
-                                     std::fabs(tp.z - f.pos.z) <= kHuntIdleFloorDz;
-                    if (eff) {
-                        if (src < 2 * share + 1) continue;  // effective fight, target not clearly overcrowded
-                        cls = 3;
-                    } else {
-                        cls = 2;  // fight order at a target that is far or on another floor: not an effective fight
-                    }
-                } else if (f.huntMode == 2) {
-                    cls = 1;  // only moving
-                }
+            DonorView v{};
+            v.mode = f.huntMode;
+            if (manhuntExcluded(f) || f.huntIdle || g_huntNow < f.huntHoldUntil) v.excluded = true;
+            if (g_huntNow < f.huntAvoidUntil && sameHandle(f.huntAvoid, ah)) v.avoiding = true;
+            KeroVec3 tp{};
+            // stored target check (no ped_info): a dead or invalid target makes the fighter class 0 (free)
+            v.liveTarget = f.huntMode != 0 && handleValid(f.huntTarget) &&
+                           huntTargetPos(f, false, f.huntTarget, tp, false) && dist3(tp, g_zoneCentre) <= band;
+            if (v.liveTarget) {
+                v.src = claims.get(f.huntTarget);
+                for (int i = 0; i < g_huntArrivalCount; ++i)
+                    if (sameHandle(g_huntArrival[i].h, f.huntTarget)) { v.srcIsArrival = true; break; }
+                v.effectiveFight = f.huntMode == 1 && dist3(f.pos, tp) <= kHuntFightOut &&
+                                   std::fabs(tp.z - f.pos.z) <= kHuntIdleFloorDz;
+            } else if (f.huntMode == 1) {
+                v.stuckWindow = g_huntNow < f.huntNextAt;  // stuck fallback ("let him shoot"): not free
             }
-            const float d = dist3(f.pos, wpos);
-            if (cls < bestClass || (cls == bestClass && d < bestD)) {
-                bestClass = cls;
-                bestD = d;
+            v.dist = dist3(f.pos, wpos);
+            const int cls = donorClass(v, have, share);
+            if (cls == DC_NONE) continue;
+            const DonorKey key{cls, v.liveTarget ? v.src : 0, v.dist};
+            if (bestIdx < 0 || betterDonor(key, bestKey)) {
                 bestIdx = int(idx);
+                bestKey = key;
             }
         }
-        if (bestIdx < 0) return;  // nobody can be moved now: the arrival waits for a free hunter
+        if (bestIdx < 0) return;  // nobody can be spared now: the arrival waits for a free hunter
         Fighter& f = g_fighters[size_t(bestIdx)];
+        const KeroHandle oldTarget = f.huntTarget;
+        const bool oldLive = bestKey.cls != DC_FREE;  // the donor's old target was live and counted in claims
         // hand-over: the same target-change reset as manhuntOne's assignment block
         huntIdleForgetTarget(f);
         f.huntTarget = ah;
@@ -22003,11 +22060,28 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
         f.huntIdleSwitch = false;
         f.huntNextAt = 0.0;
         f.huntHoldUntil = g_huntNow + kHuntReassignHoldS;  // ping-pong guard
-        claims.add(ah);
-        ++g_huntArrivalPulls;
-        ++g_huntHuntersAssigned;
-        huntArrivalAssigned(ah, HS_GANG);
         manhuntOne(f, size_t(bestIdx), HS_GANG, claims, share, KeroVec3{});
+        if (arrivalOrderLanded(f.huntMode, sameHandle(f.huntTarget, ah))) {
+            // the order really landed on this arrival: move the claim and count it
+            if (oldLive) claims.remove(oldTarget);
+            claims.add(ah);
+            ++g_huntArrivalPulls;
+            ++g_huntHuntersAssigned;
+            huntArrivalAssigned(ah, HS_GANG);
+            ++round;
+        } else {
+            // no order landed on this arrival. If nothing new was picked, put the old state back; if manhuntOne
+            // failed the arrival's own validation it already reset or re-picked (real claims and counts). Either
+            // way the arrival is marked stale, nothing is counted for it, and the next hungriest one is tried.
+            if (sameHandle(f.huntTarget, ah) || !handleValid(f.huntTarget)) {
+                f.huntTarget = oldLive ? oldTarget : KeroHandle{};
+                f.huntMode = 0;
+                f.huntNextAt = 0.0;
+                f.huntHoldUntil = 0.0;
+            }
+            g_huntArrival[want].stale = true;
+            if (++bad >= 4) return;
+        }
     }
 }
 void manhuntPass(double dt) {
@@ -22041,7 +22115,11 @@ void manhuntPass(double dt) {
     if (total == 0) return;
     // One O(n) scan: claims, and hunters and targets per side (a side's targets are the other side).
     HuntClaims claims;
-    int gangs = 0, gangHunters = 0, police = g_huntAmbientCount, policeHunters = 0, allyHunters = 0;
+    const float huntBand = truceAreaRadius() + kHuntBandMargin;
+    int gangs = 0, gangHunters = 0, police = 0, policeHunters = 0, allyHunters = 0;
+    // 0.5.13-dev review 2: only huntable ambient law counts as a target (inside the leash, not one of ours)
+    for (int i = 0; i < g_huntAmbientCount; ++i)
+        if (!isOurPed(g_huntAmbient[i]) && dist3(g_huntAmbientPos[i], g_zoneCentre) <= huntBand) ++police;
     const auto lawSide = [](const Fighter& o) {
         if (o.wantedCop) return false;
         return o.truceCop || o.faction == kPoliceFaction ||
@@ -22051,8 +22129,9 @@ void manhuntPass(double dt) {
         return !o.truceCop && !o.wantedCop && o.faction >= 0 && o.faction < g_planCount && isPartnerFaction(o.faction);
     };
     for (const Fighter& o : g_fighters) {
-        if (o.huntMode != 0 && handleValid(o.huntTarget)) claims.add(o.huntTarget);
         if (!o.alive || o.despawned) continue;
+        // 0.5.13-dev review 2: only a living hunter's target counts as claimed (a corpse never holds a target)
+        if (o.huntMode != 0 && handleValid(o.huntTarget)) claims.add(o.huntTarget);
         const bool can = !manhuntExcluded(o);
         if (o.allyAssist) {
             if (can) ++allyHunters;
@@ -22154,11 +22233,12 @@ void manhuntPass(double dt) {
 //    therefore circumstantial: "in combat, a rival gang fighter within kTruceFixRivalDist, nearest live police
 //    (truce/wanted cops, law plan fighters AND unadopted ambient law hunted via g_huntAmbient, their scan
 //    positions allowed kTruceAmbientPosSlack) farther than kTruceFixPoliceClear AND at least kTruceFixPoliceMargin
-//    farther than the rival, no animal near, not fighting the player". The margin (0.5.13-dev review) drops
-//    cases like rival 29 m / police 27 m; rival 9 m / police 71 m stays. The suspicion must hold on a second
-//    check kTruceSuspectConfirmS later. A Manhunt hunter adds his own live hunt target: if it is within
-//    kHuntFightOut on the same floor (or he is inside an idle-in-combat window, which owns the decision), he is
-//    plausibly still shooting at his police target and is left alone; the correction line logs its distance.
+//    farther than the rival, no animal near, not fighting the player". Mode 1 (a hunt fight order is out) is
+//    further protected (0.5.13-dev review 2): any live police within kHuntFightOut (55 m) on a plausible floor
+//    means he is probably shooting that officer and he is left alone, even with a rival beside him. The
+//    suspicion must hold on a second check kTruceSuspectConfirmS later. A hunter also has his own live hunt
+//    target checked: within kHuntFightOut on the same floor (or inside an idle-in-combat window, which owns the
+//    decision) he is plausibly still shooting at it and is left alone; the correction line logs its distance.
 //  * A fighter hit by a stray round (crossfire from a holdout, a neighbour, a cop or the player) can still shoot
 //    back: this code does not and cannot prevent accidental crossfire hits or the return fire they cause.
 // Shape:
@@ -22199,21 +22279,25 @@ void manhuntPass(double dt) {
 // Nearest live police to 'at': truce cops, wanted cops, the police faction and law war-plan fighters (their
 // positions are at most one poll old), plus unadopted ambient law from the truce scan (g_huntAmbient; those
 // positions are copied at TR_FINISH and can be up to ~2 s old, so kTruceAmbientPosSlack is subtracted).
-float truceNearestPoliceDist(const KeroVec3& at) {
-    float best = 1e9f;
+// Nearest live police (truce / wanted cops, law plan fighters, ambient law in g_huntAmbientPos with the
+// kTruceAmbientPosSlack margin) to `at`; nearestDz gets the height difference of that same officer.
+float truceNearestPolice(const KeroVec3& at, float* nearestDz) {
+    float best = 1e9f, bdz = 1e9f;
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned || o.allyAssist) continue;
         if (!(o.truceCop || o.wantedCop || o.faction == kPoliceFaction || isLawTypeFaction(o.faction))) continue;
         const float d = dist3(at, o.pos);
-        if (d < best) best = d;
+        if (d < best) { best = d; bdz = std::fabs(o.pos.z - at.z); }
     }
     for (int i = 0; i < g_huntAmbientCount; ++i) {
         if (isOurPed(g_huntAmbient[i])) continue;  // already counted above as a Fighter
         const float d = dist3(at, g_huntAmbientPos[i]) - kTruceAmbientPosSlack;
-        if (d < best) best = d;
+        if (d < best) { best = d; bdz = std::fabs(g_huntAmbientPos[i].z - at.z); }
     }
+    if (nearestDz) *nearestDz = bdz;
     return best;
 }
+float truceNearestPoliceDist(const KeroVec3& at) { return truceNearestPolice(at, nullptr); }
 float truceNearestRivalDist(const Fighter& f) {
     float best = 1e9f;
     for (const Fighter& o : g_fighters) {
@@ -22441,10 +22525,14 @@ void truceFightPass() {
         if (f.truceFixBudget <= 0) { f.truceSuspectAt = -1.0; continue; }
         const float rival = truceNearestRivalDist(f);
         if (rival > kTruceFixRivalDist) { f.truceSuspectAt = -1.0; continue; }
-        const float police = truceNearestPoliceDist(f.pos);
-        // 0.5.13-dev review rule (both distances): the rival must be clearly closer than the nearest live police
-        // (kTruceFixPoliceMargin) and no police within kTruceFixPoliceClear. Logged cases: rival 9 m / police
-        // 71 m is strong evidence, rival 29 m / police 27 m is not.
+        float pdz = 1e9f;
+        const float police = truceNearestPolice(f.pos, &pdz);
+        // 0.5.13-dev review 2: a hunter with a fight order (mode 1) and any live police within kHuntFightOut
+        // (55 m, the ambient slack already applied) on a plausible floor is probably shooting that officer, a
+        // rival beside him or not (both gangs shooting at the same police is normal): left alone.
+        if (f.huntMode == 1 && police <= kHuntFightOut && pdz <= kHuntIdleFloorDz) { f.truceSuspectAt = -1.0; continue; }
+        // Otherwise the two-distance rule: the rival must be clearly closer than the nearest live police
+        // (kTruceFixPoliceMargin) and no police within kTruceFixPoliceClear. Modes 0, 2 and 3 use only this.
         if (police <= kTruceFixPoliceClear || police - rival < kTruceFixPoliceMargin) { f.truceSuspectAt = -1.0; continue; }
         if (truceNearestAnimalDist(f.pos) <= kTruceFixAnimalClear) { f.truceSuspectAt = -1.0; continue; }  // never interrupt an animal fight
         float own = -1.f;  // own live hunt target distance, -1 = none (log line)
@@ -22869,7 +22957,7 @@ void buildMenus() {
                    kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr);
         saveItem(g_api->add_toggle(ctx, g_policeMenu, "Manhunt",
                                    "Truce gangs and truce police run at their enemies instead of waiting, new police "
-                                   "entering the truce area are hunted too, and Ally assist allies look for police up "
+                                   "entering the truce area get hunters when some can be spared, and Ally assist allies look for police up "
                                    "to 150 m away. Unverified in game.",
                                    g_manhunt, onManhunt, nullptr));
         syncedList(ctx, g_factionsMenu, g_policeMenu, "Truce area",
