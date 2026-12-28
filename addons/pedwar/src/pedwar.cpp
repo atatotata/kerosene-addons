@@ -3172,9 +3172,10 @@ int32_t giveWeaponsFor(KeroHandle ped, int type, int tier, bool* gaveOut = nullp
         // 0.5.13 lane old-gun: a planned primary (planPrimaryGive) is tried first, as the first of the at most
         // kT4GiveAttemptsMax gives; when it fails the weighted re-picks below run over the remaining guns as before.
         if (plan && plan->hash && plan->tier == 4) {
-            if (plan->kind == T4K_LAUNCHER && stowLaunchers) {
-                // indoors spawn: the planned launcher is withheld and owed, the ordinary draw below picks his gun
-                if (!stowLauncher) {
+            if (plan->kind == T4K_LAUNCHER && !launcherOk) {
+                // Launchers are off for this give (indoors, repair or restore): never hand out the planned one, the
+                // ordinary draw below picks his gun. Only an indoors spawn records it as owed.
+                if (stowLaunchers && !stowLauncher) {
                     stowLauncher = plan->hash;
                     stowRounds = finite ? launcherBudget() : -1;
                 }
@@ -4252,9 +4253,10 @@ const double kRepairBackoffBase = 10.0;
 const double kRepairBackoffMax = 120.0;
 void maybeQueueRepair(Fighter& f) {
     if (!hasGiveWeapon() || f.repairExhausted) return;
-    // 0.5.13-dev review 3: a stowed / pending-stow fighter's gun is owned by the indoor switch (restore gives
-    // back the launcher, the ordinary gun was given by the stow); no repair episodes for him.
-    if (f.launcherStowPending || f.launcherStowed || indoorMarked(f.h)) return;
+    // 0.5.13-dev review 3: no repair while a stow/restore is pending. A fighter who is simply stowed holds an
+    // ordinary gun and is repaired like anyone else (repairs never draw a launcher), or he could stay unarmed for
+    // as long as he is indoors.
+    if (f.launcherStowPending || indoorMarked(f.h)) return;
     // 0.5.13-dev launcher hold: a fighter with a live launcher role (anti-air gunner, vehicle buster) is owned
     // by the role upkeep. queueLauncherEquip re-equips his launcher on its own bounded budget; when that budget
     // is spent and he reads nothing in hand twice, or the launcher is not fired within the grace, the upkeep
@@ -12901,6 +12903,7 @@ bool indoorStartRestore(Fighter& f) {
         int32_t sr = 0;
         if (g_api->ped_ammo_get(g_api->context, f.h, f.gunHash, &sr) == KEROSENE_OK) it.reuseRounds = sr;
     }
+    indoorPullQueuedFor(f.h);  // items queued for the ordinary gun must not run after the launcher is back
     const unsigned seq = pushArmItem(it);
     if (!seq) {
         f.indoorNextTryAt = g_elapsed + 1.0;
@@ -13128,7 +13131,7 @@ void indoorOnStowResult(Fighter& f, const AmmoJobResult& r) {
         //   2 = launcher known still on the ped (rollback gave it back, removal not attempted: unreadable
         //       rounds / no API): role kept as it was, he keeps holding the launcher.
         //   0 = removal attempted but NOT confirmed: treated as still on the ped (role kept) and logged as
-        //       unknown; never a free round from a later re-equip.
+        //       unknown. If it was really gone, a later re-equip can add one real round; the tracked count stays.
         const int role = r.stowRole;
         const bool owed = indoorswitch::refusalOwesLauncher(r.removed);
         if (owed) {
@@ -14374,7 +14377,7 @@ void startWar() {
     {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
-    indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
+        indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
         g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
@@ -15237,7 +15240,7 @@ void stopWar(const char* reason) {
     {
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
-    indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
+        indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
         g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
@@ -22166,7 +22169,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
         // 0.5.13 review low: no pending arm/upgrade work survives a re-init.
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
-    indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
+        indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
         g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
@@ -22401,7 +22404,7 @@ void addonShutdown() {
         // 0.5.13 review low: pending arm/upgrade work is dropped at shutdown too.
         std::lock_guard<std::mutex> lock(g_armMutex);
         g_armPending.clear();
-    indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
+        indoorMarkClear();  // 0.5.13-dev review 3: no stale stow/restore marks survive a war stop/start or cleanup
         g_upgradeActive.clear();  // lane 1: no in-flight upgrade mark survives this boundary
         g_recheckPending.clear();  // 0.5.13 follow-up F2: no in-flight recheck hold survives this boundary
     }
