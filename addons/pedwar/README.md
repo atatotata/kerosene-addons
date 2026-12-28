@@ -777,11 +777,11 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 - **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
   avg dist D m, orders N, idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
-- **New arrivals (0.5.13-dev, unverified in game)**: with a police truce and Manhunt on, police entering the truce area are hunted automatically by every partner fighter with no police target. Hunters already shooting at police keep their target; the others spread over the new arrivals. One rate-limited log line and the war summary report arrivals and hunters.
+- **New arrivals (0.5.13-dev, unverified in game)**: with a police truce and Manhunt on, every police arrival in the truce area is hunted, and hunters are moved off crowded targets straight away so an arrival does not wait for a kill while another officer is left alone. Arrivals that died or left first, or that nobody could be moved to, are counted separately in the war totals. One rate-limited log line reports each arrival batch.
 
 ## Truce ceasefire (0.5.13-dev, unverified in game)
 
-A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce it clears again fighters that still look like they are fighting a rival gang, and it refuses new orders to attack a rival gang. Accidental crossfire and the return fire it causes cannot be prevented; war totals log what was cleared, corrected and refused, with an estimated death split near police.
+A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce it clears again only fighters who look like they are fighting a rival gang well away from police, and it refuses new orders to attack a rival gang. Accidental crossfire and the return fire it causes cannot be prevented; war totals log what was cleared, corrected and refused, with an estimated death split near police.
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
