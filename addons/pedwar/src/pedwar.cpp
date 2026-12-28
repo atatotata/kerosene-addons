@@ -780,6 +780,10 @@ bool hasPedTargetsPlayer();
 bool pedCurrentPos(const Fighter& f, KeroVec3& out);  // 0.5.13 review f: fresh ped position for hold orders
 // 0.5.13-dev partner safety: defined after the hostile-to-player probe or with their own passes; used earlier.
 int correctHostileFighter(Fighter& f, bool recur);  // shared correction tail (player probe + partner probe)
+bool hasPartnerRelationApi();  // 0.5.13-dev partner relation: host has partner_side_relation (World API fork minor 21)
+void applyPartnerRelations(const char* why, bool force);  // gives every owned side its level towards her group
+void partnerSyncFind();        // war start: one synchronous identification so relations exist before the first spawn
+void partnerRelReset();        // forget the local relation results of the last war
 bool wantsPlayer(int faction);
 bool isLawTypeFaction(int faction);
 const char* spawnKindName(int kind);
@@ -2331,6 +2335,8 @@ int g_partnerCombatNoSignal = 0;
 int g_partnerDetected = 0, g_partnerCorrected = 0, g_partnerBusy = 0, g_partnerRefused = 0, g_partnerRecur = 0;
 int g_partnerHeldOk = 0;
 int g_partnerBlockedOrders = 0, g_partnerBlockedScans = 0;
+int g_recruitSideMismatch = 0;  // adopted ambient peds whose side read-back did not match the side just set
+bool g_recruitSideMismatchLogged = false;
 uint64_t partnerJasonKey() {
     static const uint64_t k = modelKey("player_jason");  // joaat 0x072B3FF4 (host game.cpp lead hashes)
     return k;
@@ -2401,7 +2407,14 @@ void partnerResetCounters() {
     g_partnerDetected = g_partnerCorrected = g_partnerBusy = g_partnerRefused = g_partnerRecur = 0;
     g_partnerHeldOk = 0;
     g_partnerBlockedOrders = g_partnerBlockedScans = 0;
+    g_recruitSideMismatch = 0;
+    g_recruitSideMismatchLogged = false;
+    partnerRelReset();  // 0.5.13-dev partner relation: local results of the last war
 }
+
+// True when the host exposes partner_side_relation (World API fork minor 21). Older hosts: the war keeps the
+// earlier behaviour (guards + per-fighter correction) and logs one line about it.
+bool hasPartnerRelationApi() { return g_api && KEROSENE_API_HAS(g_api, partner_side_relation) && g_api->partner_side_relation != nullptr; }
 
 bool hasWorld(const KeroseneApiV1* api) {
     return api && KEROSENE_API_HAS(api, player_pos) && KEROSENE_API_HAS(api, wanted_get) &&
@@ -6212,6 +6225,10 @@ int playerRelationLevelFor(int idx) {
 // player relation of its own gang slot. Called at war start, on role changes, truce start/end (via the periodic
 // re-apply) and once a second while a war runs.
 void applyPlayerRelations() {
+    // 0.5.13-dev partner relation: every owned side gets the same level towards the story partner's group as it has
+    // towards the player (never hostile to her). Runs before the player pass at war start, role changes, truce and
+    // alliance changes, side creation and the 1 Hz re-apply, so no change waits for a longer cadence.
+    applyPartnerRelations("player relations re-applied", false);
     if (!hasPlayerRelation()) return;
     for (int i = 0; i < kOwnedSideCount; ++i) {
         const uint32_t side = ownedSide(i);
@@ -13151,6 +13168,12 @@ void startWar() {
     }
 
     g_warActive = true;
+    // 0.5.13-dev partner relation: identify the story partner now (one synchronous scan, at most kPartnerScanCap
+    // ped_info reads) and give every owned side its level towards her group before the first fighter is spawned.
+    // With her beside the player within kPartnerFindRadius the relation exists before this function returns; on an
+    // older host the apply only logs once that nothing can be set.
+    partnerSyncFind();
+    applyPartnerRelations("war start", true);
     g_coverHintLogged = false;
     const unsigned epoch = ++g_warEpoch;
     resetWaveReserve(epoch);  // 0.5.13 review M1: no in-flight wave peds from the last war
@@ -13297,6 +13320,112 @@ void startWar() {
     }
 }
 
+// ---- 0.5.13-dev partner relation (World API fork minor 21: partner_side_relation) ----------------------------
+// Every owned side gets, towards her relationship group, the same level it has towards the player
+// (playerRelationLevelFor: Watching RESPECT, wanted alliance COMPANION, truce/law and holdout sides as for the
+// player), except that a side hostile to the player by role (DISLIKE/HATE: Target role, the other gangs in Join
+// faction A, law during a wanted alliance) is NEUTRAL towards her and never hostile. Her group's attitude towards
+// the side is always NEUTRAL (she is not made hostile to the war's sides either). The host writes both directions
+// with its guarded relation call, reads her group from the ped itself, returns a pair remembered for another
+// group of hers to NEUTRAL when her group changes, and resets every pair to NEUTRAL when the addon stops.
+int8_t g_partnerRelCode[kOwnedSideCount];  // last result per owned side index (-1 = not tried yet)
+int g_partnerRelLevel[kOwnedSideCount];    // last level written per owned side index (-1 = none)
+int g_partnerRelSets = 0, g_partnerRelFails = 0;  // this war: successful / failed writes (one call per side)
+bool g_partnerRelSameLogged = false, g_partnerRelOldHostLogged = false, g_partnerRelOwnSideLogged = false;
+const char* relLevelName(int level) {
+    switch (level) {
+        case KEROSENE_REL_COMPANION: return "COMPANION";
+        case KEROSENE_REL_RESPECT: return "RESPECT";
+        case KEROSENE_REL_LIKE: return "LIKE";
+        case KEROSENE_REL_NEUTRAL: return "NEUTRAL";
+        case KEROSENE_REL_DISLIKE: return "DISLIKE";
+        case KEROSENE_REL_HATE: return "HATE";
+        default: return "bad";
+    }
+}
+const char* relResultName(int32_t rc) {
+    switch (rc) {
+        case KEROSENE_OK: return "OK";
+        case KEROSENE_ERROR: return "ERROR";
+        case KEROSENE_BAD_ARG: return "BAD_ARG";
+        case KEROSENE_BAD_HANDLE: return "BAD_HANDLE";
+        case KEROSENE_NOT_ACTIVE: return "NOT_ACTIVE";
+        default: return "other";
+    }
+}
+void partnerRelReset() {
+    for (int i = 0; i < kOwnedSideCount; ++i) { g_partnerRelCode[i] = -1; g_partnerRelLevel[i] = -1; }
+    g_partnerRelSets = g_partnerRelFails = 0;
+    g_partnerRelSameLogged = g_partnerRelOldHostLogged = g_partnerRelOwnSideLogged = false;
+}
+// Forget the local results only (the host keeps its own table and returns an old pair to NEUTRAL itself): the
+// next apply writes and logs every side again for the new partner or her new group.
+void partnerRelForgetLocal() {
+    for (int i = 0; i < kOwnedSideCount; ++i) { g_partnerRelCode[i] = -1; g_partnerRelLevel[i] = -1; }
+    g_partnerRelSameLogged = false;
+    g_partnerRelOwnSideLogged = false;
+}
+// Level one owned side gets towards her group; *playerLevelOut receives the level it has towards the player.
+int partnerRelLevelForSide(int idx, int* playerLevelOut) {
+    const int pl = playerRelationLevelFor(idx);
+    if (playerLevelOut) *playerLevelOut = pl;
+    return (pl == KEROSENE_REL_DISLIKE || pl == KEROSENE_REL_HATE) ? KEROSENE_REL_NEUTRAL : pl;
+}
+// force=false: only sides whose level is not yet in place (or whose last write failed) are called again; a side
+// already set with the same level costs nothing. Logs: one line per side each time a relation is written or the
+// result/level changed (side, her group, both levels, the player level and the result code); one line when her
+// group is the player's (nothing written: already covered, with the remaining suspects); one line on an older host.
+void applyPartnerRelations(const char* why, bool force) {
+    if (!g_warActive || !g_api || !g_world) return;
+    if (!hasPartnerRelationApi()) {
+        // Older host: the war keeps its earlier behaviour (guards + per-fighter corrections) and says so once.
+        if (!g_partnerRelOldHostLogged) {
+            g_partnerRelOldHostLogged = true;
+            logf(KEROSENE_LOG_INFO, "partner: relation: this host has no partner_side_relation (World API fork minor 21); no relation towards her group can be set - earlier behaviour only (no adopt/recruit/order/target, per-fighter corrections)%s",
+                 g_partnerOk && g_partnerSideMatch ? "; her group is the player's, so the player relations already cover her" : "");
+        }
+        return;
+    }
+    if (!g_partnerOk || !handleValid(g_partner)) return;
+    if (g_partnerSideMatch) {
+        // Her group is the player's: write nothing, so player_side_relation(_ex) stay the only writers of those
+        // levels. Say so once (and again on a forced re-apply after a change).
+        if (!g_partnerRelSameLogged || force) {
+            g_partnerRelSameLogged = true;
+            logf(KEROSENE_LOG_INFO, "partner: relation: her group %08X is the player's group, already covered by the player relations; nothing written (%s). If fighters of our sides still attack her the cause is elsewhere: a fighter whose ped_get_side differs from its owned side shows in the combat-seen 'side' field; a fighter of a side not friendly to the player is skipped by design (enemy-nearby count); a corrected fighter seen again after its back-off means the game AI does not treat the player's group as friendly for it; her health dropping with no fighter in combat within %.0f m means an attacker farther away",
+                 unsigned(g_partnerSide), why ? why : "check", double(kPartnerCombatNear));
+        }
+        return;
+    }
+    if (g_partnerSide == 0) return;  // her group reads as 0: nothing can be written towards it
+    for (int i = 0; i < kOwnedSideCount; ++i) {
+        const uint32_t side = ownedSide(i);
+        if (!side) continue;
+        if (side == g_partnerSide) {  // she is on one of the war's own sides: nothing to write
+            if (!g_partnerRelOwnSideLogged) {
+                g_partnerRelOwnSideLogged = true;
+                logf(KEROSENE_LOG_INFO, "partner: relation: owned side %d is her own group (%08X); nothing written for it", i, unsigned(side));
+            }
+            continue;
+        }
+        int pl = 0;
+        const int lvl = partnerRelLevelForSide(i, &pl);
+        if (!force && g_partnerRelCode[i] == KEROSENE_OK && g_partnerRelLevel[i] == lvl) continue;  // already in place
+        const int32_t rc = g_api->partner_side_relation(g_api->context, side, g_partner, lvl, KEROSENE_REL_NEUTRAL);
+        const bool changed = g_partnerRelCode[i] != rc || g_partnerRelLevel[i] != lvl;
+        g_partnerRelCode[i] = int8_t(rc);
+        g_partnerRelLevel[i] = lvl;
+        if (rc == KEROSENE_OK) ++g_partnerRelSets; else ++g_partnerRelFails;
+        if (changed || force) {
+            logf(KEROSENE_LOG_INFO,
+                 "partner: relation set (%s): side %d %08X <-> her group %08X; side->partner %d (%s), partner->side %d (NEUTRAL); towards the player %d (%s); her side %s the player's; result %d (%s)%s",
+                 why ? why : "re-apply", i, unsigned(side), unsigned(g_partnerSide), lvl, relLevelName(lvl),
+                 int(KEROSENE_REL_NEUTRAL), pl, relLevelName(pl), g_partnerSideMatch ? "matches" : "differs from",
+                 int(rc), relResultName(rc), rc == KEROSENE_OK ? "" : " (will retry)");
+        }
+    }
+}
+
 // ---- 0.5.13-dev partner safety: cache upkeep and the partner correction pass -----------------------------------
 // Drop the cached partner (if any) and log the loss with the last known identity. At most once per loss.
 void partnerClear(const char* why) {
@@ -13314,21 +13443,23 @@ void partnerClear(const char* why) {
     g_partnerSideMatch = false;
     g_partnerRoleNote = -1;
     g_partnerFind.active = false;
+    partnerRelForgetLocal();  // next partner or group is written and logged again (the host returns old pairs itself)
     ++g_partnerLostN;
     logf(KEROSENE_LOG_INFO,
          "partner: lost (%s); was side %08X, home side %08X, player side %08X (%s), %.0f m from the player", why,
          unsigned(side), unsigned(home), unsigned(ps), match ? "match" : "different", double(d));
 }
-// One line per partner when her relationship group is not the player's: that is the open cause the API cannot fix.
+// One line per partner when her relationship group is not the player's: the cause the war can now fix through
+// partner_side_relation, or, on an older host, the reason no relation is set.
 void partnerNoteSideDiff() {
     if (g_partnerSideMatch || g_partnerSideLogged) return;
     g_partnerSideLogged = true;
     ++g_partnerSideDiff;
-    logf(KEROSENE_LOG_INFO,
-         "partner: her side %08X differs from the player's side %08X; the addon can only write relations between an "
-         "owned side and the player's group, so no relation towards her group is set (host call needed); active "
-         "protections: no adopt/recruit/order/target, and corrections when a friendly fighter is in combat next to her",
-         unsigned(g_partnerSide), unsigned(g_partnerPlayerSide));
+    logf(KEROSENE_LOG_INFO, "partner: her side %08X differs from the player's side %08X; %s",
+         unsigned(g_partnerSide), unsigned(g_partnerPlayerSide),
+         hasPartnerRelationApi()
+             ? "her group is not the player's: every owned side gets its player level towards it through partner_side_relation (lines 'partner: relation set')"
+             : "this host has no partner_side_relation (minor 21), so no relation towards her group is set; protections: no adopt/recruit/order/target, per-fighter corrections only");
 }
 // Cache a freshly identified (or revalidated) partner and log the identity on a first find.
 void partnerFound(const KeroHandle& h, const KeroPedInfoV1& pi, const KeroPedInfoV1& pl) {
@@ -13360,6 +13491,8 @@ void partnerFound(const KeroHandle& h, const KeroPedInfoV1& pi, const KeroPedInf
          isLeadModel(pl.model) ? leadModelName(pl.model) : "not a story lead", pi.in_vehicle ? 1 : 0,
          g_partnerInCombat ? 1 : 0);
     partnerNoteSideDiff();
+    partnerRelForgetLocal();  // a (new) partner: every owned side is written and logged again
+    applyPartnerRelations("partner found", true);
 }
 // Start an identification scan around the player: one handle-only native query, then budgeted ped_info reads.
 void partnerFindStart(const KeroPedInfoV1& pl) {
@@ -13386,12 +13519,14 @@ void partnerFindStart(const KeroPedInfoV1& pl) {
 // player model only the other lead model can match, and the first living match is taken (list is nearest first);
 // with any other player model the nearest living ped of either lead model is taken unless BOTH lead models are
 // present, which is ambiguous and treated as none. A random ped is never accepted.
-void partnerFindStep() {
+// budgeted=false is used once at war start by partnerSyncFind (bounded by kPartnerScanCap reads, UI fiber before
+// the first tick). Returns whether the scan is still running.
+bool partnerFindStep(bool budgeted = true) {
     PartnerFind& f = g_partnerFind;
-    if (!f.active) return;
+    if (!f.active) return false;
     int reads = 0;
     while (f.cursor < f.count && reads < kPartnerScanInfoPerTick) {
-        if (!pedInfoBudgetTake()) return;  // shared budget empty: resume on a later tick
+        if (budgeted && !pedInfoBudgetTake()) return true;  // shared budget empty: resume on a later tick
         const KeroHandle h = f.list[f.cursor++];
         ++reads;
         if (!handleValid(h) || sameHandle(h, g_player) || isOurPed(h)) continue;
@@ -13407,13 +13542,13 @@ void partnerFindStep() {
             if (kind != f.wantKind) continue;
             f.cursor = f.count;
             partnerFound(h, ci, f.player);
-            return;
+            return false;
         }
         if (kind == 1 && !f.hasJ) { f.hasJ = true; f.candJ = h; f.infoJ = ci; f.distJ = d; }
         if (kind == 2 && !f.hasL) { f.hasL = true; f.candL = h; f.infoL = ci; f.distL = d; }
         if (f.hasJ && f.hasL) break;  // both lead models nearby: ambiguous, no need to read more
     }
-    if (f.cursor < f.count && reads >= kPartnerScanInfoPerTick) return;  // more handles next tick
+    if (f.cursor < f.count && reads >= kPartnerScanInfoPerTick) return true;  // more handles next tick
     f.active = false;
     if (f.hasJ && f.hasL) {
         ++g_partnerAmbiguous;
@@ -13426,12 +13561,13 @@ void partnerFindStep() {
         }
     } else if (f.hasJ) {
         partnerFound(f.candJ, f.infoJ, f.player);
-        return;
+        return false;
     } else if (f.hasL) {
         partnerFound(f.candL, f.infoL, f.player);
-        return;
+        return false;
     }
     if (!g_partnerOk) g_partnerTimer = -(kPartnerFindMissS - kPartnerFindEveryS);  // retry the scan in kPartnerFindMissS
+    return false;
 }
 // Called every war tick: revalidates the cached partner about once a second (2 budgeted ped_info reads: the player
 // and her) or runs the budgeted identification scan when she is unknown. She is dropped when the handle is gone,
@@ -13473,6 +13609,7 @@ void partnerTick(double dt) {
         const float d = dist3(pi.pos, pl.pos);
         if (d > kPartnerKeepRadius) { partnerClear("too far from the player"); return; }
         if (pi.health < g_partnerHealth - 0.5f) g_partnerHurtAt = g_elapsed;
+        const bool sideChanged = pi.side != g_partnerSide;  // her relationship group moved: re-write the relation at once
         g_partnerModel = pi.model;
         g_partnerSide = pi.side;
         g_partnerHomeSide = pi.home_side;
@@ -13485,13 +13622,18 @@ void partnerTick(double dt) {
         g_partnerHealth = float(pi.health);
         g_partnerMaxHealth = float(pi.max_health);
         const bool match = pi.side != 0 && pl.side != 0 && pi.side == pl.side;
-        if (match != g_partnerSideMatch) {
+        const bool matchChanged = match != g_partnerSideMatch;
+        if (matchChanged) {
             g_partnerSideMatch = match;
             g_partnerSideLogged = false;
             logf(KEROSENE_LOG_INFO, "partner: side relation vs the player changed: her side %08X, player side %08X (%s)",
                  unsigned(pi.side), unsigned(pl.side), match ? "match" : "DIFFERENT");
         }
         partnerNoteSideDiff();
+        if (sideChanged || matchChanged) {
+            partnerRelForgetLocal();  // the host returns a pair remembered for another group to NEUTRAL itself
+            applyPartnerRelations(sideChanged ? "her group changed" : "player group changed", true);
+        }
         if (g_role == 2 && !g_wantedAllyActive) {
             if (g_partnerRoleNote != 2) {
                 g_partnerRoleNote = 2;
@@ -13507,6 +13649,24 @@ void partnerTick(double dt) {
     if (g_partnerFind.active) return;
     partnerFindStart(pl);
     if (g_partnerFind.active) partnerFindStep();
+}
+// War start (called once right after g_warActive is set, before the deploy job is queued): one synchronous
+// identification on the UI fiber - peds_near(_wide) plus at most kPartnerScanCap unbudgeted ped_info reads (a one-off
+// at start, the per-tick budget is not touched) - so the relations are written by the 'war start' apply that follows,
+// before the first fighter is spawned (delay 0 ticks when she is within kPartnerFindRadius of the player). If she is
+// not near yet, the 1 Hz budgeted scan picks her up: at most kPartnerFindEveryS for the timer, up to
+// kPartnerScanCap / kPartnerScanInfoPerTick = 16 ticks for the scan (~0.27 s at 60 fps), relations written in the same
+// call that finds her. Worst case from her entering kPartnerFindRadius: about 1.3 s. She is also looked for during
+// ally calls outside a war (the cache is only used for war orders and relations).
+void partnerSyncFind() {
+    if (!g_api || !g_world || !g_havePlayer || !handleValid(g_player)) return;
+    KeroPedInfoV1 pl{};
+    if (hostPedInfo(g_player, &pl) != KEROSENE_OK || !pl.alive) return;
+    partnerFindStart(pl);
+    while (partnerFindStep(false)) {}
+    if (!g_partnerOk)
+        logf(KEROSENE_LOG_INFO, "partner: not found within %.0f m of the player at war start; the budgeted search continues every second",
+             double(kPartnerFindRadius));
 }
 // 0.5.13-dev partner safety: round-robin over living non-law fighters of sides friendly to the player
 // (!wantsPlayer), one fighter per tick from the shared ped_info budget (Target role without the wanted alliance
@@ -14000,13 +14160,15 @@ void stopWar(const char* reason) {
     // 0.5.13-dev partner safety totals: what was seen of the story partner, her side vs the player's, and what the
     // corrections did. detected/corrected/busy/recur/held are about fighters of sides friendly to the player near her.
     logf(KEROSENE_LOG_INFO,
-         "partner: found %d, lost %d, side differs from the player %d, ambiguous %d; in combat near her %d (near %d, "
-         "same vehicle %d, enemy nearby %d, no partner signal %d); detected %d, corrected %d, not corrected (busy) %d, "
-         "refused (unsafe) %d, correction did not hold %d, held after correction %d; blocked: orders %d, scan picks %d",
-         g_partnerFound, g_partnerLostN, g_partnerSideDiff, g_partnerAmbiguous, g_partnerCombatSeen,
+         "partner: found %d, lost %d, side differs from the player %d, ambiguous %d; relation writes ok %d, failed %d "
+         "(API %s); in combat near her %d (near %d, same vehicle %d, enemy nearby [skipped by design] %d, no partner "
+         "signal %d); detected %d, corrected %d, not corrected (busy) %d, refused (unsafe) %d, correction did not hold "
+         "%d, held after correction %d; blocked: orders %d, scan picks %d; adopted ped side mismatches %d",
+         g_partnerFound, g_partnerLostN, g_partnerSideDiff, g_partnerAmbiguous, g_partnerRelSets, g_partnerRelFails,
+         hasPartnerRelationApi() ? "present" : "missing (older host)", g_partnerCombatSeen,
          g_partnerCombatNear, g_partnerCombatSameVeh, g_partnerCombatEnemyNear, g_partnerCombatNoSignal,
          g_partnerDetected, g_partnerCorrected, g_partnerBusy, g_partnerRefused, g_partnerRecur, g_partnerHeldOk,
-         g_partnerBlockedOrders, g_partnerBlockedScans);
+         g_partnerBlockedOrders, g_partnerBlockedScans, g_recruitSideMismatch);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
@@ -17411,6 +17573,20 @@ void recruitJobStep() {
             }
             adopted = true;
             g_api->ped_set_side(g_api->context, h, side);
+            // 0.5.13-dev partner follow-up: which side is an adopted ambient ped in while adopted? Read back its
+            // current side (ped_get_side) after ped_set_side. Its home group (home_side: its original gang group) is
+            // never changed by the host or here; if the current side did not take, log it.
+            if (KEROSENE_API_HAS(g_api, ped_get_side) && g_api->ped_get_side) {
+                const uint32_t adoptedSide = g_api->ped_get_side(g_api->context, h);
+                if (adoptedSide != side) {
+                    ++g_recruitSideMismatch;
+                    if (!g_recruitSideMismatchLogged) {
+                        g_recruitSideMismatchLogged = true;
+                        logf(KEROSENE_LOG_WARNING, "recruit: adopted ped reads side %08X right after ped_set_side (expected %08X, home side %08X); first of %d, further ones counted in the summary",
+                             unsigned(adoptedSide), unsigned(side), unsigned(info.home_side), g_recruitSideMismatch);
+                    }
+                }
+            }
             g_api->ped_combat_style(g_api->context, h, combatPreset());
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, h, randomAccuracy(recType));
             if (!(info.flags & KEROSENE_PEDFLAG_ARMED)) armOrQueue(h, recType);
@@ -18875,7 +19051,7 @@ KeroHandle allyNearestTarget(const Fighter& f) {
     KeroHandle best = KEROSENE_HANDLE_NONE;
     float bestD = 1e9f;
     for (const AllyTarget& t : g_allyTargets) {
-        if (!handleValid(t.h)) continue;
+        if (!handleValid(t.h) || isPartnerHandle(t.h)) continue;  // 0.5.13-dev: the story partner is never an ally target
         const float d = dist3(f.pos, t.pos);
         if (d < bestD) { bestD = d; best = t.h; }
     }
@@ -20789,6 +20965,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
                 MsAcc h(&ms.hunt);
                 manhuntPass(dt);
             }
+            // 0.5.13-dev partner safety: outside a war the partner cache is kept up to date while an ally call runs
+            // (budgeted 1 Hz revalidate / scan; no relations are written then, the war apply does that).
+            if (g_live && !g_warActive && g_allyActive) partnerTick(dt);
             tlPedInfoCounting = false;
             if (!warThisTick) {
                 const double idleMs = qpcMs(tickStart, qpcNow());

@@ -72,13 +72,16 @@ and safety caps are all menu settings and are saved between sessions.
   one war-start log); Police truce reserves ped slots for its police; Wanted backup works in any formation
   with a partner and does not adopt in Target role (unless the wanted alliance is active: then every partner gang
   helps against wanted cops in Target and Join faction A too); tier upgrades swap a fighter to the new tier gun with a fresh finite budget (see [Escalation](#escalation)).
-- **Story partner safety (0.5.13-dev, unverified in game)** - while a war runs the addon finds Jason or Lucia (the
-  lead model that is not the player) about once a second by handle and never adopts, recruits, orders or targets her
-  or a vehicle she is in. Fighters of a side friendly to the player that are in combat next to her (or in her car)
-  while she is in combat or just hurt and no enemy fighter is nearby are corrected like a fighter attacking the player;
-  Target role does not correct. Gangs still going for her right away point at the relationship between a war side and
-  her group, which the addon API cannot read or set, so the correction is a stop-gap. The logs say whether her side
-  matches the player's, and fixing the relation itself needs a host call.
+- **Story partner safety (0.5.13-dev, unverified in game)** - at war start (immediately when she is within 60 m of
+  the player, otherwise within about a second) and about once a second after, the addon finds Jason or Lucia (the
+  lead model the player is not using) by handle and gives every owned side towards her group the same relation it
+  has towards the player (NEUTRAL for a side hostile to the player by role) through the host's `partner_side_relation`;
+  if her group is the player's nothing is written because the player relations already cover her. It never adopts,
+  recruits, orders or targets her or a vehicle she is in, and adopted ambient peds have their side read back and a
+  mismatch logged and counted. As a fallback, fighters of a side friendly to the player that are in combat next to
+  her (or in her car) while she is in combat or just hurt and no enemy fighter is nearby are corrected like a
+  fighter attacking the player; Target role does not correct. Older hosts without `partner_side_relation` get the
+  earlier protections only, with one log line and `API missing` in the summary.
 - **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
   engage it (an Escalation toggle, on by default). Gunners keep their slot while alive and are ordered at the
   aircraft only while the launcher is in hand; re-equips are bounded (3 per role, 8 per war, never reset by

@@ -11,7 +11,7 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.20, minor 20) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.21, minor 21) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
@@ -23,7 +23,7 @@
  * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat; 1.19 appends
  * ped_remove_weapon_wait after heat_area_get; 1.20 adds no field or table entry: it is the indoor floor placement
  * behaviour behind KEROSENE_SPAWN_AVOID_ROOF and the new KEROSENE_SPAWN_NO_STREET_FALLBACK flag bit, which older
- * hosts ignore). Check KEROSENE_API_HAS(api, field)
+ * hosts ignore; 1.21 appends partner_side_relation after ped_remove_weapon_wait). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -38,7 +38,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 20u
+#define KEROSENE_ADDON_ABI_MINOR 21u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -1730,6 +1730,27 @@ typedef struct KeroseneApiV1 {
      * unusable or faulted, a call took nothing away, weapon_hash was still read on the ped when the bound ran out, or
      * the wait stopped because the addon stopped or the ped was no longer taskable/owned); KEROSENE_NOT_ACTIVE. */
     int32_t(KEROSENE_CALL* ped_remove_weapon_wait)(void* ctx, KeroHandle ped, uint32_t weapon_hash);
+    /* partner_side_relation (fork ABI 1.21, minor 21): appended after ped_remove_weapon_wait. UI fiber; sets how one
+     * of the caller's own sides and the story partner's own relationship group feel about each other, both
+     * directions with their own levels (KEROSENE_REL_COMPANION..KEROSENE_REL_HATE), like player_side_relation_ex.
+     * The target group is never named by the addon: it is read from `partner`, and only `side` (an owned side) and
+     * that ped's group are written, through the same guarded SET_RELATIONSHIP_BETWEEN_GROUPS write as
+     * side_relation. `partner` must be a living ped on a story lead model (game::leadOfModel: Jason's or Lucia's own
+     * or story body) and not the player's own ped. side_to_partner is the side's attitude towards her group,
+     * partner_to_side her group's attitude towards the side.
+     * Returns KEROSENE_OK when both writes succeeded, or, writing NOTHING, when her group is already the player's
+     * relationship group (player_side_relation / player_side_relation_ex already cover it; the call can never
+     * override their levels); KEROSENE_ERROR when her group reads as 0 or either write fails; KEROSENE_BAD_ARG for
+     * a bad level, a side the caller does not own, the player's own ped, a ped that is not on a story lead model,
+     * or her group being the side itself; KEROSENE_BAD_HANDLE when the ped does not exist, is not a ped, or is dead
+     * or killed; KEROSENE_NOT_ACTIVE.
+     * Each {side, her group} pair is remembered per addon (at most one per owned side): when the call names a
+     * different group for that side, or her group is the player's group, the old pair goes back to NEUTRAL in both
+     * directions; and on addon stop/reload every remembered pair is returned to NEUTRAL in both directions before
+     * the side is removed. The relation is not read back; whether the game's AI honours it for every gang is
+     * unverified in game. */
+    int32_t(KEROSENE_CALL* partner_side_relation)(void* ctx, uint32_t side, KeroHandle partner, int32_t side_to_partner,
+                                                  int32_t partner_to_side);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
