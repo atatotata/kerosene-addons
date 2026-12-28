@@ -596,11 +596,16 @@ int ammoMeleeTries = 0;
     double upgradeEquipDeadline = 0.0;
     bool truceGoTo = false;  // 0.5.13: one own-position ped_go_to already issued this truce (old-target precaution)
     // 0.5.13-dev truce ceasefire (unverified in game): truceClearTry = host refusals of the truce-start task clear
-    // for this fighter this truce; truceFixAt = next allowed in-truce correction pass; truceFixes = in-truce
-    // corrections spent this truce; lastOrderKind/lastOrderAt = last order kind given (log only).
+    // for this fighter this truce; truceClearNextAt = earliest retry of a refused clear; truceFixAt = next allowed
+    // in-truce correction pass; truceFixes = in-truce corrections spent this truce; truceFixBudget = corrections
+    // left (starts at kTruceFixBudgetMax and refills by one every kTruceFixRefillS, so long truces keep
+    // correcting); truceFixNextAt = next refill time; lastOrderKind/lastOrderAt = last order kind (log only).
     int truceClearTry = 0;
+    double truceClearNextAt = 0.0;
     double truceFixAt = 0.0;
     int truceFixes = 0;
+    int truceFixBudget = 0;
+    double truceFixNextAt = 0.0;
     const char* lastOrderKind = "none";
     double lastOrderAt = -1e9;
     // 0.5.13 wanted alliance: orderedPlayer = the last fight order retargetAll gave this fighter was the player,
@@ -971,13 +976,19 @@ const char* const kOrderSourceNames[ORD_SOURCE_COUNT] = {
 constexpr int kTruceClearPerTick = 4;         // fighters whose combat tasks are cleared per tick at truce start
 constexpr int kTruceClearMax = 128;           // clear queue size (handles; the world ped cap is far lower)
 constexpr int kTruceClearMaxTries = 3;        // host refusals (busy moment) before the in-truce detector takes over
+constexpr double kTruceClearRetryS = 0.5;     // a host-refused clear is retried on a later tick, at least this apart
 constexpr int kTruceCheckPerTick = 2;         // fighters examined per tick by the in-truce detector
 constexpr double kTruceFixCooldownS = 3.0;    // minimum seconds between in-truce corrections of one fighter
-constexpr int kTruceFixMax = 3;               // in-truce corrections per fighter per truce
+constexpr int kTruceFixBudgetMax = 3;         // in-truce corrections a fighter can hold at once
+constexpr double kTruceFixRefillS = 40.0;     // one correction refills every 40 s (long truces keep correcting)
 constexpr float kTruceFixRivalDist = 30.f;    // a rival partner fighter this close counts as "fighting a rival"
 constexpr float kTruceFixPoliceClear = 25.f;  // no live police this close = probably not fighting the police
 constexpr float kTruceFixAnimalClear = 25.f;  // no live animal this close (animals are never interrupted)
 constexpr float kTruceFixPlayerNear = 15.f;   // player this close (no probe available): leave the fighter alone
+// Ambient (unadopted) law positions in g_huntAmbientPos are copied at TR_FINISH from a scan that starts every
+// 1 s (up to kTruceScanCap handles at kTruceBudgetPerTick reads per tick, ~2 s worst case), so they can be up to
+// about 2 s old. A walking officer covers ~2-3 m in that time; 12 m is subtracted as slack in every distance test.
+constexpr float kTruceAmbientPosSlack = 12.f;
 constexpr float kTrucePoliceEstRange = 40.f;  // death-split estimate: live officer within this range = likely police fire
 constexpr double kTruceFixLineS = 1.0;        // at most one ceasefire correction line per second
 constexpr int kHuntArrivalMax = 64;           // arrival table size (same as kHuntAmbientMax)
@@ -998,6 +1009,7 @@ struct HuntArrival {
     KeroHandle h;
     double at;
     bool done;
+    bool batch;  // arrived since the last arrival line (counts hunters on THIS batch only)
 };
 HuntArrival g_huntArrival[kHuntArrivalMax];
 int g_huntArrivalCount = 0;
@@ -2208,6 +2220,7 @@ void manhuntResetFighter(Fighter& f);
 // 0.5.13-dev truce ceasefire (defined after the manhunt module): truce-start clear job, in-truce detector, the
 // common order gate for rival gang mains and the Manhunt hand-off after a clear.
 bool truceBlocksOrder(const KeroHandle& ped, const KeroHandle& target, int src);
+float truceNearestPoliceDist(const KeroVec3& at);
 void truceCeasefireBegin();
 void truceCeasefireEnd();
 void truceCeasefireStep();
@@ -2215,6 +2228,7 @@ bool truceManhuntHand(Fighter& f);
 // 0.5.13-dev truce arrivals (defined with the manhunt module): record a new law candidate in the truce area and
 // log the arrival batch (rate-limited) after the hunters had a moment to be assigned.
 bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone);
+bool huntGangSide(const Fighter& o);  // 0.5.13-dev review: defined with the claim helpers before manhuntPass
 
 // ---- small helpers ------------------------------------------------------------------------------
 int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -16427,14 +16441,9 @@ void recordDeath(int faction, const KeroVec3* at = nullptr) {
     if (g_truceActive) g_truceLastDeathAt = g_elapsed;  // 0.5.13 C: diagnostic only (no behaviour change)
     if (g_huntWarOn) ++g_huntDeathsActive;
     if (g_truceActive && at && isPartnerFaction(faction)) {
-        float best = 1e9f;
-        for (const Fighter& o : g_fighters) {
-            if (!o.alive || o.despawned || o.allyAssist) continue;
-            if (!(o.truceCop || o.wantedCop || o.faction == kPoliceFaction || isLawTypeFaction(o.faction))) continue;
-            const float d = dist3(o.pos, *at);
-            if (d < best) best = d;
-        }
-        if (best <= kTrucePoliceEstRange) ++g_truceGangDeathsPolice;
+        // Estimate only (the addon cannot read who fired): live police as truceNearestPoliceDist counts them,
+        // unadopted ambient law included with the same position slack.
+        if (truceNearestPoliceDist(*at) <= kTrucePoliceEstRange) ++g_truceGangDeathsPolice;
         else ++g_truceGangDeathsOther;
     }
 }
@@ -19417,7 +19426,7 @@ void tickWar(double dt) {
             const long long t0 = qpcNow();
             hostilePlayerPass();
             partnerFightPass();  // 0.5.13-dev partner safety: one budgeted fighter per tick
-        truceCeasefireStep();  // 0.5.13-dev truce ceasefire: stepped old-task clear after truce start + in-truce fix
+            truceCeasefireStep();  // 0.5.13-dev truce ceasefire: stepped old-task clear after truce start + in-truce fix
             tms.hostile = qpcMs(t0, qpcNow());
         }
     }
@@ -21337,6 +21346,7 @@ bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
         g_huntArrival[g_huntArrivalCount].h = h;
         g_huntArrival[g_huntArrivalCount].at = g_huntNow;
         g_huntArrival[g_huntArrivalCount].done = false;
+        g_huntArrival[g_huntArrivalCount].batch = true;
         ++g_huntArrivalCount;
     }
     ++g_huntArrivalsSeen;
@@ -21346,6 +21356,15 @@ bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
     if (distToZone >= 0.f && (g_arrivalPendNearest < 0.f || distToZone < g_arrivalPendNearest))
         g_arrivalPendNearest = distToZone;
     g_arrivalPendAt = g_huntNow;
+    // 0.5.13-dev review: prompt pick-up. A partner hunter who is only searching (mode 3, no live target) or has no
+    // hunt order yet acts on his next manhuntPass visit instead of waiting out huntNextAt; a hunter with a live
+    // target (huntMode != 0 && handleValid(huntTarget)) is not disturbed and keeps his pacing.
+    if (g_manhunt)
+        for (Fighter& f : g_fighters) {
+            if (!huntGangSide(f) || manhuntExcluded(f)) continue;
+            if (f.huntMode != 0 && handleValid(f.huntTarget)) continue;
+            f.huntNextAt = 0.0;
+        }
     return true;
 }
 // A gang hunter was assigned this handle: if it is an arrival, time the first hunt order on it.
@@ -21368,14 +21387,19 @@ void huntArrivalLogPass(bool warSrv, const HuntClaims& claims) {
     if (g_huntNow - g_arrivalPendAt < 0.6) return;
     if (g_huntNow - g_arrivalLogAt < 2.0) return;
     g_arrivalLogAt = g_huntNow;
-    int assigned = 0;
-    for (int i = 0; i < g_huntArrivalCount; ++i)
-        if (g_huntArrival[i].done) assigned += claims.get(g_huntArrival[i].h);
+    // 0.5.13-dev review: count hunters on THIS batch only (arrivals noted since the last arrival line).
+    int assigned = 0, batch = 0;
+    for (int i = 0; i < g_huntArrivalCount; ++i) {
+        if (!g_huntArrival[i].batch) continue;
+        ++batch;
+        assigned += claims.get(g_huntArrival[i].h);
+        g_huntArrival[i].batch = false;
+    }
     logf(KEROSENE_LOG_INFO,
          "manhunt: %d new law candidate(s) in the truce area (%d on foot, %d in vehicles, nearest %.0f m from the "
-         "zone); %d hunter(s) assigned to arrivals so far",
+         "zone); %d hunter(s) now on these %d arrival(s)",
          g_arrivalPendCount, g_arrivalPendFoot, g_arrivalPendVeh,
-         g_arrivalPendNearest >= 0.f ? double(g_arrivalPendNearest) : -1.0, assigned);
+         g_arrivalPendNearest >= 0.f ? double(g_arrivalPendNearest) : -1.0, assigned, batch);
     g_arrivalPendCount = g_arrivalPendFoot = g_arrivalPendVeh = 0;
     g_arrivalPendNearest = -1.f;
 }
@@ -21807,6 +21831,33 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
 int huntLimit(int hunters, int targets) {
     return targets > 0 ? std::max(kHuntPerTargetMin, (hunters + targets - 1) / targets) : kHuntPerTargetMin;
 }
+// 0.5.13-dev review: same side tests and same per-target limit as manhuntPass, for the Manhunt hand-off of a
+// fighter who was just cleared (truceManhuntHand). Claims are rebuilt at most once per tick from every hunter's
+// current target, so several hand-offs in one tick spread over the available police like the normal pass does.
+bool huntLawSide(const Fighter& o) {
+    if (o.wantedCop) return false;
+    return o.truceCop || o.faction == kPoliceFaction ||
+           (o.faction >= 0 && o.faction < g_planCount && g_plans[o.faction].type == FT_LAW);
+}
+bool huntGangSide(const Fighter& o) {
+    return !o.truceCop && !o.wantedCop && o.faction >= 0 && o.faction < g_planCount && isPartnerFaction(o.faction);
+}
+void huntBuildWarClaims(HuntClaims& claims, int& limit) {
+    claims = HuntClaims();
+    int gangHunters = 0, police = g_huntAmbientCount;
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned) continue;
+        if (huntGangSide(o)) {
+            if (o.huntMode != 0 && handleValid(o.huntTarget)) {
+                ++gangHunters;
+                claims.add(o.huntTarget);
+            }
+        } else if (huntLawSide(o)) {
+            ++police;
+        }
+    }
+    limit = huntLimit(gangHunters, police);
+}
 void manhuntPass(double dt) {
     if (!g_manhunt || !g_api) return;
     const bool warSrv = g_warActive && g_truceActive && g_warPoliceTruce && g_live;
@@ -21948,7 +21999,11 @@ void manhuntPass(double dt) {
 //  * ped_info only reports IN_COMBAT (IS_PED_IN_COMBAT(ped, 0)); the host has NO call that says which ped a ped
 //    is fighting (ped_targets_player answers only for the player's own ped). Every in-truce judgement below is
 //    therefore circumstantial: "in combat, a rival gang fighter within kTruceFixRivalDist, no live police within
-//    kTruceFixPoliceClear, no animal near, not fighting the player".
+//    kTruceFixPoliceClear (truce/wanted cops, law plan fighters AND unadopted ambient law hunted via
+//    g_huntAmbient, their scan positions allowed kTruceAmbientPosSlack), no animal near, not fighting the player".
+//    A Manhunt hunter adds his own live hunt target to that test: if it is within kHuntFightOut on the same floor
+//    (or he is inside an idle-in-combat window, which owns the decision), he is plausibly still shooting at his
+//    police target and is left alone.
 //  * A fighter hit by a stray round (crossfire from a holdout, a neighbour, a cop or the player) can still shoot
 //    back: this code does not and cannot prevent accidental crossfire hits or the return fire they cause.
 // Shape:
@@ -21957,32 +22012,48 @@ void manhuntPass(double dt) {
 //    with its unsafe-moment REFUSED retry, ped_clear_tasks fallback) and hands the fighter to the existing
 //    next-tick re-issue path (pendingReissue -> processPlayerReissues): Manhunt's manhuntOne when Manhunt is on,
 //    otherwise issueFighterOrder (police target, or the one hold order of the truce at his own position).
+//    Included: launcher carriers, unarmed and melee fighters too (their next-tick order is issueFighterOrder or
+//    a Manhunt order; launcher carriers are excluded from Manhunt, so they take issueFighterOrder / the vehicle
+//    pass on their next retarget turn - clearing drops the stale rival task before that).
 //    Excluded: holdouts, police / wanted cops / law plan fighters, animals, ally-assist, the story partner,
 //    seated fighters (inVehicle; cars' crews are re-targeted by retargetStep), dropping, anti-air gunners,
-//    unarmed / melee / launcher carriers (their own passes own them), fighters the host refuses for good
-//    (kTruceClearMaxTries) and fighters that die first.
+//    fighters whose faction wants the player (Target role, hostile factions in Join: clearing would
+//    ped_forget_player a wanted fight), fighters in an open retaliation window (toward the player), fighters
+//    the host refuses for good (kTruceClearMaxTries, retried on later ticks at least kTruceClearRetryS apart)
+//    and fighters that die first.
 //  * Aircraft gunners: airEnemyDist / nearestEnemyPed use areEnemiesEx, so a rival-main target stops being valid
 //    the moment the truce starts and the passenger pass orders the nearest truce police at its next rotating
 //    ped_info read; truceCeasefireBegin resets the per-seat order timers so that read re-orders at once instead
 //    of waiting for kAirOrderRefreshS. With no enemy at all the stale task is left as is (no valid new target).
 //  * During the truce (truceFightPass): round-robin, kTruceCheckPerTick fighters evaluated per tick, using the
-//    cached IN_COMBAT flag (no ped_info); a suspected stale rival fight is cleared and re-issued the same way,
-//    at most kTruceFixMax times per fighter per truce and kTruceFixCooldownS apart. Never for holdouts, aaRole,
-//    launcher carriers, busy / resupplying / pendingReissue fighters, one whose last order named the player, one
-//    fighting the player (ped_targets_player when the host has it, else the player within kTruceFixPlayerNear is
-//    left alone), or with an animal within kTruceFixAnimalClear.
+//    cached IN_COMBAT flag (no ped_info); a suspected stale rival fight is cleared and re-issued the same way
+//    (hunters get a fresh hunt order from truceManhuntHand; the per-ped idle budget huntIdleActs is not
+//    refilled). Each fighter holds kTruceFixBudgetMax corrections and gains one more every kTruceFixRefillS, so
+//    a long truce keeps correcting; corrections are kTruceFixCooldownS apart. Never for holdouts, aaRole,
+//    busy / resupplying / pendingReissue fighters, one whose last order named the player, one fighting the player
+//    (ped_targets_player when the host has it, else the player within kTruceFixPlayerNear is left alone), a
+//    fighter whose faction wants the player, one in an open retaliation window, or with an animal within
+//    kTruceFixAnimalClear.
 //  * One common order gate (truceBlocksOrder, called from partnerSafePedFight like the story-partner check):
 //    during a truce a fight order naming a living rival partner main body is refused and counted by source;
 //    holdout-on-holdout fights stay allowed. It is the second line of defence for every order path.
 //  * Truce end (truceCeasefireEnd): job and detector stop, ambient hunt names are dropped; endTruce/stopTruce
 //    re-apply the normal relations and endTruce starts the usual 3 s retarget, so normal fighting resumes on the
 //    next retargetStep / pursuit pass.
+// Nearest live police to 'at': truce cops, wanted cops, the police faction and law war-plan fighters (their
+// positions are at most one poll old), plus unadopted ambient law from the truce scan (g_huntAmbient; those
+// positions are copied at TR_FINISH and can be up to ~2 s old, so kTruceAmbientPosSlack is subtracted).
 float truceNearestPoliceDist(const KeroVec3& at) {
     float best = 1e9f;
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned || o.allyAssist) continue;
         if (!(o.truceCop || o.wantedCop || o.faction == kPoliceFaction || isLawTypeFaction(o.faction))) continue;
         const float d = dist3(at, o.pos);
+        if (d < best) best = d;
+    }
+    for (int i = 0; i < g_huntAmbientCount; ++i) {
+        if (isOurPed(g_huntAmbient[i])) continue;  // already counted above as a Fighter
+        const float d = dist3(at, g_huntAmbientPos[i]) - kTruceAmbientPosSlack;
         if (d < best) best = d;
     }
     return best;
@@ -22044,7 +22115,12 @@ void truceCeasefireBegin() {
             if (!f.alive || f.despawned || f.animal || f.allyAssist || f.truceCop || f.wantedCop) continue;
             if (!isPartnerFaction(f.faction) || f.holdout || f.inVehicle || f.dropping) continue;
             if (!handleValid(f.h) || isPartnerHandle(f.h) || !f.configured) continue;
-            if (f.aaRole || f.launcherHash || f.unarmed || f.meleeFallback) continue;
+            // 0.5.13-dev review: anti-air gunners stay with updateAntiAir; launcher carriers, unarmed and melee
+            // fighters are cleared too (they get their next-tick order / retarget order). A faction that wants
+            // the player keeps its player fight (clearing would ped_forget_player it); an open retaliation window
+            // is a player fight too.
+            if (f.aaRole) continue;
+            if (wantsPlayer(f.faction) || retaliationWindowOpen(f)) continue;
             const bool isHot = f.inCombat || f.huntMode != 0;
             if ((pass == 0) != isHot) continue;
             bool dup = false;
@@ -22056,8 +22132,11 @@ void truceCeasefireBegin() {
             if (dup) continue;
             g_truceClearList[g_truceClearCount++] = f.h;
             f.truceClearTry = 0;
+            f.truceClearNextAt = 0.0;
             f.truceFixAt = 0.0;
             f.truceFixes = 0;
+            f.truceFixBudget = kTruceFixBudgetMax;
+            f.truceFixNextAt = g_elapsed + kTruceFixRefillS;
             if (isHot) ++hot;
         }
     }
@@ -22088,18 +22167,35 @@ void truceCeasefireEnd() {
     if (g_api && g_warActive)
         for (Fighter& f : g_fighters) {
             f.truceClearTry = 0;
+            f.truceClearNextAt = 0.0;
             f.truceFixAt = 0.0;
             f.truceFixes = 0;
+            f.truceFixBudget = 0;
+            f.truceFixNextAt = 0.0;
         }
 }
-// Stepped clear after a truce start: kTruceClearPerTick fighters per tick from g_truceClearList. A host refusal
-// (ped_forget_player BAD_ARG: climbing, downed, ragdoll, ...) re-queues the handle up to kTruceClearMaxTries.
+// Stepped clear after a truce start: kTruceClearPerTick fighters per tick from g_truceClearList (FIFO). A host
+// refusal (ped_forget_player BAD_ARG: climbing, downed, ragdoll, ...) re-queues the handle at the tail and sets
+// truceClearNextAt = now + kTruceClearRetryS, so the retry happens on a later tick, never within the same busy
+// moment (0.5.13-dev review). At most kTruceClearMaxTries refusals, then the in-truce detector owns him.
 void truceClearStep() {
     if (!g_truceClearActive) return;
     if (!g_truceActive || !g_warPoliceTruce || g_truceClearEpoch != unsigned(g_warEpoch)) {
         g_truceClearActive = false;
         return;
     }
+    // Re-append a refused handle at the tail, compacting processed entries when the queue is full.
+    auto requeue = [](const KeroHandle& h) {
+        if (g_truceClearCount >= kTruceClearMax) {
+            if (g_truceClearCursor <= 0) return;
+            const int left = g_truceClearCount - g_truceClearCursor;
+            for (int i = 0; i < left; ++i) g_truceClearList[i] = g_truceClearList[g_truceClearCursor + i];
+            g_truceClearCount = left;
+            g_truceClearCursor = 0;
+            if (g_truceClearCount >= kTruceClearMax) return;
+        }
+        g_truceClearList[g_truceClearCount++] = h;
+    };
     int budget = kTruceClearPerTick;
     int examined = 0;
     while (budget > 0 && g_truceClearCursor < g_truceClearCount && examined < kTruceClearMax) {
@@ -22110,13 +22206,21 @@ void truceClearStep() {
         Fighter& f = *fp;
         if (f.holdout || f.inVehicle || f.dropping || f.animal || f.allyAssist || f.truceCop || f.wantedCop) continue;
         if (!isPartnerFaction(f.faction) || !handleValid(f.h)) continue;
+        if (f.aaRole || wantsPlayer(f.faction) || retaliationWindowOpen(f)) continue;
         if (f.pendingReissue) continue;  // already handed to the next-tick re-order (also skips a double hand-off)
+        // Refused earlier this truce: FIFO means everything behind him was refused later too, so stop this tick.
+        if (g_elapsed < f.truceClearNextAt) {
+            requeue(h);
+            break;
+        }
         --budget;
         const int rc = clearFighterTasks(f, g_havePlayer);
         if (rc == CLEAR_RESULT_OK) {
             ++g_truceCleared;
             f.truceClearTry = 0;
             f.truceFixAt = g_elapsed + kTruceFixCooldownS;
+            f.truceFixBudget = kTruceFixBudgetMax;  // a fresh truce-start clear is not charged to the budget
+            f.truceFixNextAt = g_elapsed + kTruceFixRefillS;
             f.orderedPlayer = false;
             f.pendingReissue = true;  // next tick: truceManhuntHand / issueFighterOrder (see processPlayerReissues)
             f.pendingReissueAt = g_elapsed;
@@ -22124,7 +22228,9 @@ void truceClearStep() {
         } else if (rc == CLEAR_RESULT_REFUSED) {
             ++g_truceClearRefused;
             if (++f.truceClearTry < kTruceClearMaxTries) {
-                if (g_truceClearCount < kTruceClearMax) g_truceClearList[g_truceClearCount++] = h;
+                f.truceClearNextAt = g_elapsed + kTruceClearRetryS;
+                requeue(h);
+                break;  // later tick (also stops the tick when only refused handles are left)
             } else {
                 if (g_elapsed - g_truceFixLogAt >= kTruceFixLineS) {
                     g_truceFixLogAt = g_elapsed;
@@ -22141,7 +22247,10 @@ void truceClearStep() {
     }
     if (g_truceClearCursor >= g_truceClearCount) g_truceClearActive = false;
 }
-// In-truce detector: circumstantial stale-fight evidence (see the header comment above).
+// In-truce detector: circumstantial stale-fight evidence (see the header comment above). Covers Manhunt hunters
+// too (0.5.13-dev review): a hunter is suspect only when his own live hunt target is not plausible as the one he
+// is fighting (invalid, farther than kHuntFightOut, or another floor) and no other police is within
+// kTruceFixPoliceClear; a hunter inside an idle-in-combat window (f.huntIdle) is left to huntIdleCheck.
 void truceFightPass() {
     if (!g_api || g_fighters.empty()) return;
     const size_t total = g_fighters.size();
@@ -22156,8 +22265,9 @@ void truceFightPass() {
         if (!f.alive || f.despawned || f.animal || f.allyAssist || f.truceCop || f.wantedCop) continue;
         if (!isPartnerFaction(f.faction) || f.holdout || f.inVehicle || f.dropping) continue;
         if (!handleValid(f.h) || isPartnerHandle(f.h) || !f.configured) continue;
-        if (f.aaRole || f.launcherHash || f.unarmed || f.meleeFallback || f.huntMode != 0) continue;
-        if (f.pendingReissue || f.truceFixes >= kTruceFixMax || g_elapsed < f.truceFixAt) continue;
+        if (f.aaRole) continue;  // anti-air gunners stay with updateAntiAir
+        if (wantsPlayer(f.faction) || retaliationWindowOpen(f)) continue;  // player fights are never interrupted
+        if (f.pendingReissue || g_elapsed < f.truceFixAt) continue;
         if (f.orderedPlayer) continue;  // the last order named the player
         if (!f.inCombat) continue;      // cached IN_COMBAT from pollStep (at most 0.5 s old for in-combat fighters)
         if (ammoWalkingBack(f) || f.ammoEmptyAction != -1 || f.ammoMeleePending || f.ammoResupplyPending ||
@@ -22168,6 +22278,24 @@ void truceFightPass() {
         const float police = truceNearestPoliceDist(f.pos);
         if (police <= kTruceFixPoliceClear) continue;  // police close by: probably fighting the truce police
         if (truceNearestAnimalDist(f.pos) <= kTruceFixAnimalClear) continue;  // never interrupt an animal fight
+        if (f.huntMode != 0) {
+            // A hunter whose own target is plausibly the one he is fighting is not touched; an idle-in-combat
+            // window already owns his case.
+            if (f.huntIdle) continue;
+            KeroVec3 tp{};
+            if (handleValid(f.huntTarget) && huntTargetPos(f, false, f.huntTarget, tp, false)) {
+                const float dt = dist3(f.pos, tp);
+                if (dt <= kHuntFightOut && std::fabs(tp.z - f.pos.z) <= kHuntIdleFloorDz) continue;
+            }
+        }
+        // Correction budget: kTruceFixBudgetMax held, one gained every kTruceFixRefillS (long truces keep going).
+        if (f.truceFixBudget < kTruceFixBudgetMax && g_elapsed >= f.truceFixNextAt) {
+            const int gain = 1 + int((g_elapsed - f.truceFixNextAt) / kTruceFixRefillS);
+            f.truceFixBudget = std::min(kTruceFixBudgetMax, f.truceFixBudget + gain);
+            f.truceFixNextAt += kTruceFixRefillS;
+            if (f.truceFixNextAt <= g_elapsed) f.truceFixNextAt = g_elapsed + kTruceFixRefillS;
+        }
+        if (f.truceFixBudget <= 0) continue;
         if (hasPedTargetsPlayer()) {
             if (probes >= 1) continue;  // one target probe per tick
             ++probes;
@@ -22190,10 +22318,12 @@ void truceFightPass() {
         if (rc != CLEAR_RESULT_OK) {
             ++g_truceCorrectFailed;
             ++f.truceFixes;
+            --f.truceFixBudget;
             f.truceFixAt = g_elapsed + kTruceFixCooldownS;
             continue;
         }
         ++f.truceFixes;
+        --f.truceFixBudget;
         ++g_truceCorrected;
         f.truceFixAt = g_elapsed + kTruceFixCooldownS;
         f.orderedPlayer = false;
@@ -22203,9 +22333,10 @@ void truceFightPass() {
         if (g_elapsed - g_truceFixLogAt >= kTruceFixLineS) {
             g_truceFixLogAt = g_elapsed;
             logf(KEROSENE_LOG_INFO,
-                 "truce ceasefire: corrected faction %d fighter #%d (in combat, last order %s; nearest rival %.0f m, "
-                 "nearest police %.0f m; fix %d/%d): tasks cleared, re-order next tick",
-                 f.faction, f.recruitNo, f.lastOrderKind, double(rival), double(police), f.truceFixes, kTruceFixMax);
+                 "truce ceasefire: corrected faction %d fighter #%d (in combat, last order %s, hunt mode %d; nearest "
+                 "rival %.0f m, nearest police %.0f m; fix #%d, budget %d left): tasks cleared, re-order next tick",
+                 f.faction, f.recruitNo, f.lastOrderKind, f.huntMode, double(rival), double(police), f.truceFixes,
+                 f.truceFixBudget);
         }
     }
 }
@@ -22224,13 +22355,30 @@ void truceCeasefireStep() {
 // order. Called from processPlayerReissues only for fighters whose pendingReissue was set (truce job, detector,
 // player-handle refresh, player-hostile correction) during an active truce; returns false when Manhunt does not
 // apply so the caller falls back to issueFighterOrder.
+// 0.5.13-dev review: hand-offs share one claims table per tick (rebuilt once, same limit as manhuntPass), so 24
+// hand-offs with 3 police spread 8 per officer instead of piling everyone on the nearest one.
+HuntClaims g_truceHandClaims;
+int g_truceHandLimit = kHuntPerTargetMin;
+unsigned g_truceHandEpoch = 0;
+double g_truceHandBuiltAt = -1e9;
 bool truceManhuntHand(Fighter& f) {
     if (!g_manhunt || !g_truceActive || !g_warPoliceTruce || !g_api) return false;
     if (manhuntExcluded(f)) return false;
-    huntResetOrders(f);  // drop stale hunt state from before the clear
+    if (g_truceHandBuiltAt != g_huntNow || g_truceHandEpoch != unsigned(g_warEpoch)) {
+        huntBuildWarClaims(g_truceHandClaims, g_truceHandLimit);
+        g_truceHandBuiltAt = g_huntNow;
+        g_truceHandEpoch = unsigned(g_warEpoch);
+    }
+    huntResetOrders(f);  // drop stale hunt state from before the clear (idle budget huntIdleActs is kept)
     f.huntNextAt = 0.0;  // act on this visit, not at the old pacing timer
-    HuntClaims claims;
-    manhuntOne(f, 0, HS_GANG, claims, kHuntPerTargetMin, KeroVec3{});
+    size_t myIdx = 0;    // real list index: search goals are spread by it (idx / 3), as in manhuntPass
+    for (size_t i = 0; i < g_fighters.size(); ++i)
+        if (&g_fighters[i] == &f) {
+            myIdx = i;
+            break;
+        }
+    manhuntOne(f, myIdx, HS_GANG, g_truceHandClaims, g_truceHandLimit, KeroVec3{});
+    // manhuntOne only adds to the claims when it assigns a new target (never on a failed assignment).
     return f.huntMode != 0;  // assigned: moving, fighting or searching
 }
 void buildMenus() {
