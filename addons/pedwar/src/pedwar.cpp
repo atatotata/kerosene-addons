@@ -8652,6 +8652,15 @@ void noteCrewModelOutcome(const char* crewName, int32_t rc, int crewRequested, i
     }
 }
 
+// Worker: the explicit crew call made no vehicle and the category retry ran. The crew model is paused in the shared
+// memo (also used by the gang's fighters on foot) only when the category call did make the vehicle: then the crew
+// model was the problem. When neither call made one, the vehicle model or the spot is to blame, and pausing the
+// crew model would stop a one-model gang's reinforcements for nothing. Never marked invalid.
+void noteCrewModelRefused(const char* crewName, int32_t rcExplicit, const KeroHandle* outVeh) {
+    if (crewName && outVeh && handleValid(*outVeh))
+        noteModelFailure(crewName, rcExplicit, false, steadyNowSeconds());
+}
+
 // Worker: spawn a car with crew - the explicit crew model when the owning faction's per-war plan is Female only
 // or Male only (0.5.12), else the category call; one category retry when the explicit crew model could not be
 // used (see crewModelFailureRetryable). Same arguments and return code as spawn_vehicle_crew.
@@ -8665,14 +8674,11 @@ int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at,
                                                             outVeh, outPeds, int32_t(pedsCap));
         noteCrewModelOutcome(crewName, rc, crew, int(pedsCap), outVeh);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
-        // 0.5.13-dev reinforcements fix: a failed crew model is paused in the shared memo (never marked invalid:
-        // BAD_ARG can also mean the vehicle key was unknown), so later car waves skip it for a while instead of
-        // paying another timeout.
-        noteModelFailure(crewName, rc, false, steadyNowSeconds());
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type),
                                                        outVeh, outPeds, uint32_t(pedsCap));
         noteCrewModelFallback(faction, rc, cat);
+        noteCrewModelRefused(crewName, rc, outVeh);
         return cat;
     }
     return g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type), outVeh, outPeds,
@@ -8689,11 +8695,11 @@ int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at,
                                                         outPeds, int32_t(pedsCap));
         noteCrewModelOutcome(crewName, rc, crew, int(pedsCap), outVeh);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
-        noteModelFailure(crewName, rc, false, steadyNowSeconds());  // pause, same memo as the ped pools
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_air_crew(g_api->context, model, at, heading, crew,
                                                    int32_t(crewCategory(type)), outVeh, outPeds, int32_t(pedsCap));
         noteCrewModelFallback(faction, rc, cat);
+        noteCrewModelRefused(crewName, rc, outVeh);
         return cat;
     }
     return g_api->spawn_air_crew(g_api->context, model, at, heading, crew, int32_t(crewCategory(type)), outVeh,
@@ -8710,11 +8716,11 @@ int32_t spawnGenderedBoatCrew(int faction, int type, uint64_t model, KeroVec3 at
                                                          outPeds, pedsCap);
         noteCrewModelOutcome(crewName, rc, crew, int(pedsCap), outVeh);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
-        noteModelFailure(crewName, rc, false, steadyNowSeconds());  // pause, same memo as the ped pools
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_boat_crew(g_api->context, model, at, heading, crew,
                                                     uint32_t(crewCategory(type)), outVeh, outPeds, pedsCap);
         noteCrewModelFallback(faction, rc, cat);
+        noteCrewModelRefused(crewName, rc, outVeh);
         return cat;
     }
     return g_api->spawn_boat_crew(g_api->context, model, at, heading, crew, uint32_t(crewCategory(type)), outVeh,
