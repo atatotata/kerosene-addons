@@ -2,6 +2,7 @@
 // Everything rides Kerosene's addon API: no ViceHook link, no direct natives. Spawns and WAITs happen in
 // post_job worker jobs; the tick only reads, re-tasks and books results.
 #include "kerosene_addon.h"
+#include "indoor_switch.h"  // 0.5.13-dev indoor launcher stow: pure hysteresis / pending guard rules
 
 #include <algorithm>
 #include <atomic>
@@ -691,6 +692,18 @@ int ammoMeleeTries = 0;
     double indoorSwitchAt = -1e9;
     double indoorNextTryAt = 0.0;
     double indoorNextReadAt = 0.0;
+    // Repair round: seq of the stow/restore item this fighter is waiting for (late results with another seq are
+    // ignored) and g_elapsed when it was queued (a pending flag older than kIndoorPendingTimeoutS is cleared).
+    unsigned launcherStowSeq = 0;
+    double indoorPendingAt = 0.0;
+    // Repair round: a non-holder (no launcher, no owed one) probed indoors by the AA picker is only blocked from
+    // picking until this g_elapsed (a few seconds; it expires and is re-read, it never sticks for the war). The
+    // confirmed inside/outside state stays indoorState, which only the periodic reader of launcher holders sets.
+    double indoorBlockedUntil = -1e9;
+    // Repair round: the ordinary gun he held before the launcher came back (hash and tracked rounds), reused on
+    // the next stow so crossing a doorway does not hand out a fresh full-budget gun every time.
+    uint32_t launcherSpareHash = 0;
+    int32_t launcherSpareRounds = -1;
     // 0.5.13 launcher targeting: launcherHash = the launcher this fighter's role relies on (anti-air gunner or
     // vehicle buster), set only when the arm job confirmed the give landed (0 = no launcher confirmed). gunHash
     // mirrors it while the launcher is the tracked gun; the launcher is tracked by its explicit hash.
@@ -1736,6 +1749,10 @@ struct ArmItem {
     // tracked rounds kept for it (-1 = Finite Ammo off / untracked).
     int stowRole = 0;
     int32_t stowRounds = -1;
+    // Repair round: ordinary gun remembered from the previous stow (reuseGun); finite: reuseRounds tracked
+    // rounds left on it, non-finite: -1 (give with the normal non-finite amount). 0 = no reuse.
+    uint32_t reuseGun = 0;
+    int32_t reuseRounds = -1;
 };
 // 0.5.13 launcher roles: ARM_LAUNCHER_EQUIP = put the already tracked launcher back in hand (worker:
 // ped_give_weapon(hash, ammo 0, equip) only, never a ped_ammo_set, so no round is refilled);
@@ -2528,6 +2545,10 @@ struct AmmoJobResult {
     bool restoreGave = false;
     bool restoreTracked = false;
     bool indoorRefused = false;
+    // Repair round: the ordinary gun the fighter held while stowed (hash and tracked rounds) reported by the
+    // restore so the next stow can reuse it instead of handing out a fresh full-budget gun.
+    uint32_t stowSpareGun = 0;
+    int32_t stowSpareRounds = -1;
 };
 std::vector<AmmoJobResult> g_ammoJobResults;
 std::mutex g_ammoResultMutex;
@@ -2617,11 +2638,35 @@ void postAmmoResult(const KeroHandle& h, int kind, int32_t rc, int weapon = -1, 
                                              upgradeOutcome, gunHashGiven, launcherHash, launcherOk, seq,
                                              std::move(permit), launcherRepairTries});
 }
+// 0.5.13-dev indoor launcher stow: the rules and counters shared by the worker branches (armJob) and the UI
+// helpers below. Holder read cadence 0.75 s: inside is seen within ~0.75 s and confirmed ~0.75 s later, so
+// the stow normally starts within ~1.5 s of entering. A pending stow/restore is matched by its arm-item seq;
+// one whose result never came back stops blocking the fighter after kIndoorPendingTimeoutS (worst backlog:
+// one removal-capable item per re-arm job, a removal may wait up to ~4.5 s / 270 frames, so about 50 holders
+// entering at once are still served inside ~225 s; 240 s exceeds that, and a late result is ignored by seq).
+constexpr double kIndoorReadEveryS = 0.75;
+constexpr double kIndoorInConfirmS = 0.75;   // two agreeing inside reads this far apart start the stow
+constexpr double kIndoorOutConfirmS = 2.0;   // outdoors is slower: two agreeing reads this far apart
+constexpr double kIndoorSwitchGapS = 6.0;    // minimum time between switches (doorway hysteresis)
+constexpr double kIndoorRefuseRetryS = 5.0;  // a refused / failed switch waits this long before counting again
+constexpr int kIndoorReadsPerTick = 2;
+// A non-holder probed indoors by the anti-air picker is only blocked from picking for this long; the block
+// expires and he is re-read on the next pick attempt (it never sticks to the fighter for the war).
+constexpr double kIndoorPickBlockS = 3.0;
+constexpr double kIndoorPendingTimeoutS = 240.0;
+// Per-war counters (reset in startWar, totals in the war summary).
+int g_indoorReads = 0, g_indoorUnknown = 0, g_indoorStowed = 0, g_indoorRestored = 0;
+int g_indoorStowRefused = 0, g_indoorRestoreRefused = 0, g_indoorPickSkipped = 0, g_indoorSpawnOwed = 0;
+int g_indoorLogSuppressed = 0, g_indoorOlderHostLogged = 0;
+int g_indoorTimeouts = 0, g_indoorSpareReused = 0;
+double g_indoorLogAt = -1e9;
+
 // 0.5.13-dev indoor launcher stow: result of ARM_LAUNCHER_STOW / ARM_LAUNCHER_RESTORE. Positions 0..9 follow the
 // AmmoJobResult order; the stow fields come last.
 void postStowResult(const KeroHandle& h, int kind, int32_t rc, int weapon, uint32_t gunHash, bool gunHashGiven,
                     unsigned epochStamp, uint32_t launcherHash, bool launcherOk, unsigned seq, int stowRole,
-                    int32_t stowRounds, bool stowOk, bool restoreGave, bool restoreTracked) {
+                    int32_t stowRounds, bool stowOk, bool restoreGave, bool restoreTracked,
+                    uint32_t spareGun = 0, int32_t spareRounds = -1) {
     if (!g_api || !g_live) return;
     std::lock_guard<std::mutex> lock(g_ammoResultMutex);
     g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc, weapon, gunHash, epochStamp ? epochStamp : g_warEpoch.load(),
@@ -2631,6 +2676,8 @@ void postStowResult(const KeroHandle& h, int kind, int32_t rc, int weapon, uint3
     g_ammoJobResults.back().stowOk = stowOk;
     g_ammoJobResults.back().restoreGave = restoreGave;
     g_ammoJobResults.back().restoreTracked = restoreTracked;
+    g_ammoJobResults.back().stowSpareGun = spareGun;
+    g_ammoJobResults.back().stowSpareRounds = spareRounds;
 }
 // 0.5.13-dev indoor launcher stow (World API 1.21): who the withheld launcher belongs to; the helpers are defined
 // with the launcher role block below (they use the anti-air crew state).
@@ -3686,7 +3733,7 @@ void queueResupply(KeroHandle ped, int type, uint32_t launcherHash = 0, int laun
         // 0.5.13-dev indoor launcher stow: a fighter holding or owed a stowed launcher, or one read as indoors,
         // gets an ordinary resupply (no new launcher); his launcher is restored separately with its own rounds.
         if (fp && g_escTier.load() >= 4 && fp->faction >= 0 && fp->faction < kMaxFactions &&
-            !fp->launcherStowed && !fp->launcherStowPending && fp->indoorState != 1) {
+            !fp->launcherStowed && !fp->launcherStowPending && g_elapsed >= fp->indoorBlockedUntil) {
             const int faction = fp->faction;
             // 0.5.13 review P1: the fighter being resupplied is excluded from the carrier count, so an existing
             // carrier (a random launcher carrier included) still goes through the normal draw with a permit while
@@ -4612,6 +4659,12 @@ void armJob(void* user) {
             if (it.kind == ARM_RECHECK) releaseRecheckActive(it.h, it.seq);  // 0.5.13 follow-up F2
             if (it.keepRounds && (it.kind == ARM_ARM || it.kind == ARM_RECHECK))
                 releaseUpgradeActive(it.h, it.seq);
+            // Repair round: an indoor stow/restore item dropped here still posts a failure result, so the
+            // fighter's pending flag is cleared by seq instead of hanging until the timeout.
+            if (it.kind == ARM_LAUNCHER_STOW || it.kind == ARM_LAUNCHER_RESTORE)
+                postStowResult(it.h, it.kind, KEROSENE_ERROR, WPN_UNKNOWN, 0, false,
+                               it.epoch ? it.epoch : ctx->epoch, it.launcherHash, false, it.seq, it.stowRole,
+                               it.stowRounds, false, false, false);
         }
         if (g_armBusyEpoch.load() == ctx->epoch) g_armBusy = false;
         delete ctx;
@@ -4638,6 +4691,12 @@ void armJob(void* user) {
         if (!g_live || !armApis || !handleValid(it.h) || itemEpoch != g_warEpoch.load() || g_cancelSpawn ||
             !g_warActive) {
             dropUpgrade();
+            // Repair round: a stow/restore item dropped here (invalid handle, APIs gone, stale epoch/cancel)
+            // posts a failure result so the pending flag clears (apply matches it by seq; a stale epoch is
+            // dropped there and the UI timeout covers it).
+            if (it.kind == ARM_LAUNCHER_STOW || it.kind == ARM_LAUNCHER_RESTORE)
+                postStowResult(it.h, it.kind, KEROSENE_ERROR, WPN_UNKNOWN, 0, false, itemEpoch,
+                               it.launcherHash, false, it.seq, it.stowRole, it.stowRounds, false, false, false);
             continue;
         }
         uint32_t gh = 0;  // 0.5.13 (A): primary hash a give loadout lands in this item (reported to the UI)
@@ -4645,8 +4704,14 @@ void armJob(void* user) {
         // 0.5.13-dev air seat guns: a seated aircraft passenger never takes a melee/launcher/restore item or a
         // launcher resupply: skip any stale one without touching the ped (no bat, sidearm, launcher, tracking).
         if (seatedAircrew && (it.kind == ARM_MELEE || it.kind == ARM_LAUNCHER_EQUIP || it.kind == ARM_LAUNCHER_ARM ||
-                              it.kind == ARM_RESTORE || (it.kind == ARM_RESUPPLY && it.launcherHash)))
+                              it.kind == ARM_RESTORE || it.kind == ARM_LAUNCHER_STOW ||
+                              it.kind == ARM_LAUNCHER_RESTORE || (it.kind == ARM_RESUPPLY && it.launcherHash))) {
+            // Repair round: a stow/restore item skipped for a seated aircrew ped posts a failure result.
+            if (it.kind == ARM_LAUNCHER_STOW || it.kind == ARM_LAUNCHER_RESTORE)
+                postStowResult(it.h, it.kind, KEROSENE_ERROR, WPN_UNKNOWN, 0, false, itemEpoch,
+                               it.launcherHash, false, it.seq, it.stowRole, it.stowRounds, false, false, false);
             continue;
+        }
         // 0.5.13 (D): tier-rise upgrade items are re-armed only for living, taskable peds; a dead/gone one is
         // dropped here without spending a give on it (and its in-flight mark is released).
         if (upgradeItem) {
@@ -5097,7 +5162,31 @@ void armJob(void* user) {
                     uint32_t backup = 0;
                     bool gaveRan = false;
                     if (removed) {
-                        if (hasGiveWeapon()) {
+                        // Repair round: reuse the ordinary gun remembered from the last stow (its real tracked
+                        // rounds, never a fresh full budget); only when no spare is known (or its give fails)
+                        // fall through to a normal ordinary loadout. Neither draw can pick a launcher.
+                        bool reused = false;
+                        if (it.reuseGun && hasGiveWeapon()) {
+                            if (warAmmoOn()) {
+                                const int32_t rr = it.reuseRounds;
+                                if (rr > 0 && weaponGiveAttempt(it.h, it.reuseGun, rr, 1, "indoor reuse", 0)) {
+                                    applyFiniteAmmo(it.h, rr, it.reuseGun);
+                                    int32_t t = 0;
+                                    if (hasAmmoGet() && g_api->ped_ammo_get(g_api->context, it.h, 0u, &t) == KEROSENE_OK) {
+                                        backup = it.reuseGun;
+                                        w = WPN_ARMED;
+                                        reused = true;
+                                        ++g_indoorSpareReused;
+                                    }
+                                }
+                            } else if (weaponGiveAttempt(it.h, it.reuseGun, 300, 1, "indoor reuse", 0)) {
+                                backup = it.reuseGun;
+                                w = WPN_ARMED;
+                                reused = true;
+                                ++g_indoorSpareReused;
+                            }
+                        }
+                        if (!reused && hasGiveWeapon()) {
                             bool gave = false;
                             rc = giveWeaponsFor(it.h, it.type, armItemTier(it, ctx->tier), &gave, &backup, -1, false);
                             gaveRan = true;
@@ -5108,7 +5197,7 @@ void armJob(void* user) {
                                 else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                                 else w = noWeaponFallback(it.h, it.type, "indoor stow", false, true, &backup, -1, false);
                             }
-                        } else {
+                        } else if (!reused) {
                             w = ensureWorkerWeapon(it.h, it.type, KEROSENE_UNSUPPORTED, "indoor stow", false, true,
                                                    &backup, 0, itemEpoch);
                         }
@@ -5116,21 +5205,33 @@ void armJob(void* user) {
                             postStowResult(it.h, ARM_LAUNCHER_STOW, KEROSENE_OK, w, backup, w == WPN_ARMED, itemEpoch,
                                            lh, true, it.seq, it.stowRole, it.stowRounds, true, false, false);
                         } else {
-                            // rollback: give the launcher back with the rounds kept for it
+                            // rollback: give the launcher back with the rounds kept for it as REAL rounds
+                            // (repair round: ped_ammo_set only counts; a ped_give_weapon with the kept count
+                            // hands real ammo, 0 -> the host's one-item floor with tracker 0 = dry). Report the
+                            // gun he really holds: the launcher when it landed, else whatever fallback armed.
                             bool back = false;
                             if (warAmmoOn() && it.stowRounds >= 0) {
-                                back = reequipTrackedGun(it.h, lh) == KEROSENE_OK;
+                                back = weaponGiveAttempt(it.h, lh, it.stowRounds, 1, "indoor stow rollback", 0);
                                 if (back) applyFiniteAmmo(it.h, it.stowRounds, lh);
                             } else {
                                 back = weaponGiveAttempt(it.h, lh, it.stowRole == INDOOR_ROLE_RANDOM ? 10 : 20, 1,
                                                          "indoor stow rollback", 0);
                             }
-                            const int wb = back ? WPN_ARMED
-                                                : ensureWorkerWeapon(it.h, it.type, KEROSENE_UNSUPPORTED,
-                                                                     "indoor stow rollback", true, true, &backup, 0,
-                                                                     itemEpoch);
-                            postStowResult(it.h, ARM_LAUNCHER_STOW, KEROSENE_ERROR, wb, 0, false, itemEpoch, lh, false,
-                                           it.seq, it.stowRole, it.stowRounds, false, false, false);
+                            uint32_t held = 0;
+                            bool heldGiven = false;
+                            int wb;
+                            if (back) {
+                                wb = WPN_ARMED;
+                                held = lh;
+                                heldGiven = true;
+                            } else {
+                                wb = ensureWorkerWeapon(it.h, it.type, KEROSENE_UNSUPPORTED, "indoor stow rollback",
+                                                        true, true, &backup, 0, itemEpoch);
+                                held = backup;
+                                heldGiven = (wb == WPN_ARMED && backup != 0);
+                            }
+                            postStowResult(it.h, ARM_LAUNCHER_STOW, KEROSENE_ERROR, wb, held, heldGiven, itemEpoch,
+                                           lh, false, it.seq, it.stowRole, it.stowRounds, false, false, false);
                         }
                     } else {
                         postStowResult(it.h, ARM_LAUNCHER_STOW, KEROSENE_ERROR, WPN_UNKNOWN, 0, false, itemEpoch, lh,
@@ -5146,13 +5247,18 @@ void armJob(void* user) {
                     bool gave = false, tracked = false, inHand = false;
                     if (lh && hasGiveWeapon()) {
                         if (finite) {
-                            gave = reequipTrackedGun(it.h, lh) == KEROSENE_OK;
+                            // Repair round: the launcher was REMOVED (or never given), so the tracker has no
+                            // real rounds behind it: ped_ammo_set only counts. Give it with exactly the kept
+                            // rounds as real ammo (0 -> host one-item floor, tracker 0 = dry, When Empty owns
+                            // it), then track the same number by hash.
+                            const int32_t r = it.stowRounds >= 0 ? it.stowRounds : launcherBudget();
+                            gave = weaponGiveAttempt(it.h, lh, r, 1, "indoor restore", 0);
                             if (gave) {
-                                const int32_t r = it.stowRounds >= 0 ? it.stowRounds : launcherBudget();
                                 tracked = applyFiniteAmmo(it.h, r, lh) == KEROSENE_OK;
                                 int32_t t = 0;
                                 inHand = tracked && g_api->ped_ammo_get(g_api->context, it.h, 0u, &t) == KEROSENE_OK;
                             }
+                            gave = gave && tracked;
                         } else {
                             gave = weaponGiveAttempt(it.h, lh, it.stowRole == INDOOR_ROLE_RANDOM ? 10 : 20, 1,
                                                      "indoor restore", 0);
@@ -5163,7 +5269,7 @@ void armJob(void* user) {
                     postStowResult(it.h, ARM_LAUNCHER_RESTORE, gave ? KEROSENE_OK : KEROSENE_ERROR,
                                    gave ? WPN_ARMED : WPN_UNKNOWN, gave ? lh : 0u, gave, itemEpoch, lh,
                                    gave && tracked && inHand, it.seq, it.stowRole, it.stowRounds, false, gave,
-                                   gave && tracked);
+                                   gave && tracked, gave ? it.reuseGun : 0u, gave ? it.reuseRounds : -1);
                 } else if (it.kind == ARM_RESTORE) {
                     // 0.5.13 review B4/M2: normal current-tier loadout after a launcher role ended. carryRounds is
                     // the restored round count (the saved pre-launcher rifle count, else the launcher rounds left,
@@ -5631,9 +5737,21 @@ void pumpArmQueue() {
                 ++i;
                 continue;
             }
-            // 0.5.13-dev indoor launcher stow: while a stow or restore for this fighter is in flight his fighter
-            // fields still describe the old gun: no other item for him runs until that result is drained.
-            if (it.kind != ARM_LAUNCHER_RESTORE) {
+            // Repair round: while a stow/restore is pending for a fighter, only his OWN pending restore item may
+            // run in pass 1; every other item for him waits (no repair/resupply against the old gun state). A
+            // restore item whose fighter is no longer stowed, or that belongs to another pending op, is dropped
+            // or skipped. The stow item itself is taken in pass 2 (only while it is the pending op).
+            if (it.kind == ARM_LAUNCHER_RESTORE) {
+                const Fighter* pf = findFighterByHandle(it.h);
+                if (!pf || !pf->launcherStowed) {  // nothing owed (anymore): stale item
+                    g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                if (pf->launcherStowPending && pf->launcherStowSeq != it.seq) {
+                    ++i;
+                    continue;
+                }
+            } else {
                 const Fighter* pf = findFighterByHandle(it.h);
                 if (pf && pf->launcherStowPending) {
                     ++i;
@@ -5655,11 +5773,14 @@ void pumpArmQueue() {
             const bool canRemoveOld = hasRemoveWeaponWait();
             bool stopPass2 = false;
             // sub 0: ARM_RESTORE, 1: upgrade ARM_ARM, 2: ARM_LAUNCHER_STOW (indoor stow, always removal-capable:
-            // at most one per job, the same serial-worker bound as an upgrade old-gun removal)
+            // at most one per job, the same serial-worker bound as an upgrade old-gun removal). While a
+            // stow/restore is pending for a fighter his ARM_RESTORE and upgrade items wait (pass 1 blocks the
+            // rest). Repair round: the pending stow item ITSELF must be taken here (launcherStowPending is true
+            // by design when it is queued); a stow item that is no longer the pending op is stale and dropped.
             for (int sub = 0; sub < 3 && !stopPass2; ++sub) {
                 for (std::size_t i = 0; i < g_armPending.size() && int(ctx->items.size()) < kArmBatchMax &&
                                             upgrades < kUpgradeBatch;) {
-                    const ArmItem& it = g_armPending[i];
+                    ArmItem& it = g_armPending[i];
                     const bool wantRestore = it.kind == ARM_RESTORE;
                     const bool wantUpgrade = it.keepRounds && it.kind == ARM_ARM;
                     const bool wantStow = it.kind == ARM_LAUNCHER_STOW;
@@ -5669,9 +5790,15 @@ void pumpArmQueue() {
                     }
                     if (wantStow) {
                         const Fighter* pf = findFighterByHandle(it.h);
+                        if (!pf || !pf->launcherStowPending || pf->launcherStowSeq != it.seq) {
+                            g_armPending.erase(g_armPending.begin() + static_cast<std::ptrdiff_t>(i));
+                            continue;  // stale stow item (op timed out or fighter gone)
+                        }
+                    } else {
+                        const Fighter* pf = findFighterByHandle(it.h);
                         if (pf && pf->launcherStowPending) {
                             ++i;
-                            continue;
+                            continue;  // his own stow/restore is in flight: no restore/upgrade against the old gun
                         }
                     }
                     const bool removalCapable = wantStow || (canRemoveOld && wantUpgrade && it.gunHash != 0);
@@ -6598,8 +6725,10 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
             f.launcherStowRole = 0;
             f.launcherStowHash = armStow.hash;
             f.launcherStowRounds = armStow.rounds;
-            f.indoorState = 1;
+            f.indoorState = 1;  // confirmed by the spawn-time host read; only the reader changes it from here
             f.indoorEvidence = armStow.evidence;
+            f.indoorSwitchAt = g_elapsed;
+            f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
         }
         f.alive = true;
         f.configured = false;
@@ -12231,41 +12360,20 @@ void dropAaGunner(const KeroHandle& h) {
 }
 
 // ---- 0.5.13-dev indoor launcher stow (World API 1.21) ------------------------------------------------------
-// A ground launcher holder - random T4 carrier, anti-air gunner, vehicle buster, or one still owed the launcher
-// (launcherStowed) - holds an ordinary firearm while indoors and gets the launcher back outdoors with exactly
-// the rounds kept for it. Only the host's ped_indoors tells inside/outside; UNKNOWN changes nothing.
-// Hysteresis: two agreeing counted reads, at least kIndoorInConfirmS (inside) or kIndoorOutConfirmS (outside)
-// apart, with at least kIndoorSwitchGapS between two completed switches. Reads: only launcher holders/owed, one
-// read per fighter per kIndoorReadEveryS, at most kIndoorReadsPerTick per tick (no per-frame scans of everyone).
-// Choice (code + 2026-12-27 log evidence): keeping the launcher in the inventory and only equipping the other gun
-// was tried by the launcher role itself - every AC_LAUNCHER_EQUIP re-equip answered in hand, and within one 3 s
-// AA pass weapon 0 read as not-the-launcher again while the tracked launcher rounds never dropped (the game
-// switched to another carried gun or stowed it). So the launcher is removed by carry class with
-// ped_remove_weapon_wait (a worker transaction that may also take another gun of class 3 and can block the single
-// worker for up to ~270 frames), then an ordinary gun is given and tracked; the same one-removal-per-job pacing
-// as upgrade removals applies (pumpArmQueue pass 2). Spawned indoors the launcher is never given at all.
-constexpr double kIndoorReadEveryS = 1.5;
-constexpr double kIndoorInConfirmS = 0.8;
-constexpr double kIndoorOutConfirmS = 2.0;
-constexpr double kIndoorSwitchGapS = 6.0;
-constexpr double kIndoorRefuseRetryS = 5.0;
-constexpr int kIndoorReadsPerTick = 2;
-int g_indoorReads = 0, g_indoorUnknown = 0, g_indoorStowed = 0, g_indoorRestored = 0;
-int g_indoorStowRefused = 0, g_indoorRestoreRefused = 0, g_indoorPickSkipped = 0, g_indoorSpawnOwed = 0;
-int g_indoorLogSuppressed = 0, g_indoorOlderHostLogged = 0;
-double g_indoorLogAt = -1e9;
-const char* indoorRoleName(int role) {
-    return role == INDOOR_ROLE_AA ? "anti-air" : (role == INDOOR_ROLE_BUSTER ? "buster" : "T4 carrier");
-}
-const char* indoorEvidenceName(uint32_t ev) {
-    if (ev & KEROSENE_INDOOR_EV_FAULT) return "fault";
-    const bool n = (ev & KEROSENE_INDOOR_EV_NATIVES) != 0, r = (ev & KEROSENE_INDOOR_EV_ROOF) != 0;
-    return n && r ? "natives+roof" : (r ? "roof" : (n ? "natives" : "none"));
-}
-bool launcherCarrierNow(const Fighter& f) {
-    return f.launcherHash != 0 || isLauncherRoleHash(f.gunHash) || f.launcherStowed;
-}
-// Switch lines are one per switch, globally rate-limited to one line per second; suppressed ones are counted.
+// A ground launcher holder who is confirmed indoors gets an ordinary firearm and the launcher is taken off him
+// (ped_remove_weapon_wait, by carry class); outdoors again the launcher comes back with exactly the tracked
+// rounds he had left. Evidence and cost: host ped_indoors is one read-only call (up to four guarded interior
+// natives plus a roof probe, ~0.1 ms) on any fiber. Holder reads are shared by a per-tick budget of
+// kIndoorReadsPerTick; only launcher holders / owed launchers are read, never every fighter, never per frame.
+// Hysteresis: two agreeing reads (kIndoorInConfirmS inside, kIndoorOutConfirmS outside) and a minimum gap of
+// kIndoorSwitchGapS between switches. Unknown or an older host changes nothing.
+//
+// "indoorState" is the CONFIRMED state the periodic reader last acted on (0 unknown, 1 inside, 2 outside).
+// A pending stow/restore is launcherStowPending plus launcherStowSeq (the arm item's seq); results and queue
+// entries are matched by that seq, and a pending flag older than kIndoorPendingTimeoutS is cleared.
+
+// Rate limit: at most one "indoor:" switch line per second; suppressed lines are counted and shown in the war
+// summary. Returns true when the caller should log now.
 bool indoorLogDue() {
     const double now = steadyNowSeconds();
     if (now - g_indoorLogAt < 1.0) {
@@ -12275,24 +12383,41 @@ bool indoorLogDue() {
     g_indoorLogAt = now;
     return true;
 }
-// Remove one fighter from whatever anti-air crew holds him WITHOUT ending his launcher role or counting an arm
-// failure, and credit the pick back to that aircraft's per-war picks-per-aircraft count (a gunner released for
-// being indoors or for an indoor arm refusal must not burn the limit: he can be picked again outdoors).
+const char* indoorRoleName(int role) {
+    return role == INDOOR_ROLE_AA ? "anti-air" : (role == INDOOR_ROLE_BUSTER ? "buster" : "random carrier");
+}
+const char* indoorEvidenceName(uint32_t ev) {
+    if (ev & KEROSENE_INDOOR_EV_FAULT) return "fault";
+    if ((ev & KEROSENE_INDOOR_EV_NATIVES) && (ev & KEROSENE_INDOOR_EV_ROOF)) return "natives+roof";
+    if (ev & KEROSENE_INDOOR_EV_NATIVES) return "natives";
+    if (ev & KEROSENE_INDOOR_EV_ROOF) return "roof";
+    return "unknown";
+}
+// A launcher holder or owed one: the set the periodic indoor reader covers.
+bool launcherCarrierNow(const Fighter& f) {
+    return f.launcherHash != 0 || isLauncherRoleHash(f.gunHash) || f.launcherStowed;
+}
+// A non-holder blocked from anti-air picking by a recent indoor probe (expires, see kIndoorPickBlockS).
+bool indoorPickBlocked(const Fighter& f) { return indoorswitch::pickBlocked(g_elapsed, f.indoorBlockedUntil); }
+
+// Release a gunner from his anti-air crew cleanly and give the pick back to the per-aircraft counter: a man
+// sent indoors must not burn the picks-per-aircraft limit for the war. No launcher role failure is recorded.
 void releaseAaGunnerClean(Fighter& f, bool refundPick) {
     for (int i = 0; i < kMaxFactions; ++i) {
         AaCrew& crew = g_aa[i];
         for (int k = 0; k < crew.gunnerCount && k < 3; ++k) {
             if (!sameHandle(crew.gunners[k], f.h)) continue;
-            const int airIdx = crew.airIndex;
-            crew.gunners[k] = crew.gunners[crew.gunnerCount - 1];
-            crew.gunners[--crew.gunnerCount] = KeroHandle{};
-            if (crew.gunnerCount <= 0) crew.graceUntil = 0.0;
-            if (refundPick && airIdx >= 0)
-                for (auto& e : g_aaPicksByAir)
-                    if (e.first == airIdx && e.second > 0) {
+            for (int j = k; j + 1 < crew.gunnerCount && j + 1 < 3; ++j) crew.gunners[j] = crew.gunners[j + 1];
+            --crew.gunnerCount;
+            crew.gunners[crew.gunnerCount] = KeroHandle{};
+            if (refundPick && crew.airIndex >= 0) {
+                for (auto& e : g_aaPicksByAir) {
+                    if (e.first == crew.airIndex && e.second > 0) {
                         --e.second;
                         break;
                     }
+                }
+            }
             break;
         }
     }
@@ -12300,30 +12425,33 @@ void releaseAaGunnerClean(Fighter& f, bool refundPick) {
     f.launcherInHand = false;
     f.launcherEquipPending = false;
 }
-// Queue the stow (UI fiber): returns true when the switch was refused or queued (outcome arrives as a result).
+
+// Queue ARM_LAUNCHER_STOW for a launcher holder confirmed indoors. The item carries the launcher hash, the
+// role, the tracked rounds kept for it and the remembered ordinary gun (repair round) to reuse if it is still
+// serviceable. Pending + seq are set so the queue takes this item and blocks his other items until it lands.
 bool indoorStartStow(Fighter& f) {
-    const uint32_t lh = f.launcherHash ? f.launcherHash : f.gunHash;
-    if (!lh || !isLauncherRoleHash(lh)) return false;
+    uint32_t lh = f.launcherHash ? f.launcherHash : f.gunHash;
+    if (!isLauncherRoleHash(lh)) return false;
     int role = INDOOR_ROLE_RANDOM;
     if (f.aaRole) role = INDOOR_ROLE_AA;
     else if (f.buster && f.launcherHash == kBusterLauncherHash) role = INDOOR_ROLE_BUSTER;
-    int32_t rounds = -1;  // Finite Ammo off: no tracker, the launcher's rounds are not kept
+    int32_t rounds = -1;
     if (warAmmoOn()) {
-        int32_t rd = 0;
-        if (!g_api || !hasAmmoGet() || g_api->ped_ammo_get(g_api->context, f.h, lh, &rd) != KEROSENE_OK || rd < 0) {
-            // Without the exact count the switch would lose rounds: refuse and retry later
+        // Never stow a launcher without knowing its tracked rounds: a refill on restore is not allowed.
+        if (!hasAmmoGet() || !g_api || g_api->ped_ammo_get(g_api->context, f.h, lh, &rounds) != KEROSENE_OK) {
             ++g_indoorStowRefused;
-            f.indoorNextTryAt = g_elapsed + kIndoorRefuseRetryS;
+            f.indoorState = 0;
             f.indoorReads = 0;
             f.indoorPendingWant = 0;
+            f.indoorSwitchAt = g_elapsed;
+            f.indoorNextTryAt = g_elapsed + kIndoorRefuseRetryS;
             if (indoorLogDue())
                 logf(KEROSENE_LOG_WARNING,
-                     "indoor: faction %d %s fighter refused switch in for launcher %08X: tracked rounds unreadable; "
-                     "launcher kept; evidence %s",
-                     f.faction, indoorRoleName(role), unsigned(lh), indoorEvidenceName(f.indoorEvidence));
-            return true;
+                     "indoor: faction %d %s fighter's launcher %08X not stowed (tracked rounds unreadable); refused, "
+                     "retry in %.1f s",
+                     f.faction, indoorRoleName(role), unsigned(lh), kIndoorRefuseRetryS);
+            return false;
         }
-        rounds = rd;
     }
     ArmItem it;
     it.h = f.h;
@@ -12333,20 +12461,37 @@ bool indoorStartStow(Fighter& f) {
     it.stowRole = role;
     it.stowRounds = rounds;
     it.epoch = g_warEpoch.load();
-    if (!pushArmItem(it)) {
-        f.indoorNextTryAt = g_elapsed + 1.0;
+    it.reuseGun = f.launcherSpareHash;
+    it.reuseRounds = f.launcherSpareRounds;
+    f.launcherSpareHash = 0;
+    f.launcherSpareRounds = -1;
+    const unsigned seq = pushArmItem(it);
+    if (!seq) {
+        ++g_indoorStowRefused;
+        f.indoorState = 0;
         f.indoorReads = 0;
-        f.indoorPendingWant = 0;
-        return true;
+        f.indoorNextTryAt = g_elapsed + 1.0;
+        return false;
     }
-    if (f.aaRole) releaseAaGunnerClean(f, true);  // no gunner stays in a crew while his switch is in flight
+    if (f.aaRole) releaseAaGunnerClean(f, true);  // leave the crew now: no aircraft order while he is indoors
     f.launcherStowPending = true;
+    f.launcherStowSeq = seq;
+    f.indoorPendingAt = g_elapsed;
+    f.launcherStowRole = role;
     f.indoorState = 1;
+    f.indoorReads = 0;
+    f.indoorPendingWant = 0;
+    if (indoorLogDue())
+        logf(KEROSENE_LOG_INFO,
+             "indoor: faction %d %s fighter entered indoors (evidence %s); stowing launcher %08X with %d rounds, "
+             "ordinary gun next (seq %u)",
+             f.faction, indoorRoleName(role), indoorEvidenceName(f.indoorEvidence), unsigned(lh), rounds, seq);
     return true;
 }
-// Queue the restore outdoors (UI fiber). Fast-pass arm item (no removal); no When Empty fighter is disturbed.
-void indoorStartRestore(Fighter& f) {
-    if (!f.launcherStowed || !f.launcherStowHash) return;
+
+// Queue ARM_LAUNCHER_RESTORE for an owed launcher once outside is confirmed and he is not in When Empty's care.
+bool indoorStartRestore(Fighter& f) {
+    if (!f.launcherStowed || f.launcherStowHash == 0) return false;
     ArmItem it;
     it.h = f.h;
     it.type = f.type;
@@ -12355,28 +12500,79 @@ void indoorStartRestore(Fighter& f) {
     it.stowRole = f.launcherStowRole;
     it.stowRounds = f.launcherStowRounds;
     it.epoch = g_warEpoch.load();
-    if (!pushArmItem(it)) {
+    // Repair round: the ordinary gun he carries now is reported back on success so the NEXT stow reuses it.
+    it.reuseGun = f.gunHash;
+    it.reuseRounds = -1;
+    if (warAmmoOn() && hasAmmoGet() && g_api && f.gunHash && !isLauncherRoleHash(f.gunHash)) {
+        int32_t sr = 0;
+        if (g_api->ped_ammo_get(g_api->context, f.h, f.gunHash, &sr) == KEROSENE_OK) it.reuseRounds = sr;
+    }
+    const unsigned seq = pushArmItem(it);
+    if (!seq) {
         f.indoorNextTryAt = g_elapsed + 1.0;
-        return;
+        f.indoorReads = 0;
+        return false;
     }
     f.launcherStowPending = true;
+    f.launcherStowSeq = seq;
+    f.indoorPendingAt = g_elapsed;
     f.indoorState = 2;
+    f.indoorReads = 0;
+    f.indoorPendingWant = 0;
+    if (indoorLogDue())
+        logf(KEROSENE_LOG_INFO,
+             "indoor: faction %d %s fighter outside again (evidence %s); restoring launcher %08X with %d rounds "
+             "(seq %u)",
+             f.faction, indoorRoleName(f.launcherStowRole), indoorEvidenceName(f.indoorEvidence),
+             unsigned(f.launcherStowHash), int(f.launcherStowRounds), seq);
+    return true;
 }
-// One counted host read for a launcher holder / owed fighter: the hysteresis state machine.
+
+// Clear a pending flag whose result never arrived (dropped item, failed post, lost job, or a worker still busy
+// past the timeout). The item's late result, if any, is ignored by the seq match once a newer op is pending.
+void indoorExpirePending(Fighter& f, const char* why) {
+    if (!f.launcherStowPending) return;
+    f.launcherStowPending = false;
+    f.launcherStowSeq = 0;
+    f.indoorReads = 0;
+    f.indoorPendingWant = 0;
+    ++g_indoorTimeouts;
+    if (indoorLogDue())
+        logf(KEROSENE_LOG_WARNING,
+             "indoor: faction %d %s fighter's pending %s timed out after %.0f s (%s); pending flag cleared",
+             f.faction, indoorRoleName(f.launcherStowRole), f.launcherStowed ? "restore" : "stow",
+             g_elapsed - f.indoorPendingAt, why);
+}
+
+// One ped_indoors read for a launcher holder / owed one, with the two-agreeing-reads hysteresis.
 void indoorNoteRead(Fighter& f, const KeroPedIndoorsV1& r) {
     f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
-    ++g_indoorReads;
+    ++f.indoorReads;
     f.indoorEvidence = r.evidence;
     if (r.state == KEROSENE_INDOOR_UNKNOWN) {
-        // unknown changes nothing; an agreeing run has to start over
         ++g_indoorUnknown;
         f.indoorReads = 0;
         f.indoorPendingWant = 0;
-        return;
+        return;  // unknown changes nothing
     }
-    if (f.launcherStowPending) return;  // a stow/restore is in flight: wait for its result
+    if (f.launcherStowPending) {
+        if (indoorswitch::overdue(g_elapsed, f.indoorPendingAt, kIndoorPendingTimeoutS))
+            indoorExpirePending(f, "timeout");
+        else return;  // wait for the result; the seq check there rejects anything stale
+    }
     const int want = r.state == KEROSENE_INDOOR_INSIDE ? 1 : 2;
-    if (want == f.indoorState) {
+    // "Inside and still holding a launcher" is the stow condition: the confirmed state alone never hides a
+    // launcher he is still holding (repair round: indoorState is the confirmed state, not a "read once" flag).
+    const bool holding = f.launcherHash != 0 || (isLauncherRoleHash(f.gunHash) && !f.launcherStowed);
+    if (want == 1) {
+        if (!holding) {
+            if (f.indoorState != 1) f.indoorState = 1;
+            f.indoorReads = 0;
+            f.indoorPendingWant = 0;
+            return;  // ordinary gun only: nothing to stow, no reads needed until he is owed a launcher
+        }
+    } else if (!f.launcherStowed) {
+        f.indoorState = 2;
         f.indoorReads = 0;
         f.indoorPendingWant = 0;
         return;
@@ -12390,64 +12586,54 @@ void indoorNoteRead(Fighter& f, const KeroPedIndoorsV1& r) {
         f.indoorLastCountedAt = g_elapsed;
         return;
     }
-    if (g_elapsed - f.indoorLastCountedAt < (want == 1 ? kIndoorInConfirmS : kIndoorOutConfirmS)) return;
-    ++f.indoorReads;
+    if (!indoorswitch::pairReady(f.indoorReads + 1, f.indoorLastCountedAt, g_elapsed,
+                                 want == 1 ? kIndoorInConfirmS : kIndoorOutConfirmS))
+        return;
+    f.indoorReads = 2;
     f.indoorLastCountedAt = g_elapsed;
-    if (f.indoorReads < 2) return;
     f.indoorReads = 0;
     f.indoorPendingWant = 0;
-    if (g_elapsed < f.indoorNextTryAt || g_elapsed - f.indoorSwitchAt < kIndoorSwitchGapS) return;
+    if (!indoorswitch::gapOpen(g_elapsed, f.indoorSwitchAt, f.indoorNextTryAt, kIndoorSwitchGapS)) return;
     if (want == 1) {
-        if (f.launcherStowed) {
-            f.indoorState = 1;  // already owed the launcher: nothing more to take away
-            return;
-        }
-        if (f.launcherHash != 0 || isLauncherRoleHash(f.gunHash)) {
-            indoorStartStow(f);
-        } else {
-            f.indoorState = 1;
-        }
+        indoorStartStow(f);
     } else {
-        if (f.launcherStowed) {
-            // dry / When Empty owns him right now (walking back, bat given, resupply in flight): keep the launcher
-            // owed and try again on the next counted run
-            if (ammoWalkingBack(f) || f.ammoEmptyAction == 0 || f.ammoMeleePending || f.ammoResupplyPending ||
-                f.ammoResupplyCounting)
-                return;
-            indoorStartRestore(f);
-        } else {
-            f.indoorState = 2;
-        }
+        if (ammoWalkingBack(f) || f.ammoEmptyAction == 0 || f.ammoMeleePending || f.ammoResupplyPending ||
+            f.ammoResupplyCounting)
+            return;  // When Empty / resupply owns him: the launcher waits
+        indoorStartRestore(f);
     }
 }
-// Picker probe for anti-air candidates (UI fiber): false = indoors, do not pick (state recorded as inside).
-// Unknown / failed call / older host: true (nothing changes).
+
+// Anti-air picker probe (UI fiber, before a candidate is picked). Non-holders only get a short expiring pick
+// block; launcher holders are skipped by the caller. Unknown / older host / failed read: allowed as before.
 bool indoorPickAllowedNow(Fighter& f) {
     if (!hasIndoorRead()) return true;
     KeroPedIndoorsV1 r{};
-    if (!indoorReadHost(f.h, &r)) return true;
-    f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
+    if (!indoorReadHost(f.h, &r)) {
+        ++g_indoorUnknown;
+        return true;
+    }
     ++g_indoorReads;
+    f.indoorEvidence = r.evidence;
     if (r.state == KEROSENE_INDOOR_UNKNOWN) {
         ++g_indoorUnknown;
         return true;
     }
-    f.indoorEvidence = r.evidence;
     if (r.state == KEROSENE_INDOOR_INSIDE) {
-        f.indoorState = 1;
-        f.indoorReads = 0;
-        f.indoorPendingWant = 0;
+        if (!launcherCarrierNow(f)) f.indoorBlockedUntil = g_elapsed + kIndoorPickBlockS;
         ++g_indoorPickSkipped;
         return false;
     }
-    f.indoorState = 2;
-    f.indoorReads = 0;
-    f.indoorPendingWant = 0;
+    f.indoorBlockedUntil = -1e9;
     return true;
 }
-// Result: a stow finished (ARM_LAUNCHER_STOW).
+
+// Result: a stow finished (ARM_LAUNCHER_STOW). Matched by seq to the pending item; a late result of an older
+// op is ignored.
 void indoorOnStowResult(Fighter& f, const AmmoJobResult& r) {
+    if (!f.launcherStowPending || (r.seq != 0 && r.seq != f.launcherStowSeq)) return;
     f.launcherStowPending = false;
+    f.launcherStowSeq = 0;
     if (r.stowOk) {
         const int role = r.stowRole;
         f.launcherStowed = true;
@@ -12461,19 +12647,18 @@ void indoorOnStowResult(Fighter& f, const AmmoJobResult& r) {
         f.indoorPendingWant = 0;
         f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
         if (role == INDOOR_ROLE_BUSTER) f.busterArmed = false;
-        clearLauncherRole(f);  // launcherHash 0 while stowed: no upkeep, no vehicle orders, no AA, no repair clash
+        f.aaRole = false;
+        clearLauncherRole(f);
         f.launcherSavedRounds = -1;
         f.gunHash = r.gunHash;
         ++g_indoorStowed;
         if (indoorLogDue())
             logf(KEROSENE_LOG_INFO,
-                 "indoor: faction %d %s fighter switched in: launcher %08X removed, %d rounds kept; now holds %08X; "
+                 "indoor: faction %d %s fighter switched in: launcher %08X off (kept %d rounds), now holds %08X; "
                  "evidence %s",
                  f.faction, indoorRoleName(role), unsigned(r.launcherHash), int(r.stowRounds), unsigned(r.gunHash),
                  indoorEvidenceName(f.indoorEvidence));
     } else {
-        // The launcher is still in hand: nothing changed, and the state goes back to "not yet known" so a fresh
-        // agreeing run can retry after the backoff (the indoor state was optimistically set when the stow queued).
         f.indoorState = 0;
         f.indoorSwitchAt = g_elapsed;
         f.indoorNextTryAt = g_elapsed + kIndoorRefuseRetryS;
@@ -12482,19 +12667,22 @@ void indoorOnStowResult(Fighter& f, const AmmoJobResult& r) {
         ++g_indoorStowRefused;
         if (indoorLogDue())
             logf(KEROSENE_LOG_WARNING,
-                 "indoor: faction %d %s fighter refused switch in for launcher %08X (%d rounds): removal not "
-                 "confirmed or no ordinary gun; launcher stays; evidence %s",
-                 f.faction, indoorRoleName(r.stowRole), unsigned(r.launcherHash), int(r.stowRounds),
-                 indoorEvidenceName(f.indoorEvidence));
+                 "indoor: faction %d %s fighter's switch-in refused: launcher %08X not stowed (removal not "
+                 "confirmed or no ordinary gun could be armed; now holds %08X per worker); retry in %.0f s",
+                 f.faction, indoorRoleName(r.stowRole), unsigned(r.launcherHash), unsigned(r.gunHash),
+                 kIndoorRefuseRetryS);
     }
 }
-// Result: a restore finished (ARM_LAUNCHER_RESTORE).
+
+// Result: a restore finished (ARM_LAUNCHER_RESTORE). Matched by seq; a failed give is refused and retried
+// later (the launcher stays owed, nothing is lost).
 void indoorOnRestoreResult(Fighter& f, const AmmoJobResult& r) {
+    if (!f.launcherStowPending || (r.seq != 0 && r.seq != f.launcherStowSeq)) return;
     f.launcherStowPending = false;
+    f.launcherStowSeq = 0;
     if (r.restoreGave) {
-        const int role = f.launcherStowRole;
-        const uint32_t lh = f.launcherStowHash;
-        const int32_t rounds = f.launcherStowRounds;
+        const uint32_t lh = r.launcherHash;
+        const int role = r.stowRole;
         f.launcherStowed = false;
         f.launcherStowRole = 0;
         f.launcherStowHash = 0;
@@ -12505,9 +12693,14 @@ void indoorOnRestoreResult(Fighter& f, const AmmoJobResult& r) {
         f.indoorReads = 0;
         f.indoorPendingWant = 0;
         f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
+        // Repair round: remember the ordinary gun he carries while the launcher is back, to reuse on the next
+        // stow (finite: with its tracked rounds left; non-finite: the hash only).
+        if (r.stowSpareGun && !isLauncherRoleHash(r.stowSpareGun)) {
+            f.launcherSpareHash = r.stowSpareGun;
+            f.launcherSpareRounds = warAmmoOn() ? r.stowSpareRounds : -1;
+        }
         f.gunHash = lh;
         if (role == INDOOR_ROLE_BUSTER) {
-            // buster role resumes: the buster arm job keeps an already tracked launcher (no refill)
             f.launcherHash = kBusterLauncherHash;
             f.launcherArmTried = true;
             f.busterArmed = true;
@@ -12526,18 +12719,15 @@ void indoorOnRestoreResult(Fighter& f, const AmmoJobResult& r) {
             f.launcherLostDist = -1.f;
             f.launcherOrder = "none";
         }
-        // random T4 carrier / ex-AA gunner: launcherHash 0, gunHash the launcher = a launcher carrier again;
-        // updateAntiAir may pick an eligible ex-gunner on a later pass and keeps the tracked rounds.
         ++g_indoorRestored;
         if (indoorLogDue())
             logf(KEROSENE_LOG_INFO,
-                 "indoor: faction %d %s fighter switched out: launcher %08X back with %d rounds%s; now holds %08X; "
-                 "evidence %s",
-                 f.faction, indoorRoleName(role), unsigned(lh), int(rounds),
+                 "indoor: faction %d %s fighter switched out: launcher %08X back with %d rounds%s; now holds "
+                 "%08X; evidence %s",
+                 f.faction, indoorRoleName(role), unsigned(lh), int(r.stowRounds),
                  warAmmoOn() ? (r.restoreTracked ? "" : " (untracked)") : " (untracked: Finite Ammo off, normal give)",
                  unsigned(lh), indoorEvidenceName(f.indoorEvidence));
     } else {
-        // Still stowed with the ordinary gun: back to "not yet known" so a fresh outdoor run retries after backoff.
         f.indoorState = 0;
         f.indoorSwitchAt = g_elapsed;
         f.indoorNextTryAt = g_elapsed + kIndoorRefuseRetryS;
@@ -12546,13 +12736,15 @@ void indoorOnRestoreResult(Fighter& f, const AmmoJobResult& r) {
         ++g_indoorRestoreRefused;
         if (indoorLogDue())
             logf(KEROSENE_LOG_WARNING,
-                 "indoor: faction %d %s fighter refused switch out: could not give launcher %08X back (%d rounds); "
-                 "still stowed with the ordinary gun; evidence %s",
-                 f.faction, indoorRoleName(f.launcherStowRole), unsigned(f.launcherStowHash),
-                 int(f.launcherStowRounds), indoorEvidenceName(f.indoorEvidence));
+                 "indoor: faction %d %s fighter's switch-out refused: launcher %08X could not be given back; "
+                 "still owed, launcher role not failed, retry in %.0f s",
+                 f.faction, indoorRoleName(r.stowRole), unsigned(r.launcherHash), kIndoorRefuseRetryS);
     }
 }
-// Result: the anti-air arm job found the freshly picked gunner indoors and gave no launcher.
+
+// Result: the anti-air arm job found a picked gunner indoors (one worker-fiber read). No launcher is given, no
+// arm failure is recorded, his pick is given back, and he is owed the anti-air launcher (normal budget) once
+// outdoors; he keeps the ordinary gun he already had.
 void indoorOnAaArmRefused(Fighter& f, const AmmoJobResult& r) {
     releaseAaGunnerClean(f, true);
     f.launcherArmTried = true;
@@ -12563,44 +12755,50 @@ void indoorOnAaArmRefused(Fighter& f, const AmmoJobResult& r) {
     f.launcherSavedRounds = -1;
     f.launcherStowed = true;
     f.launcherStowPending = false;
+    f.launcherStowSeq = 0;
     f.launcherStowRole = INDOOR_ROLE_AA;
     f.launcherStowHash = r.launcherHash ? r.launcherHash : kAaLaunchers[0];
     f.launcherStowRounds = r.stowRounds;
     f.indoorState = 1;
     f.indoorSwitchAt = g_elapsed;
+    f.indoorNextTryAt = 0.0;
     f.indoorReads = 0;
     f.indoorPendingWant = 0;
     f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
     ++g_indoorSpawnOwed;
     if (indoorLogDue())
         logf(KEROSENE_LOG_INFO,
-             "indoor: faction %d anti-air gunner picked indoors: launcher %08X withheld (%d rounds owed), crew "
-             "slot released without an arm failure; evidence %s",
-             f.faction, unsigned(f.launcherStowHash), int(f.launcherStowRounds), indoorEvidenceName(f.indoorEvidence));
+             "indoor: faction %d anti-air gunner armed indoors; launcher %08X withheld (owed %d rounds), pick "
+             "returned, ordinary gun %08X kept",
+             f.faction, unsigned(f.launcherStowHash), int(f.launcherStowRounds), unsigned(f.gunHash));
 }
-// Per-tick stepped pass (bounded: kIndoorReadsPerTick host reads): read the indoor state of launcher holders and
-// owed fighters that are due, one host read per fighter per kIndoorReadEveryS.
+
+// Per-tick pass (UI fiber, before pumpArmQueue): read launcher holders / owed ones about every 0.75 s each,
+// at most kIndoorReadsPerTick reads per tick. Only carriers are touched: no per-frame scan, no fighter without
+// a launcher or an owed one is read here. An older host without ped_indoors (or ped_remove_weapon_wait) keeps
+// today's behaviour and logs one line per war.
 void indoorLauncherPass() {
     if (!g_api || !g_warActive) return;
     if (!hasIndoorRead()) {
         if (!g_indoorOlderHostLogged) {
             g_indoorOlderHostLogged = 1;
             logf(KEROSENE_LOG_INFO,
-                 "indoor: host has no ped_indoors / ped_remove_weapon_wait; launcher holders keep today's behaviour "
-                 "(no indoor switching)");
+                 "indoor: host has no ped_indoors / ped_remove_weapon_wait; launcher holders keep today's "
+                 "behaviour (no indoor switching)");
         }
         return;
     }
     int budget = kIndoorReadsPerTick;
     for (Fighter& f : g_fighters) {
-        if (budget <= 0) break;
+        if (f.launcherStowPending && indoorswitch::overdue(g_elapsed, f.indoorPendingAt, kIndoorPendingTimeoutS))
+            indoorExpirePending(f, "timeout");
         if (!f.alive || f.despawned || f.animal || f.inVehicle || f.dropping) continue;
         if (!launcherCarrierNow(f) || isAircrewPed(f.h)) continue;
         if (g_elapsed < f.indoorNextReadAt) continue;
+        if (budget <= 0) break;
         --budget;
         KeroPedIndoorsV1 r{};
         if (!indoorReadHost(f.h, &r)) {
-            // failed call reads as unknown, never as outdoors
             f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
             ++g_indoorUnknown;
             f.indoorReads = 0;
@@ -12709,7 +12907,7 @@ void updateAntiAir() {
             Fighter* f = fighterForHandle(crew.gunners[k]);
             if (!f || !f->alive || f->despawned || f->recruit || f->truceCop || f->wantedCop || f->holdout ||
                 !f->aaRole || (f->launcherArmTried && f->launcherHash == 0) || f->launcherStowed ||
-                f->launcherStowPending || f->indoorState == 1) {
+                f->launcherStowPending) {
                 if (f) {
                     f->aaRole = false;
                     f->launcherInHand = false;
@@ -12824,7 +13022,7 @@ void updateAntiAir() {
                 if (f.launcherEquipTotal >= kLauncherEquipTotalMax) continue;  // 0.5.13-dev: out of re-equip budget for good
                 // 0.5.13-dev indoor launcher stow: never pick or keep a gunner for a launcher who is indoors or
                 // owed one (he is served by the indoor restore first); no pick count is spent on him.
-                if (f.launcherStowed || f.launcherStowPending || f.indoorState == 1) continue;
+                if (f.launcherStowed || f.launcherStowPending || indoorPickBlocked(f)) continue;
                 const float d = dist3(f.pos, air->pos);
                 if (d < best) {
                     best = d;
@@ -13547,6 +13745,7 @@ void startWar() {
     g_indoorReads = g_indoorUnknown = g_indoorStowed = g_indoorRestored = 0;
     g_indoorStowRefused = g_indoorRestoreRefused = g_indoorPickSkipped = g_indoorSpawnOwed = 0;
     g_indoorLogSuppressed = g_indoorOlderHostLogged = 0;
+    g_indoorTimeouts = g_indoorSpareReused = 0;
     g_indoorLogAt = -1e9;
     g_launcherLost = g_launcherRecovered = g_launcherRoundsFired = g_launcherEquipSpent = 0;
     g_resupplyQueued = g_resupplyFailed = g_resupplyDied = 0;
@@ -14189,9 +14388,10 @@ void stopWar(const char* reason) {
         indStowRefused > 0 || indRestoreRefused > 0 || indUnknown > 0)
         logf(KEROSENE_LOG_INFO,
              "indoor launchers: reads %d (unknown %d), switched in %d, switched out %d, withheld at spawn/arm %d, "
-             "refused in %d, refused out %d, AA picks skipped indoors %d, switch lines rate-limited away %d",
+             "refused in %d, refused out %d, AA picks skipped indoors %d, switch lines rate-limited away %d, "
+             "pending timed out %d, ordinary guns reused %d",
              indReads, indUnknown, indStowed, indRestored, indSpawnOwed, indStowRefused, indRestoreRefused,
-             indPickSkipped, indLogSuppressed);
+             indPickSkipped, indLogSuppressed, g_indoorTimeouts, g_indoorSpareReused);
     if (ammoEmpty > 0)
         logf(KEROSENE_LOG_INFO,
              "ammo: resupply outcomes: queued %d, succeeded %d, failed %d, died before refill %d", rQueued,
@@ -17324,11 +17524,13 @@ void backupOrderPass() {
                     f.indoorSwitchAt = g_elapsed;
                     f.indoorNextReadAt = g_elapsed + kIndoorReadEveryS;
                     ++g_indoorSpawnOwed;
+                    f.launcherSpareHash = 0;
+                    f.launcherSpareRounds = -1;
                     if (indoorLogDue())
                         logf(KEROSENE_LOG_INFO,
-                             "indoor: faction %d buster launcher %08X withheld (worker read indoors, evidence %s); "
-                             "ordinary gun kept, launcher owed outdoors",
-                             f.faction, unsigned(kBusterLauncherHash), "worker read");
+                             "indoor: faction %d buster launcher %08X withheld (worker ped_indoors read returned "
+                             "inside); ordinary gun kept, launcher owed outdoors",
+                             f.faction, unsigned(kBusterLauncherHash));
                     break;
                 }
             }
@@ -17346,7 +17548,7 @@ void backupOrderPass() {
     for (Fighter& f : g_fighters) {
         if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop) continue;
         if (f.allyAssist || !f.buster || f.busterArmed || !wantedAssistFaction(f.faction) || f.dropping) continue;
-        if (f.launcherStowed || f.launcherStowPending || f.indoorState == 1) continue;  // indoors: owed launcher waits
+        if (f.launcherStowed || f.launcherStowPending || indoorPickBlocked(f)) continue;  // indoors: owed launcher waits
         f.busterArmed = true;
         savePreLauncherRounds(f);  // 0.5.13 review M2: read the pre-launcher gun before the tracker is replaced
         g_busterArmQueued.push_back(f.h);
