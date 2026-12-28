@@ -1006,6 +1006,7 @@ constexpr double kTruceFixLineS = 1.0;        // at most one ceasefire correctio
 constexpr int kHuntArrivalMax = 64;           // arrival table size (same as kHuntAmbientMax)
 constexpr int kHuntArrivalPullPerTick = 2;    // hunters moved to new arrivals per reassignment call (order pacing)
 constexpr double kHuntArrivePassS = 0.2;      // reassignment runs at about 5 Hz and only while an arrival is open
+constexpr double kHuntArriveRetryS = 1.5;     // an arrival whose live check or order failed is tried again after this
 constexpr double kHuntReassignHoldS = 8.0;    // a hunter moved to an arrival is not moved again for this long
 double g_truceFixLogAt = -1e9, g_truceRefusedLogAtD = -1e9;
 int g_truceCleared = 0, g_truceClearRefused = 0, g_truceClearFailed = 0;
@@ -1025,7 +1026,7 @@ struct HuntArrival {
     double at;
     bool done;
     bool batch;  // arrived since the last arrival line (counts hunters on THIS batch only)
-    bool stale;  // live check failed (died, released or left): not served again until a completed scan notes him
+    double retryAt;  // a failed live check or order blocks him until then (kHuntArriveRetryS), never for the whole truce
 };
 HuntArrival g_huntArrival[kHuntArrivalMax];
 int g_huntArrivalCount = 0;
@@ -21373,16 +21374,13 @@ bool huntIsEnemyProc(const Fighter& o, const Fighter& f, bool ally) {
 bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
     if (!handleValid(h)) return false;
     for (int i = 0; i < g_huntArrivalCount; ++i)
-        if (sameHandle(g_huntArrival[i].h, h)) {
-            if (!g_huntArrival[i].done) g_huntArrival[i].stale = false;  // noted again by a completed scan: serve him again
-            return false;
-        }
+        if (sameHandle(g_huntArrival[i].h, h)) return false;
     if (g_huntArrivalCount < kHuntArrivalMax) {
         g_huntArrival[g_huntArrivalCount].h = h;
         g_huntArrival[g_huntArrivalCount].at = g_huntNow;
         g_huntArrival[g_huntArrivalCount].done = false;
         g_huntArrival[g_huntArrivalCount].batch = true;
-        g_huntArrival[g_huntArrivalCount].stale = false;
+        g_huntArrival[g_huntArrivalCount].retryAt = 0.0;
         ++g_huntArrivalCount;
     }
     ++g_huntArrivalsSeen;
@@ -21900,15 +21898,16 @@ void huntBuildWarClaims(HuntClaims& claims, int& limit) {
 // the per-target limit, so a new candidate got a hunter only when somebody's target died. Every arrival noted
 // since the truce began is now brought up to a fair share by moving hunters off crowded targets, at most
 // kHuntArrivalPullPerTick moves per call, one order each through manhuntOne (no burst), and the call itself runs
-// at about 5 Hz (kHuntArrivePassS) only while an un-done, non-stale arrival exists.
+// at about 5 Hz (kHuntArrivePassS) only while a tracked arrival may be served.
 //  * Share per arrival: trucearrivals::shareFor(gangHunters, huntableTargets) = clamp(ceil(hunters / targets),
 //    1, 4): 40 hunters on 15 targets -> 3, 6 hunters on 6 targets -> 1. policeTargets counts only huntable
 //    targets: living law fighters plus ambient entries inside the leash. The hungriest arrival (fewest living
 //    hunters, then oldest) is served first.
 //  * The arrival is validated BEFORE any donor is chosen: a Fighter by his polled state, an ambient handle with
 //    one ped_info read (the same check manhuntOne uses). A failed check (died, released, left, not law) or a
-//    position beyond the leash marks the entry stale, so it is not served again until a completed truce scan
-//    notes him again (huntNoteArrival); stale entries are classified at truce end (gone / outside the leash).
+//    position beyond the leash skips him for kHuntArriveRetryS, then he is checked again. Handles that are no
+//    longer in the stored lists cost no slot. Being hunted once (done) only times the first order: an arrival is
+//    served until it has its share.
 //  * Donor choice is the pure header rule (src\truce_arrivals.h, tested in tests\truce_arrivals_test.cpp):
 //    excluded fighters (manhuntExcluded: busy, pendingReissue, launcher, unarmed, wantsPlayer ...), idle-in-
 //    combat windows, fighters moved to an arrival within kHuntReassignHoldS (hold time against ping-pong), and
@@ -21979,19 +21978,21 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
     if (g_huntArrivalCount <= 0 || gangHunters <= 0 || policeTargets <= 0) return;
     bool open = false;
     for (int i = 0; i < g_huntArrivalCount && !open; ++i)
-        if (!g_huntArrival[i].done && !g_huntArrival[i].stale) open = true;
+        if (g_huntNow >= g_huntArrival[i].retryAt) open = true;
     if (!open || g_huntNow - g_huntArrivePassAt < kHuntArrivePassS) return;  // nothing open / about 5 Hz
     g_huntArrivePassAt = g_huntNow;
     const int share = shareFor(gangHunters, policeTargets);
     const float band = truceAreaRadius() + kHuntBandMargin;
-    int bad = 0;  // arrivals marked stale in this call (bounded, so a table of dead entries cannot stall a tick)
+    int bad = 0;  // arrivals that failed in this call (bounded, so a table of dead entries cannot stall a tick)
     for (int round = 0; round < kHuntArrivalPullPerTick;) {
         // hungriest open arrival by stored data: fewest living hunters, then oldest
         int want = -1, wantHave = 0;
         for (int i = 0; i < g_huntArrivalCount; ++i) {
-            if (g_huntArrival[i].done || g_huntArrival[i].stale) continue;
+            if (g_huntNow < g_huntArrival[i].retryAt) continue;
             const int have = claims.get(g_huntArrival[i].h);
             if (have >= share) continue;
+            KeroVec3 stored{};
+            if (!huntArrivalLivePos(g_huntArrival[i].h, stored)) continue;  // dead or gone: never ahead of a living one
             if (want < 0 || have < wantHave || (have == wantHave && g_huntArrival[i].at < g_huntArrival[want].at)) {
                 want = i;
                 wantHave = have;
@@ -21999,11 +22000,11 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
         }
         if (want < 0) return;  // every open arrival has its share
         // Validate the arrival BEFORE choosing or changing any donor (Fighter: polled state; ambient: one
-        // ped_info). A failed check or a position beyond the leash marks him stale until the next completed scan.
+        // ped_info). A failed check or a position beyond the leash skips him for kHuntArriveRetryS.
         KeroVec3 wpos{};
         const bool live = huntArrivalValidate(g_huntArrival[want].h, wpos);
         if (arrivalWentStale(true, live) || (live && !arrivalUsable(true, dist3(wpos, g_zoneCentre) <= band))) {
-            g_huntArrival[want].stale = true;
+            g_huntArrival[want].retryAt = g_huntNow + kHuntArriveRetryS;
             if (++bad >= 4) return;
             continue;
         }
@@ -22072,14 +22073,14 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
         } else {
             // no order landed on this arrival. If nothing new was picked, put the old state back; if manhuntOne
             // failed the arrival's own validation it already reset or re-picked (real claims and counts). Either
-            // way the arrival is marked stale, nothing is counted for it, and the next hungriest one is tried.
+            // way the arrival waits kHuntArriveRetryS, nothing is counted for it, and the next hungriest one is tried.
             if (sameHandle(f.huntTarget, ah) || !handleValid(f.huntTarget)) {
                 f.huntTarget = oldLive ? oldTarget : KeroHandle{};
                 f.huntMode = 0;
                 f.huntNextAt = 0.0;
                 f.huntHoldUntil = 0.0;
             }
-            g_huntArrival[want].stale = true;
+            g_huntArrival[want].retryAt = g_huntNow + kHuntArriveRetryS;
             if (++bad >= 4) return;
         }
     }

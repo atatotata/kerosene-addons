@@ -69,7 +69,7 @@ inline bool betterDonor(const DonorKey& a, const DonorKey& b) {
 
 // An arrival is only worth serving when its live check passed and it is inside the leash.
 inline bool arrivalUsable(bool live, bool insideLeash) { return live && insideLeash; }
-// An arrival whose live check failed is marked unavailable until the next completed scan notes him again.
+// An arrival whose live check failed is skipped for a short retry delay.
 inline bool arrivalWentStale(bool validated, bool live) { return validated && !live; }
 // Count the pull only when the order really landed on this arrival (mode 2 move or mode 1 fight, same target).
 inline bool arrivalOrderLanded(int mode, bool sameTarget) { return sameTarget && (mode == 1 || mode == 2); }
