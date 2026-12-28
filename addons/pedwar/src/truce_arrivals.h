@@ -157,10 +157,17 @@ inline int arrivalSlotFor(const ArrivalSlot* slots, int cap, bool* reused) {
     return best;
 }
 inline bool arrivalReusable(bool done, bool topped, bool handleGone) { return handleGone || (done && topped); }
-enum Evicted { EV_NONE = 0, EV_DONE = 1, EV_NEVER = 2 };
-// What a replaced entry counts as at the end: one that already got its first order stays counted as timed; one
-// that never got an order is a candidate that never got a hunt order (still waiting when its slot went).
-inline int arrivalEvicted(bool done) { return done ? EV_DONE : EV_NEVER; }
+enum Evicted { EV_NONE = 0, EV_DONE = 1, EV_GONE = 2, EV_OUT_LEASH = 3, EV_NEVER = 4 };
+// What a replaced entry counts as: one that already got its first order stays counted as timed (nothing more to
+// count). One that never got an order counts the way huntArrivalFinalize counts an untimed entry at truce end:
+// ped gone -> gone; ped alive outside the truce band -> outside the leash; otherwise never served (still waiting
+// when its slot went).
+inline int arrivalEvicted(bool done, bool live, bool insideLeash) {
+    if (done) return EV_DONE;
+    if (!live) return EV_GONE;
+    if (!insideLeash) return EV_OUT_LEASH;
+    return EV_NEVER;
+}
 constexpr int kArrivalRetiredMax = 64;
 inline int arrivalRetireNext(int next) { return (next + 1) % kArrivalRetiredMax; }
 

@@ -2297,6 +2297,7 @@ bool truceManhuntHand(Fighter& f);
 // log the arrival batch (rate-limited) after the hunters had a moment to be assigned.
 bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone);
 bool huntArrivalLivePos(const KeroHandle& h, KeroVec3& pos);  // stored lookup only (no ped_info); see arrivals
+bool huntArrivalValidate(const KeroHandle& h, KeroVec3& pos);  // one ped_info for an ambient handle
 bool huntGangSide(const Fighter& o);  // 0.5.13-dev review: defined with the claim helpers before manhuntPass
 bool huntLawSide(const Fighter& o);   // 0.5.13-dev review 3: used by huntSwitchToNearPolice before its definition
 void huntArrivalFinalize();           // 0.5.13-dev arrivals, review: end-of-truce classification (truceCeasefireEnd)
@@ -7420,13 +7421,50 @@ void noteSpawnLimit() {
 // with waves off a side whose models were paused at war start still gets its fighters once the pause ends, and a
 // side whose models never recover is reported short instead of staying silently empty. The worker owns every
 // change to the pending counts; the UI only reads them and posts the retry job.
-constexpr int kDeployRetryMax = 48;
+// 0.5.13-dev reinforcements review 4/6/7: the retry is bounded by REAL posted attempts (kDeployRetryAttempts) and
+// by war time (kDeployRetryHorizonS); it is posted only when some pending side can spawn right now and no retry
+// job for this war is queued/running (g_deployRetryJobEpoch). While a retry job carries peds, g_deployRetryCarried
+// holds how many: the worker publishes it BEFORE it takes them out of g_deployRetryPending and clears it only AFTER
+// it puts the remainder back, so the Last-standing waiting clock never sees a gap.
+constexpr int kDeployRetryMax = spawnbackoff::kDeployRetryAttempts;
 constexpr double kDeployRetryGapS = 5.0;
 std::atomic<int> g_deployRetryPending[kMaxFactions];  // peds still to deploy per faction
 std::atomic<int> g_deployRetryAnimals{0};
-std::atomic<double> g_deployRetryAt{0.0};  // g_elapsed of the next retry post
-std::atomic<double> g_sidePausedBlockedAt[kMaxFactions];  // g_elapsed of the last paused spawn answer per faction
-int g_deployRetryTriesLeft = 0;            // UI fiber only
+std::atomic<int> g_deployRetryCarried[kMaxFactions];  // peds a running retry job holds per faction
+std::atomic<int> g_deployRetryCarriedAnimals{0};
+std::atomic<double> g_deployRetryAt{0.0};  // g_elapsed of the next retry check
+std::atomic<unsigned> g_deployRetryJobEpoch{0};  // epoch of the retry job queued/running (0 = none)
+std::atomic<double> g_sidePausedBlockedAt[kMaxFactions];  // kept for the startWar/stopWar reset; not read any more
+int g_deployRetryTriesLeft = 0;            // UI fiber only; real posted attempts left this war
+// Worker: take up to `want` pending peds of faction i. The carried count is published before the pending count
+// drops so a UI tick in between still sees the side as waiting.
+int deployTakePending(int i, int want) {
+    if (i < 0 || i >= kMaxFactions) return 0;
+    int have = g_deployRetryPending[i].load();
+    int take = std::min(have, std::max(0, want));
+    while (take > 0) {
+        g_deployRetryCarried[i].store(take);
+        if (g_deployRetryPending[i].compare_exchange_weak(have, have - take)) return take;
+        take = std::min(have, std::max(0, want));
+    }
+    g_deployRetryCarried[i].store(0);
+    return 0;
+}
+int deployTakeAnimals(int want) {
+    int have = g_deployRetryAnimals.load();
+    int take = std::min(have, std::max(0, want));
+    while (take > 0) {
+        g_deployRetryCarriedAnimals.store(take);
+        if (g_deployRetryAnimals.compare_exchange_weak(have, have - take)) return take;
+        take = std::min(have, std::max(0, want));
+    }
+    g_deployRetryCarriedAnimals.store(0);
+    return 0;
+}
+void clearDeployRetryJob(unsigned epoch) {
+    unsigned e = epoch;
+    g_deployRetryJobEpoch.compare_exchange_strong(e, 0u);  // only the job of this epoch clears its own marker
+}
 int g_deployRetryPendingTotal() {
     int n = g_deployRetryAnimals.load();
     for (int i = 0; i < kMaxFactions; ++i) n += g_deployRetryPending[i].load();
@@ -7472,7 +7510,15 @@ struct StartCtx {
     bool pausedAnimals = false;
     bool deferredAnimals = false;
     bool fromPending = false;  // retry job: plans[i].count / animals are taken from the pending counts on start
-    bool notifyPaused = false;  // counts toward the once-per-war "gang cannot spawn" note (initial deployment only)
+    bool isRetry = false;      // set by the worker for a retry job: what it took and did not make goes back to pending
+    bool notifyPaused = false;  // counts toward the once-per-war "gang cannot spawn" note (real probe failures only)
+    // Retry job inputs snapshotted on the UI fiber when it was posted (0.5.13-dev reinforcements review 4/5):
+    int allowance = 0;                  // peds this retry may take: min(Max alive room, spawnRoom) at post time
+    int aliveSnap[kMaxFactions] = {};   // alive per faction at post time: the allowance is split fewest-alive first
+    int pendingSnap[kMaxFactions] = {}; // pending per faction at post time
+    int animalsPendingSnap = 0;
+    int carried[kMaxFactions] = {};     // peds this retry job took and holds per faction
+    int carriedAnimals = 0;
     int reserve = 0;
     // 0.5.13 review M1: peds this job still has to spawn (counted as in flight in the room maths)
     KeroVec3 centre;
@@ -7544,20 +7590,39 @@ void startJob(void* user) {
     const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
     const double jobStartAt = steadyNowSeconds();
     if (ctx->fromPending) {
+        // 0.5.13-dev reinforcements review 3: a stale retry job (the war stopped or restarted since it was posted)
+        // must touch nothing: the pending counts belong to the new war. Check that before taking anything.
+        ctx->fromPending = false;
+        ctx->isRetry = true;
+        if (!spawnbackoff::retryMayTakePending(stale())) {
+            clearDeployRetryJob(epoch);
+            delete ctx;
+            return;
+        }
         // 0.5.13-dev reinforcements fix: the retry job takes the pending peds and reserves their slots itself, so
         // the reserve always matches exactly what this job will try to spawn (a wave that covered some of them
-        // meanwhile already took them out of the pending counts).
-        ctx->fromPending = false;
-        ctx->animals = g_deployRetryAnimals.exchange(0);
+        // meanwhile already took them out of the pending counts). Review 4: the worker splits the allowance the
+        // UI computed (min of Max alive room and spawnRoom) fewest-alive side first and takes at most that per
+        // side; the rest stays pending. carried[] is published before pending drops (see deployTakePending).
+        int take[kMaxFactions] = {};
+        int takeAnimals = 0;
+        spawnbackoff::retryTakeFor(ctx->planCount, ctx->aliveSnap, ctx->pendingSnap, ctx->animalsPendingSnap,
+                                   ctx->allowance, take, &takeAnimals);
         for (int i = 0; i < ctx->planCount && i < kMaxFactions; ++i) {
-            ctx->plans[i].count = g_deployRetryPending[i].exchange(0);
+            ctx->plans[i].count = deployTakePending(i, take[i]);
+            ctx->carried[i] = ctx->plans[i].count;
             ctx->k[i] = 0;
             ctx->anchorStep[i] = 0;
             ctx->noSafeRun[i] = 0;
         }
+        ctx->animals = deployTakeAnimals(takeAnimals);
+        ctx->carriedAnimals = ctx->animals;
         ctx->reserve = ctx->animals;
         for (int i = 0; i < ctx->planCount && i < kMaxFactions; ++i) ctx->reserve += ctx->plans[i].count;
-        if (stale() || ctx->reserve <= 0) {
+        if (ctx->reserve <= 0) {
+            for (int i = 0; i < kMaxFactions; ++i) g_deployRetryCarried[i].store(0);
+            g_deployRetryCarriedAnimals.store(0);
+            clearDeployRetryJob(epoch);
             delete ctx;
             return;
         }
@@ -7601,7 +7666,6 @@ void startJob(void* user) {
                 // retry. Not a no-safe answer and not a failure: g_spawnNoSafe / g_spawnFailed stay untouched.
                 ++inBatch;  // counts as batch work so the loop cannot spin on it
                 ctx->noSafeRun[fi] = 0;
-                if (probeFailed) g_sidePausedBlockedAt[fi].store(g_elapsed);
                 // Only a real probe failure counts toward the once-per-war "gang cannot spawn" note; a retry that
                 // merely finds the models still paused inside their window does not.
                 if (probeFailed && ctx->notifyPaused) noteGangPaused(fi, p.label, epoch);
@@ -7720,6 +7784,37 @@ void startJob(void* user) {
     for (int i = 0; i < ctx->planCount && i < kMaxFactions; ++i)
         if (ctx->pausedBy[i] || ctx->deferredBy[i]) anyDeferred = true;
     auto endDeployment = [&]() {
+        if (ctx->isRetry) {
+            // 0.5.13-dev reinforcements review 4: a retry job returns whatever it took and did not make (paused
+            // again, probe budget, KEROSENE_LIMIT, failed re-post) to the pending counts, so nothing taken is ever
+            // silently discarded. Stale: the war is gone or restarted and stopWar/startWar own the counts now.
+            if (staleNow) {
+                for (int i = 0; i < kMaxFactions; ++i) g_deployRetryCarried[i].store(0);
+                g_deployRetryCarriedAnimals.store(0);
+                clearDeployRetryJob(epoch);
+                return;
+            }
+            int readd = 0;
+            for (int i = 0; i < ctx->planCount && i < kMaxFactions; ++i) {
+                const int rem = ctx->plans[i].count - ctx->madeBy[i];
+                if (rem > 0) {
+                    g_deployRetryPending[i].fetch_add(rem);  // back to pending BEFORE carried clears (no gap)
+                    readd += rem;
+                }
+                g_deployRetryCarried[i].store(0);
+            }
+            const int remAnimals = ctx->animals - ctx->animalsMade;
+            if (remAnimals > 0) {
+                g_deployRetryAnimals.fetch_add(remAnimals);
+                readd += remAnimals;
+            }
+            g_deployRetryCarriedAnimals.store(0);
+            if (readd > 0)
+                logf(KEROSENE_LOG_INFO, "spawn: deployment retry left %d ped(s) pending (%d made)", readd, ctx->made);
+            g_deployRetryAt.store(g_elapsed + kDeployRetryGapS);
+            clearDeployRetryJob(epoch);
+            return;
+        }
         // 0.5.13-dev reinforcements fix: peds missing only because spawn models are paused (or the job probe
         // budget ran out) are retried later instead of failing the war start; with no retry possible the old
         // failure path stays.
@@ -7735,14 +7830,14 @@ void startJob(void* user) {
     if (staleNow || stopped || !more) {
         releaseWaveReserve(epoch, ctx->reserve);  // peds this job will never spawn
         ctx->reserve = 0;
-        if (!staleNow && !stopped) endDeployment();
+        if (!staleNow && (!stopped || ctx->isRetry)) endDeployment();
         delete ctx;
         return;
     }
     if (g_api->post_job(g_api->context, "Ped War: deploy", startJob, ctx) != KEROSENE_OK) {
         releaseWaveReserve(epoch, ctx->reserve);
         ctx->reserve = 0;
-        if (!staleNow && !stopped) endDeployment();
+        if (!staleNow && (!stopped || ctx->isRetry)) endDeployment();
         delete ctx;
     }
 }
@@ -7753,38 +7848,91 @@ void startJob(void* user) {
 void deployRetryPass() {
     if (!g_warActive || !g_api) return;
     if (g_elapsed < g_deployRetryAt.load()) return;
-    if (g_deployRetryPendingTotal() <= 0) return;
-    if (g_deployRetryTriesLeft <= 0) {
+    const int pending = g_deployRetryPendingTotal();
+    if (pending <= 0) return;
+    const unsigned epoch = g_warEpoch.load();
+    // 0.5.13-dev reinforcements review 7: one retry at a time. While the job of this war is queued/running the UI
+    // does nothing; the job sets the next check time when it finishes.
+    const bool jobActive = g_deployRetryJobEpoch.load() == epoch;
+    if (jobActive) return;
+    if (spawnbackoff::retryExhausted(g_deployRetryTriesLeft, g_elapsed)) {
         g_deployRetryAnimals.store(0);
-        for (int i = 0; i < kMaxFactions; ++i) g_deployRetryPending[i].store(0);
+        for (int i = 0; i < kMaxFactions; ++i) {
+            g_deployRetryPending[i].store(0);
+            g_deployRetryCarried[i].store(0);
+        }
+        g_deployRetryCarriedAnimals.store(0);
         logLine(KEROSENE_LOG_WARNING,
-                "spawn: deployment retry tries used up with peds still missing; giving up on them");
+                "spawn: deployment retry attempts used up with peds still missing; giving up on them");
         if (g_fighters.empty()) {
             g_spawnFailedPaused = true;
             g_spawnFailed = true;
         }
         return;
     }
+    // 0.5.13-dev reinforcements review 7: post only when at least one pending side can spawn right now. While
+    // every pending side is blocked inside its pause, poll at kDeployRetryPollS without posting a job (no 12 s
+    // worker wait, no try used up, no log flood).
+    const double steady = steadyNowSeconds();
+    bool anyUnblocked = false;
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
+        if (g_deployRetryPending[i].load() <= 0) continue;
+        if (!planModelsBlocked(g_plans[i], steady, nullptr)) {
+            anyUnblocked = true;
+            break;
+        }
+    }
+    if (!anyUnblocked && g_deployRetryAnimals.load() > 0 && !planModelsBlocked(g_animalPlan, steady, nullptr))
+        anyUnblocked = true;
+    if (!spawnbackoff::retryShouldPost(pending > 0, jobActive, anyUnblocked, g_deployRetryTriesLeft, g_elapsed)) {
+        g_deployRetryAt.store(g_elapsed + spawnbackoff::kDeployRetryPollS);
+        return;
+    }
+    // 0.5.13-dev reinforcements review 4: the retry may only deploy what the live limits allow right now (Max alive
+    // room and free ped slots with the reserves kept); the remainder stays pending and uses no try.
+    const int roomWave = g_effectiveMaxAlive - aliveWithin(1.5f);
+    const int roomTotal = spawnRoom(g_effectiveCap);
+    const int allowance = spawnbackoff::retryRoom(roomWave, roomTotal);
+    if (allowance <= 0) {
+        g_deployRetryAt.store(g_elapsed + spawnbackoff::kDeployRetryPollS);
+        if (g_slotLogTimer <= g_elapsed - 30.0) {
+            g_slotLogTimer = g_elapsed;
+            logf(KEROSENE_LOG_INFO, "spawn: deployment retry waiting for room (alive room %d, slots %d, %d pending)",
+                 roomWave, roomTotal, pending);
+        }
+        return;
+    }
+    // 0.5.13-dev reinforcements review 5: the retry deploys where the fight is now, not where the war started.
+    // Same live centre and anchors as updateWaves (follow mode: the player's position, falling back to the zone).
+    KeroVec3 centre = g_zoneCentre;
+    if (g_zoneMode == 1 && g_api->player_pos(g_api->context, &centre) != KEROSENE_OK) centre = g_zoneCentre;
     StartCtx* ctx = new StartCtx;
-    ctx->epoch = g_warEpoch.load();
+    ctx->epoch = epoch;
     ctx->planCount = g_planCount;
     for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) ctx->plans[i] = g_plans[i];
     ctx->animalPlan = g_animalPlan;
-    ctx->centre = g_spawnCentre;
-    for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = g_anchor[i];
+    ctx->centre = centre;
+    for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = factionAnchor(i, centre);
     for (int i = 0; i < kMaxFactions; ++i)
-        for (int s = 0; s < kAnchorSteps; ++s) ctx->altAnchors[i][s] = factionAnchorAt(i, ctx->centre, s);
+        for (int s = 0; s < kAnchorSteps; ++s) ctx->altAnchors[i][s] = factionAnchorAt(i, centre, s);
     for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorDist[s] = anchorDistanceForStep(s);
     for (int i = 0; i < kMaxFactions; ++i) ctx->sides[i] = spawnSideFor(i);
     ctx->minRadius = g_spawnMin;
     ctx->maxRadius = g_spawnMax;
     ctx->fromPending = true;
     ctx->notifyPaused = true;
+    ctx->allowance = allowance;
+    ctx->animalsPendingSnap = g_deployRetryAnimals.load();
+    for (int i = 0; i < kMaxFactions; ++i) {
+        ctx->aliveSnap[i] = i < g_planCount ? factionAlive(i) : 0;
+        ctx->pendingSnap[i] = g_deployRetryPending[i].load();
+    }
     if (g_api->post_job(g_api->context, "Ped War: deploy retry", startJob, ctx) != KEROSENE_OK) {
         delete ctx;
         g_deployRetryAt.store(g_elapsed + kDeployRetryGapS);
         return;
     }
+    g_deployRetryJobEpoch.store(epoch);  // the worker clears it for this epoch when the retry job ends
     --g_deployRetryTriesLeft;
     g_deployRetryAt.store(g_elapsed + kDeployRetryGapS);
 }
@@ -7807,6 +7955,9 @@ struct WaveCtx {
     int noSafeRun = 0;  // consecutive KEROSENE_NOT_FOUND answers in this job (reset on success)
     int made = 0;  // peds this job has spawned (for the relocate lost-count log)
     bool relocate = false;  // posted by relocatePass after reclaiming fighters
+    // 0.5.13-dev reinforcements review 1: the job re-posts itself in chunks of kSpawnBatch with this same context,
+    // so the wave tally lives here and the wave is counted once, when it finishes (pure rules: spawn_backoff.h).
+    spawnbackoff::WaveTally tally;
 };
 
 void waveJob(void* user) {
@@ -7839,15 +7990,14 @@ void waveJob(void* user) {
         if (rc == kRcModelPaused) {
             // 0.5.13-dev reinforcements fix: this faction's models are paused/excluded (or the wave spent its
             // probe budget). Stop the wave: no anchor cooldown (the place was never blamed), the peds not
-            // spawned leave the reserve below, and the wave is not counted as sent. A real probe failure in a
-            // reinforcement wave counts toward the once-per-war "gang cannot spawn" note.
+            // spawned leave the reserve below, and the wave is counted when it finishes like any other (sent if it
+            // spawned somebody, empty in the tally if not). A real probe failure in a reinforcement wave counts
+            // toward the once-per-war "gang cannot spawn" note.
             ctx->noSafeRun = 0;
             stopped = true;
             stoppedByPaused = true;
-            if (probeFailed && ctx->faction >= 0 && ctx->faction < kMaxFactions) {
-                g_sidePausedBlockedAt[ctx->faction].store(g_elapsed);
-                if (!ctx->relocate) noteGangPaused(ctx->faction, ctx->plan.label, epoch);
-            }
+            if (probeFailed && ctx->faction >= 0 && ctx->faction < kMaxFactions && !ctx->relocate)
+                noteGangPaused(ctx->faction, ctx->plan.label, epoch);
             break;
         }
         if (rc == KEROSENE_NOT_FOUND) {
@@ -7915,24 +8065,30 @@ void waveJob(void* user) {
         logf(KEROSENE_LOG_INFO,
              "spawn: faction %d wave ended early: spawn models paused, %d of %d ped(s) spawned, anchor not cooled",
              ctx->faction, ctx->made, ctx->count);
-    // 0.5.13-dev reinforcements fix: a wave counts as sent only once it really spawned somebody, and only then
-    // covers pending deployment peds; a wave cancelled by a war stop/restart or one that made nobody is not a
-    // sent wave (updateWaves no longer counts a posted job).
+    // 0.5.13-dev reinforcements review 1: cover pending deployment peds only with the peds THIS chunk made (a
+    // re-posted job runs 3 + 3 + 2 for an 8-ped wave; the old code covered the cumulative 3, 6, 8). Nothing is
+    // covered for a stale chunk or a relocation job.
     if (!stale && !ctx->relocate) {
-        if (ctx->made > 0) {
-            ++g_wavesSent;
-            noteDeployPendingCovered(ctx->faction, ctx->made);
-        } else {
-            ++g_waveEmpty;
-        }
+        spawnbackoff::waveAddChunk(ctx->tally, inBatch);
+        noteDeployPendingCovered(ctx->faction, inBatch);
     }
+    // The wave is counted exactly once, when it finishes: every exit below calls countFinishedWave (the last chunk,
+    // a stop, or a failed re-post). A stale wave counts as neither sent nor empty (pure rule: waveFinish).
+    auto countFinishedWave = [&]() {
+        if (ctx->relocate || ctx->tally.finished) return;
+        spawnbackoff::waveFinish(ctx->tally, ctx->made, stale, true);
+        if (ctx->tally.sent) ++g_wavesSent;
+        else if (ctx->tally.empty) ++g_waveEmpty;
+    };
     if (stopped || stale || ctx->done >= ctx->count) {
+        countFinishedWave();
         releaseWaveReserve(epoch, ctx->reserve);
         ctx->reserve = 0;
         delete ctx;
         return;
     }
     if (g_api->post_job(g_api->context, "Ped War: reinforcements", waveJob, ctx) != KEROSENE_OK) {
+        countFinishedWave();  // failed re-post: the wave still finishes and is counted here
         releaseWaveReserve(epoch, ctx->reserve);
         ctx->reserve = 0;
         delete ctx;
@@ -8472,6 +8628,30 @@ void noteCrewModelFallback(int faction, int32_t rcExplicit, int32_t rcCategory) 
              faction, int(rcExplicit));
 }
 
+// Worker: record what a *_crew_model call says about the CREW model from the call's return value (0.5.13-dev
+// reinforcements review 2). The call returns the number of crew made (>= 0), not a status: 0..2 collide with
+// KEROSENE_OK/ERROR/BAD_ARG, and the vehicle handle is what separates them. Valid vehicle + some crew asked + zero
+// made = the crew model failed (a timeout is the usual cause), so it is paused. Valid vehicle + at least one made
+// = the model works and its streak clears; a short crew (made < asked) is treated the same as a full one for the
+// streak, the missing seats remain the caller's shortfall exactly as before. No vehicle = the return is an error
+// code about the vehicle and says nothing about the crew model (the vehicle's own memo and fallback handle it).
+// The callers' behaviour with the vehicle and the returned code is unchanged; the pure rule is crewOutcome.
+void noteCrewModelOutcome(const char* crewName, int32_t rc, int crewRequested, int pedsCap, const KeroHandle* outVeh) {
+    if (!crewName) return;
+    const bool vehicleValid = outVeh && handleValid(*outVeh);
+    switch (spawnbackoff::crewOutcome(rc, vehicleValid, crewRequested, pedsCap)) {
+        case spawnbackoff::CO_FAILED:
+            noteModelFailure(crewName, rc, false, steadyNowSeconds());
+            break;
+        case spawnbackoff::CO_SHORT:
+        case spawnbackoff::CO_FULL:
+            noteModelSuccess(crewName);
+            break;
+        default:
+            break;
+    }
+}
+
 // Worker: spawn a car with crew - the explicit crew model when the owning faction's per-war plan is Female only
 // or Male only (0.5.12), else the category call; one category retry when the explicit crew model could not be
 // used (see crewModelFailureRetryable). Same arguments and return code as spawn_vehicle_crew.
@@ -8483,7 +8663,7 @@ int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at,
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t rc = g_api->spawn_vehicle_crew_model(g_api->context, model, at, heading, crew, crewModel,
                                                             outVeh, outPeds, int32_t(pedsCap));
-        if (rc == KEROSENE_OK) noteModelSuccess(crewName);
+        noteCrewModelOutcome(crewName, rc, crew, int(pedsCap), outVeh);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
         // 0.5.13-dev reinforcements fix: a failed crew model is paused in the shared memo (never marked invalid:
         // BAD_ARG can also mean the vehicle key was unknown), so later car waves skip it for a while instead of
@@ -8507,7 +8687,7 @@ int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at,
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t rc = g_api->spawn_air_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh,
                                                         outPeds, int32_t(pedsCap));
-        if (rc == KEROSENE_OK) noteModelSuccess(crewName);
+        noteCrewModelOutcome(crewName, rc, crew, int(pedsCap), outVeh);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
         noteModelFailure(crewName, rc, false, steadyNowSeconds());  // pause, same memo as the ped pools
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
@@ -8528,7 +8708,7 @@ int32_t spawnGenderedBoatCrew(int faction, int type, uint64_t model, KeroVec3 at
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t rc = g_api->spawn_boat_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh,
                                                          outPeds, pedsCap);
-        if (rc == KEROSENE_OK) noteModelSuccess(crewName);
+        noteCrewModelOutcome(crewName, rc, crew, int(pedsCap), outVeh);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
         noteModelFailure(crewName, rc, false, steadyNowSeconds());  // pause, same memo as the ped pools
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
@@ -8723,6 +8903,9 @@ void carSpawnJob(void* user) {
         made = spawnGenderedCarCrew(ctx->faction, ctx->type, ctx->model, pos, heading, ctx->crew, &veh, peds,
                                     kCarCrewCap);
     }
+    // 0.5.13-dev reinforcements review 8: the vehicle that was spawned (the fallback when one was used) clears its
+    // failure streak in the shared memo, exactly as a ped model's success does.
+    if (made >= 0 && handleValid(veh)) noteModelSuccess(ctx->modelName);
     if (made < 0 || !handleValid(veh)) {
         if (made == KEROSENE_LIMIT) {
             if (!g_carLimitHit.exchange(true)) {
@@ -9408,6 +9591,8 @@ void airSpawnJob(void* user) {
         made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, kAirCrewWanted, &veh,
                                     peds, kAirCrewCap);
     }
+    // 0.5.13-dev reinforcements review 8: the aircraft that was spawned clears its failure streak in the memo.
+    if (made >= 0 && handleValid(veh)) noteModelSuccess(ctx->modelName);
     if (made < 0 || !handleValid(veh)) {
         logf(KEROSENE_LOG_WARNING, "air: spawn failed (%d)", int(made));
         if (handleValid(veh)) g_api->despawn(g_api->context, veh);
@@ -14615,8 +14800,11 @@ void startWar() {
         g_sidePausedSince[i] = -1.0;
         g_sidePausedBlockedAt[i].store(-1e9);
         g_deployRetryPending[i].store(0);
+        g_deployRetryCarried[i].store(0);
     }
     g_deployRetryAnimals.store(0);
+    g_deployRetryCarriedAnimals.store(0);
+    g_deployRetryJobEpoch.store(0);
     g_deployRetryTriesLeft = kDeployRetryMax;
     g_deployRetryAt.store(0.0);
     g_wantedClears = 0;
@@ -15757,9 +15945,12 @@ void stopWar(const char* reason) {
     // 0.5.13-dev reinforcements fix: no pending deployment retry survives the war (the retry job, if queued, is stale).
     for (int i = 0; i < kMaxFactions; ++i) {
         g_deployRetryPending[i].store(0);
+        g_deployRetryCarried[i].store(0);
         g_sidePausedSince[i] = -1.0;
     }
     g_deployRetryAnimals.store(0);
+    g_deployRetryCarriedAnimals.store(0);
+    g_deployRetryJobEpoch.store(0);  // a queued retry job of the old epoch can no longer block the new war's retries
     // 0.5.13 gear accuracy: drop the tier-4 gang boost state at war stop (the next war starts clean). g_escTier
     // is deliberately left alone here (it is not this lane's state; startWar sets it afresh).
     g_gangAccBoosted = 0;
@@ -17583,22 +17774,17 @@ void updateWaves(double dt) {
     // a posted job may be cancelled by a war stop or make nobody).
 }
 
-// UI tick: keeps g_sidePausedSince per plan faction. A plan faction with nobody alive is "waiting", not beaten,
-// while its models are paused now (or answered paused within kSidePauseGraceS: the pause clock is the worker's),
-// or its deployment retry for paused models is pending. updateStatusEnd lets it wait at most
-// spawnbackoff::kPausedSideWaitS (180 s); after that the war ends normally. Pure predicate: spawn_backoff.h.
-constexpr double kSidePauseGraceS = 20.0;
+// UI tick: keeps g_sidePausedSince per plan faction (0.5.13-dev reinforcements review 6). A plan faction with
+// nobody alive is "waiting", not beaten, only while it still has deployment peds pending or a retry job is
+// carrying them (it never got its deployment). A side that was deployed, fought and was wiped out is not waiting,
+// even if its model happens to be paused. The clock never resets while the pending peds pass to the retry job and
+// back (carried is published before pending drops), and it is bounded by spawnbackoff::kPausedSideWaitS. Pure
+// predicates: spawn_backoff.h.
 void updatePausedSideClock() {
-    const double steady = steadyNowSeconds();
     for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
         bool waiting = false;
-        if (factionAlive(i) == 0) {
-            bool pausedNow = false;
-            const bool blocked = planModelsBlocked(g_plans[i], steady, &pausedNow);
-            const bool recently = g_elapsed - g_sidePausedBlockedAt[i].load() < kSidePauseGraceS;
-            const bool pending = g_deployRetryPending[i].load() > 0;
-            waiting = (blocked && pausedNow) || recently || pending;
-        }
+        if (factionAlive(i) == 0)
+            waiting = spawnbackoff::sideWaitingDeploy(g_deployRetryPending[i].load(), g_deployRetryCarried[i].load());
         if (!waiting)
             g_sidePausedSince[i] = -1.0;
         else if (g_sidePausedSince[i] < 0.0)
@@ -17620,16 +17806,20 @@ void updateStatusEnd(double dt) {
         for (int i = 0; i < g_planCount && i < kMaxFactions; ++i)
             if (noSafeMask & (1u << unsigned(i))) sideNeverDeployed = true;
         if (g_animalCount > 0 && (noSafeMask & (1u << unsigned(kAnimalFaction)))) sideNeverDeployed = true;
-        // 0.5.13-dev reinforcements fix: a side that is only waiting for its paused spawn models (see
-        // updatePausedSideClock) is not called beaten yet; the wait is bounded by spawnbackoff::kPausedSideWaitS
-        // (180 s of g_elapsed), so the war cannot hang on a model that never recovers.
+        // 0.5.13-dev reinforcements review 6: a side is waiting only while it still has deployment peds pending
+        // or carried by a retry job (it never got its deployment); see updatePausedSideClock. The wait is bounded
+        // by spawnbackoff::kPausedSideWaitS, so the war cannot hang on a model that never recovers. No side alive
+        // but a side still waiting within the bound: not "no side left standing" yet.
         bool sideWaiting = false, sidePaused = false;
         for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
             if (g_sidePausedSince[i] < 0.0 || factionAlive(i) != 0) continue;
-            if (spawnbackoff::pausedSideWait(true, g_elapsed - g_sidePausedSince[i])) sideWaiting = true;
+            const bool waitingNow =
+                spawnbackoff::sideWaitingDeploy(g_deployRetryPending[i].load(), g_deployRetryCarried[i].load());
+            if (!waitingNow) continue;
+            if (!spawnbackoff::sideWaitElapsed(g_elapsed - g_sidePausedSince[i])) sideWaiting = true;
             else sidePaused = true;
         }
-        if (groups > 0 && sideWaiting) return;
+        if (sideWaiting) return;
         if (groups == 0)
             stopWar("War over: no side left standing.");
         else if (sidePaused)
@@ -21381,7 +21571,7 @@ void startAllyAssist(const char* how) {
         g_allyStageTotal = stageTotal;
         g_allyRetryStagesLeft = kAllyRetryStages;
         g_allyNoSafeSeen = false;
-    g_allyPausedNoted = false;
+        g_allyPausedNoted = false;
     }
     ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
@@ -21923,8 +22113,20 @@ bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
         // The handle leaving the table (the evicted entry, or this candidate when no slot is reusable) is
         // remembered in the retired ring, so the same ped is never counted as a new arrival a second time.
         const KeroHandle leaving = slot >= 0 ? g_huntArrival[slot].h : h;
-        if (slot >= 0 && trucearrivals::arrivalEvicted(g_huntArrival[slot].done) == trucearrivals::EV_NEVER)
-            ++g_huntArriveNever;
+        if (slot >= 0) {
+            // 0.5.13-dev reinforcements review 9: a replaced entry that never got an order counts the way
+            // huntArrivalFinalize counts an untimed entry at truce end (gone / outside the leash / never served),
+            // not automatically as never.
+            const bool wasDone = g_huntArrival[slot].done;
+            KeroVec3 oldPos{};
+            const float band = truceAreaRadius() + kHuntBandMargin;
+            const bool oldLive = huntArrivalValidate(g_huntArrival[slot].h, oldPos);
+            const int evicted =
+                trucearrivals::arrivalEvicted(wasDone, oldLive, oldLive && dist3(oldPos, g_zoneCentre) <= band);
+            if (evicted == trucearrivals::EV_GONE) ++g_huntArriveGone;
+            else if (evicted == trucearrivals::EV_OUT_LEASH) ++g_huntArriveOutLeash;
+            else if (evicted == trucearrivals::EV_NEVER) ++g_huntArriveNever;
+        }
         if (slot < 0) ++g_huntArriveNever;  // seen, never served, not tracked (table full of live unfinished arrivals)
         if (g_huntArrivalRetiredNext >= 0 && g_huntArrivalRetiredNext < trucearrivals::kArrivalRetiredMax) {
             g_huntArrivalRetired[g_huntArrivalRetiredNext] = leaving;

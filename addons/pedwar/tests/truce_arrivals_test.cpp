@@ -253,8 +253,13 @@ int main() {
         CHECK(arrivalReusable(false, false, true));   // ped gone: nothing more to serve
         CHECK(!arrivalReusable(true, false, false));  // finished one order, share not reached, alive: keep
         CHECK(!arrivalReusable(false, false, false)); // never served, alive: keep (could still be served)
-        CHECK(arrivalEvicted(true) == EV_DONE);       // already timed: nothing more to count
-        CHECK(arrivalEvicted(false) == EV_NEVER);     // never served: counts as never got an order
+        // A replaced entry is classified the way huntArrivalFinalize would count it (review 9), not always "never".
+        CHECK(arrivalEvicted(true, false, false) == EV_DONE);       // already timed: nothing more to count
+        CHECK(arrivalEvicted(true, true, true) == EV_DONE);
+        CHECK(arrivalEvicted(false, false, true) == EV_GONE);       // never ordered, ped gone: gone
+        CHECK(arrivalEvicted(false, false, false) == EV_GONE);
+        CHECK(arrivalEvicted(false, true, false) == EV_OUT_LEASH);  // never ordered, alive outside the band
+        CHECK(arrivalEvicted(false, true, true) == EV_NEVER);       // never ordered, alive inside: never served
         int next = 0;
         for (int i = 0; i < kArrivalRetiredMax; ++i) next = arrivalRetireNext(next);
         CHECK(next == 0);  // ring comes back to start after kArrivalRetiredMax writes

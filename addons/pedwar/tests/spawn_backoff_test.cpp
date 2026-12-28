@@ -106,6 +106,115 @@ int main() {
     CHECK(!pausedSideWait(true, 180.0));
     CHECK(!pausedSideWait(true, 500.0));
     CHECK(!pausedSideWait(false, 10.0));  // not waiting (no paused model): no grace at all
+    // Waiting rule (review 6): a side waits only while it still has deployment peds pending or carried by the retry
+    // job. A side that was deployed, fought and was wiped out is not waiting even with its model paused.
+    CHECK(sideWaitingDeploy(3, 0));
+    CHECK(sideWaitingDeploy(0, 3));   // the retry job holds them: still waiting, clock keeps running
+    CHECK(sideWaitingDeploy(2, 1));
+    CHECK(!sideWaitingDeploy(0, 0));  // wiped-out side with waves off: not waiting
+    CHECK(sideWaitElapsed(0.0) == false);
+    CHECK(!sideWaitElapsed(179.9));
+    CHECK(sideWaitElapsed(180.0));
+    CHECK(sideWaitElapsed(500.0));
+
+    // Wave finish accounting (review 1): an 8-ped wave in 3 + 3 + 2 chunks with 12 pending deployment peds.
+    {
+        WaveTally t;
+        int pending = 12;
+        const int chunks[3] = {3, 3, 2};
+        for (int c : chunks) {
+            CHECK(t.sent == 0 && t.empty == 0);  // a chunk never counts the wave
+            waveAddChunk(t, c);
+            pending = pending - c < 0 ? 0 : pending - c;  // cover with the chunk's own made, not the cumulative
+            CHECK(pending >= 0);
+        }
+        CHECK(t.covered == 8);   // the old code covered the cumulative 3 + 6 + 8 = 17
+        CHECK(pending == 4);     // 12 - 8, not 12 - 17 clamped to 0
+        waveFinish(t, 8, false, true);
+        CHECK(t.sent == 1 && t.empty == 0);
+        waveFinish(t, 8, false, true);  // counted once only
+        CHECK(t.sent == 1 && t.empty == 0);
+        waveAddChunk(t, 2);             // nothing more after finish
+        CHECK(t.covered == 8);
+    }
+    // Empty wave: made nobody, finished once -> empty, not sent.
+    {
+        WaveTally t;
+        waveAddChunk(t, 0);
+        waveFinish(t, 0, false, true);
+        CHECK(t.sent == 0 && t.empty == 1 && t.covered == 0);
+    }
+    // Stale wave (war stopped/restarted) counts as neither, and a relocation is not a reinforcement wave.
+    {
+        WaveTally t;
+        waveAddChunk(t, 3);
+        waveFinish(t, 3, true, true);
+        CHECK(t.sent == 0 && t.empty == 0 && t.covered == 3);
+        WaveTally r;
+        waveFinish(r, 0, false, false);
+        CHECK(r.sent == 0 && r.empty == 0);
+    }
+
+    // Crew outcome (review 2): the call returns crew made, 0..N, which collides with the error codes.
+    CHECK(crewOutcome(0, true, 2, 2) == CO_FAILED);       // valid vehicle, crew asked, none made: crew model failed
+    CHECK(crewOutcome(0, true, 4, 4) == CO_FAILED);
+    CHECK(crewOutcome(1, true, 2, 2) == CO_SHORT);        // 1 made is a count, not KEROSENE_ERROR
+    CHECK(crewOutcome(2, true, 2, 2) == CO_FULL);         // 2 made is a count, not KEROSENE_BAD_ARG
+    CHECK(crewOutcome(4, true, 2, 4) == CO_FULL);         // capped at the two seats asked for
+    CHECK(crewOutcome(1, true, 4, 2) == CO_SHORT);        // pedsCap 2: asked 2, one made
+    CHECK(crewOutcome(2, true, 4, 2) == CO_FULL);
+    CHECK(crewOutcome(0, false, 2, 2) == CO_NO_VEHICLE);  // no vehicle: an error code, says nothing of the crew model
+    CHECK(crewOutcome(1, false, 2, 2) == CO_NO_VEHICLE);
+    CHECK(crewOutcome(2, false, 2, 2) == CO_NO_VEHICLE);
+    CHECK(crewOutcome(0, true, 0, 2) == CO_NONE_ASKED);
+    CHECK(crewOutcome(0, true, 2, 0) == CO_NONE_ASKED);
+
+    // Retry allowance (review 4): min of Max alive room and spawnRoom, split fewest-alive first, animals last.
+    CHECK(retryRoom(10, 4) == 4);
+    CHECK(retryRoom(3, 40) == 3);
+    CHECK(retryRoom(0, 40) == 0);
+    CHECK(retryRoom(-5, 40) == 0);
+    CHECK(retryRoom(10, -1) == 0);
+    {
+        const int alive[2] = {10, 2};
+        const int pending[2] = {5, 4};
+        int take[2] = {-1, -1};
+        int animals = -1;
+        CHECK(retryTakeFor(2, alive, pending, 0, 3, take, &animals) == 3);  // side 1 has fewest alive: goes first
+        CHECK(take[0] == 0 && take[1] == 3 && animals == 0);
+        CHECK(retryTakeFor(2, alive, pending, 0, 8, take, &animals) == 8);  // side 1 takes 4 (all), side 0 takes 4 of 5
+        CHECK(take[0] == 4 && take[1] == 4);
+        CHECK(retryTakeFor(2, alive, pending, 2, 20, take, &animals) == 11);  // remainder stays pending; animals last
+        CHECK(take[0] == 5 && take[1] == 4 && animals == 2);
+        CHECK(retryTakeFor(2, alive, pending, 2, 9, take, &animals) == 9);  // 4 + 5 = 9: no allowance left for animals
+        CHECK(take[0] == 5 && take[1] == 4 && animals == 0);
+        CHECK(retryTakeFor(2, alive, pending, 2, 12, take, &animals) == 11);  // all peds plus both animals
+        CHECK(take[0] == 5 && take[1] == 4 && animals == 2);
+        CHECK(retryTakeFor(2, alive, pending, 2, 0, take, &animals) == 0);
+        CHECK(take[0] == 0 && take[1] == 0 && animals == 0);
+        const int tieAlive[2] = {1, 1};
+        const int tiePending[2] = {3, 3};
+        CHECK(retryTakeFor(2, tieAlive, tiePending, 0, 4, take, &animals) == 4);  // tie: lower index first
+        CHECK(take[0] == 3 && take[1] == 1);
+    }
+
+    // Retry posting (review 7): no job while all blocked, while one is queued/running, or once exhausted.
+    CHECK(kDeployRetryAttempts == 8);
+    CHECK(kDeployRetryHorizonS == 300.0);
+    CHECK(kDeployRetryPollS == 2.0);
+    CHECK(retryShouldPost(true, false, true, 8, 10.0));
+    CHECK(!retryShouldPost(true, false, false, 8, 10.0));  // every pending side still blocked: poll only
+    CHECK(!retryShouldPost(true, true, true, 8, 10.0));    // a retry job is already queued/running
+    CHECK(!retryShouldPost(false, false, true, 8, 10.0));  // nothing pending
+    CHECK(!retryShouldPost(true, false, true, 0, 10.0));   // attempts used up
+    CHECK(retryShouldPost(true, false, true, 1, 299.9));
+    CHECK(!retryShouldPost(true, false, true, 8, 300.0));  // horizon reached
+    CHECK(retryExhausted(0, 0.0));
+    CHECK(!retryExhausted(1, 299.9));
+    CHECK(retryExhausted(8, 300.0));
+    CHECK(retryMayTakePending(false));
+    CHECK(!retryMayTakePending(true));  // a stale retry touches nothing
+
     std::printf("spawn_backoff_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
