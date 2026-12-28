@@ -197,6 +197,68 @@ int main() {
         CHECK(!policeProtects(1, 55.1f));
         CHECK(!policeProtects(0, 10.f));  // mode 0: nothing to do with police, two-distance rule only
     }
+    // 0.5.13-dev reinforcements fix (review): the share test now comes before the free-fighter branch, so a free
+    // fighter is not donated to an arrival that already has its share (but is below share: still class 0).
+    {
+        DonorView freeF;  // no live target: class 0
+        freeF.mode = 0;
+        freeF.liveTarget = false;
+        CHECK(donorClass(freeF, 0, 2) == DC_FREE);
+        CHECK(donorClass(freeF, 1, 2) == DC_FREE);
+        CHECK(donorClass(freeF, 2, 2) == DC_NONE);  // at share: no donation, free or not
+        CHECK(donorClass(freeF, 3, 2) == DC_NONE);
+        DonorView mover;  // live target, moving, would be DC_MOVING at have 0
+        mover.mode = 2;
+        mover.liveTarget = true;
+        mover.src = 3;
+        mover.dist = 10.f;
+        mover.distToOwnTarget = 40.f;
+        CHECK(donorClass(mover, 0, 2) == DC_MOVING);
+        CHECK(donorClass(mover, 2, 2) == DC_NONE);
+        // Invalid/excluded and avoiding still win over everything.
+        DonorView ex = freeF;
+        ex.excluded = true;
+        CHECK(donorClass(ex, 0, 2) == DC_NONE);
+    }
+    // Arrival slot reuse (0.5.13-dev reinforcements fix): free slots first, then the oldest finished slot; never a
+    // live unfinished one; exact classification of what a replaced entry counts as.
+    {
+        ArrivalSlot s[4];
+        bool reused = true;
+        CHECK(arrivalSlotFor(s, 4, &reused) == 0);  // first free slot
+        CHECK(!reused);
+        s[0].used = true;
+        s[0].at = 10.0;
+        s[1].used = true;
+        s[1].at = 20.0;
+        s[2].used = true;
+        s[2].at = 30.0;
+        CHECK(arrivalSlotFor(s, 4, &reused) == 3);  // last free slot
+        s[3].used = true;
+        reused = true;
+        CHECK(arrivalSlotFor(s, 4, &reused) == -1);  // full of live unfinished arrivals: not tracked
+        CHECK(!reused);
+        s[1].reusable = true;  // finished at 20 s, finished at 30 s, finished at 10 s
+        s[2].reusable = true;
+        s[0].reusable = true;
+        s[3].reusable = false;  // still live and unfinished: never evicted
+        CHECK(arrivalSlotFor(s, 4, &reused) == 0);  // oldest finished slot (at 10)
+        CHECK(reused);
+        s[0].used = false;
+        CHECK(arrivalSlotFor(s, 4, &reused) == 0);  // a freed slot is taken before any eviction
+        CHECK(!reused);
+        CHECK(arrivalSlotFor(nullptr, 4, &reused) == -1);
+        CHECK(arrivalSlotFor(s, 0, &reused) == -1);
+        CHECK(arrivalReusable(true, true, false));    // first order given and share reached
+        CHECK(arrivalReusable(false, false, true));   // ped gone: nothing more to serve
+        CHECK(!arrivalReusable(true, false, false));  // finished one order, share not reached, alive: keep
+        CHECK(!arrivalReusable(false, false, false)); // never served, alive: keep (could still be served)
+        CHECK(arrivalEvicted(true) == EV_DONE);       // already timed: nothing more to count
+        CHECK(arrivalEvicted(false) == EV_NEVER);     // never served: counts as never got an order
+        int next = 0;
+        for (int i = 0; i < kArrivalRetiredMax; ++i) next = arrivalRetireNext(next);
+        CHECK(next == 0);  // ring comes back to start after kArrivalRetiredMax writes
+    }
     std::printf("truce_arrivals_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

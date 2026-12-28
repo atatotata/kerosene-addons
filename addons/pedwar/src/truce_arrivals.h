@@ -51,8 +51,9 @@ inline bool moverNearArrival(const DonorView& v) {
 
 // Class of a donor for an arrival that already has `have` hunters. `share` is the fair share for one arrival.
 //  - excluded fighters and those avoiding this arrival never donate.
+//  - an arrival at or above its share is never served again by the reassignment, a free fighter included (the
+//    share test comes before the free-fighter branch, so a free fighter is not donated once have >= share).
 //  - no live target: class 0 (nothing to lose), except a mode 1 fighter inside the "let him shoot" window.
-//  - an arrival at or above its share is never served again by the reassignment.
 //  - live target: the target must keep two living, acting hunters (src >= 2) and a tracked arrival still below
 //    its share is never stripped.
 //  - first hunter (have == 0): may come from class 0, a merely moving fighter (class 1), an idle fight order
@@ -61,11 +62,11 @@ inline bool moverNearArrival(const DonorView& v) {
 //    arrival is at most kExtraMaxDist away and at least kExtraNearerMargin nearer than his own target.
 inline int donorClass(const DonorView& v, int have, int share) {
     if (v.excluded || v.avoiding) return DC_NONE;
+    if (have >= share) return DC_NONE;
     if (!v.liveTarget) {
         if (v.mode == 1 && v.stuckWindow) return DC_NONE;
         return DC_FREE;
     }
-    if (have >= share) return DC_NONE;
     if (v.src < 2) return DC_NONE;
     if (v.srcIsArrival && v.src <= share) return DC_NONE;
     if (have >= 1) return ((v.mode == 0 || v.mode == 2) && moverNearArrival(v)) ? DC_MOVING : DC_NONE;
@@ -131,5 +132,36 @@ constexpr double kSwitchHoldS = 8.0;
 inline bool nearerPoliceSwitch(float ownDist, float officerDist, double sinceLastSwitchS) {
     return sinceLastSwitchS >= kSwitchHoldS && officerDist <= ownDist - kSwitchSaveM;
 }
+
+// Arrival table slot reuse (0.5.13-dev reinforcements fix): the table is bounded. A new arrival takes a free
+// slot; when every slot is used, the oldest finished slot is reused. An arrival is finished when its first hunt
+// order was given and it reached its share (topped), or when its ped is gone. Reusing a slot keeps the totals
+// exact: caller counts a replaced arrival that already got its order as done (nothing more to count) and one
+// that never got an order as never served (arrivalEvicted). The evicted handle goes into a small retired ring so
+// the same officer is never counted as a new arrival twice.
+struct ArrivalSlot {
+    bool used = false;
+    bool reusable = false;
+    double at = 0.0;  // arrival time: the oldest reusable slot goes first
+};
+// -1 when every slot is used and none is reusable (the candidate is then counted as never served, not tracked).
+inline int arrivalSlotFor(const ArrivalSlot* slots, int cap, bool* reused) {
+    if (reused) *reused = false;
+    if (!slots || cap <= 0) return -1;
+    for (int i = 0; i < cap; ++i)
+        if (!slots[i].used) return i;
+    int best = -1;
+    for (int i = 0; i < cap; ++i)
+        if (slots[i].reusable && (best < 0 || slots[i].at < slots[best].at)) best = i;
+    if (best >= 0 && reused) *reused = true;
+    return best;
+}
+inline bool arrivalReusable(bool done, bool topped, bool handleGone) { return handleGone || (done && topped); }
+enum Evicted { EV_NONE = 0, EV_DONE = 1, EV_NEVER = 2 };
+// What a replaced entry counts as at the end: one that already got its first order stays counted as timed; one
+// that never got an order is a candidate that never got a hunt order (still waiting when its slot went).
+inline int arrivalEvicted(bool done) { return done ? EV_DONE : EV_NEVER; }
+constexpr int kArrivalRetiredMax = 64;
+inline int arrivalRetireNext(int next) { return (next + 1) % kArrivalRetiredMax; }
 
 }  // namespace trucearrivals

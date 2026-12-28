@@ -4,6 +4,7 @@
 #include "kerosene_addon.h"
 #include "indoor_switch.h"  // 0.5.13-dev indoor launcher stow: pure hysteresis / pending guard rules
 #include "truce_arrivals.h"  // 0.5.13-dev truce arrivals: pure donor-choice rules for moving hunters to new arrivals
+#include "spawn_backoff.h"  // 0.5.13-dev reinforcements fix: pure model pause ladder, job probe budget, wave pick
 
 #include <algorithm>
 #include <atomic>
@@ -81,6 +82,9 @@ constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a
 constexpr int kNoSafeRunSkip = 6;  // consecutive KEROSENE_NOT_FOUND answers that skip one deployment group
 constexpr int kWaveNoSafeBreak = 3;  // consecutive KEROSENE_NOT_FOUND answers that stop one reinforcement wave
 constexpr double kWaveAnchorCooldownS = 90.0;  // a faction whose wave anchor had no safe place waits this long
+// 0.5.13-dev reinforcements fix: spawnOne's answer when every model is paused/excluded (or the job spent its probe
+// budget). Private to the addon, well away from every KEROSENE_* code: not a no-safe point and not a failure.
+constexpr int32_t kRcModelPaused = -100;
 // 0.5.13 spawn balance: every faction anchor gets two alternative anchors on the same side, pulled toward the zone
 // centre (see factionAnchorAt). A faction switches to the next anchor after kNoSafeAnchorSwitch consecutive no-safe
 // answers at one anchor, and the existing kNoSafeRunSkip run still skips its remaining peds, so the bounded ladder
@@ -872,19 +876,27 @@ std::atomic<unsigned> g_spawnSerial{0};
 // Monotonic across wars: every placement query gets a fresh seed/jitter even in the second war's late waves.
 std::atomic<unsigned> g_spawnQuerySerial{0};
 int g_stackedSpawns = 0;
-// Female-only lane: models whose spawn_ped_placed failed twice this session are never tried again. The memo
-// survives war restarts (like the weapon-hash blacklist) and is cleared on addon reload (addonInit). Since
-// 0.5.13-dev gear lane it also remembers tier 4 gang armoured vehicle / aircraft model names that failed to
-// spawn; the name is copied so a worker context's modelName can be recorded safely.
+// 0.5.13-dev reinforcements fix: the model-fail memo. A model that fails to spawn (a host timeout comes back as
+// KEROSENE_ERROR, or the host returned a handle that is not valid) is only PAUSED, with a growing delay
+// (spawn_backoff::pauseSeconds: 20, 40, 80 then the 120 s cap); one success clears the failure streak. Only
+// KEROSENE_BAD_ARG (null model key or malformed query: definitely invalid) excludes a model for the session.
+// Session-scoped (cleared on addon reload in addonInit), shared by every ped pool and by the tier 4 vehicle and
+// aircraft model picks, keyed by the model name. Everything here is guarded by g_modelFailMutex.
 struct ModelFail {
     char name[64] = {};
-    int fails = 0;
+    spawnbackoff::Pause pause;
 };
-constexpr int kModelFailMax = 32;
+constexpr int kModelFailMax = 64;
 ModelFail g_modelFails[kModelFailMax];
-int g_modelFailUsed = 0;
-int g_modelBlacklisted = 0;
-bool g_modelFailSummaryLogged = false;
+int g_modelFailUsed = 0;  // g_modelFailMutex is declared with the spawn memo below
+// Per-war model pause counters for the war summary line (worker jobs write them, the UI summary reads them).
+std::atomic<int> g_modelPauses{0};
+std::atomic<int> g_modelRecoveries{0};
+// A gang whose spawns keep failing is named once per war in a short player note (max 120 characters): three
+// worker spawn attempts that hit a paused model. Indexed by faction; reset in startWar.
+constexpr int kGangPausedNoteAt = 3;
+std::atomic<int> g_gangPausedTries[kMaxFactions];
+std::atomic<bool> g_gangPausedNoted[kMaxFactions];
 bool g_genderWarnLogged[kMaxFactions] = {false, false, false, false};  // "no usable female/male model" (per faction, per session)
 std::mutex g_modelFailMutex;
 bool g_styleDirty = false;
@@ -1004,7 +1016,10 @@ constexpr double kTruceSuspectConfirmS = 0.9; // suspicion must hold on a second
 constexpr float kTruceAmbientPosSlack = 12.f;
 constexpr float kTrucePoliceEstRange = 40.f;  // death-split estimate: live officer within this range = likely police fire
 constexpr double kTruceFixLineS = 1.0;        // at most one ceasefire correction line per second
-constexpr int kHuntArrivalMax = 64;           // arrival table size (same as kHuntAmbientMax)
+// 0.5.13-dev reinforcements fix: raised from 64 (kHuntAmbientMax may stay 64: it is only the per-scan candidate
+// buffer, not a tracked table). A long truce with 188 arrivals is tracked by reusing finished slots (a first
+// order given and share reached, or the ped gone), never by dropping the candidate; see truce_arrivals.h.
+constexpr int kHuntArrivalMax = 256;          // arrival table size (slots reused once finished)
 constexpr int kHuntArrivalPullPerTick = 2;    // hunters moved to new arrivals per reassignment call (order pacing)
 constexpr double kHuntArrivePassS = 0.2;      // reassignment runs at about 5 Hz and only while an arrival is open
 constexpr double kHuntArriveRetryS = 1.5;     // an arrival whose live check or order failed is tried again after this
@@ -1040,6 +1055,11 @@ struct HuntArrival {
 };
 HuntArrival g_huntArrival[kHuntArrivalMax];
 int g_huntArrivalCount = 0;
+// 0.5.13-dev reinforcements fix: handles evicted from the arrival table by slot reuse (small ring). A remembered
+// handle is never counted as a new arrival again and never double-counted.
+KeroHandle g_huntArrivalRetired[trucearrivals::kArrivalRetiredMax];
+int g_huntArrivalRetiredCount = 0;  // valid entries (up to kArrivalRetiredMax)
+int g_huntArrivalRetiredNext = 0;   // ring write index
 double g_huntArrivePassAt = -1e9;  // last reassignment call (about 5 Hz while an arrival is open)
 int g_huntArrivalsSeen = 0, g_huntHuntersAssigned = 0, g_huntArriveFirstN = 0, g_huntNoTargetLast = 0;
 double g_huntArriveFirstSum = 0.0;
@@ -1223,7 +1243,12 @@ int g_deathsByFaction[kSideCount] = {};
 double g_firstDeathTime = -1.0;
 int g_spawnedTotal = 0;
 int g_pushes = 0;
-int g_wavesSent = 0;
+// 0.5.13-dev reinforcements fix: g_wavesSent is written by the wave worker (when a wave really spawned somebody)
+// and read by the UI summary/telemetry, hence atomic. g_waveEmpty counts waves that made nobody; g_wavesToOtherSide
+// counts waves updateWaves gave to another side because the natural pick's models are paused.
+std::atomic<int> g_wavesSent{0};
+std::atomic<int> g_waveEmpty{0};
+int g_wavesToOtherSide = 0;
 int g_wantedClears = 0;
 double g_telemetryTimer = 0.0;
 // 0.5.13 perf: slow-tick line rate limit (g_elapsed of the last line) and the wanted-snapshot tick parity.
@@ -1253,6 +1278,15 @@ int g_effectiveCap = 0;
 int g_effectiveMaxAlive = 0;  // g_maxAliveWave clamped to the same cap
 bool g_waveSkipLogged = false;
 bool g_coverHintLogged = false;
+// 0.5.13-dev reinforcements fix: rate limit for the "wave skips a faction because its models are paused" line (30 s).
+bool g_wavePauseLogged = false;
+double g_wavePauseLogAt = -1e9;
+// Set when nobody could be deployed because spawn models kept failing (the deployment retry gave up): the war
+// stop message then says so instead of "no peds could be spawned here".
+std::atomic<bool> g_spawnFailedPaused{false};
+// Last standing: g_elapsed when a plan faction with nobody alive was first seen only waiting for its paused spawn
+// models (or their deployment retry); -1 = not waiting. UI fiber only.
+double g_sidePausedSince[kMaxFactions];
 
 // ---- pursuit state (0.2.3) ----------------------------------------------------------------------
 // Auto-pursuit gets out-of-range or idle fighters moving toward the enemy, modelled on Bodyguards'
@@ -2262,6 +2296,7 @@ bool truceManhuntHand(Fighter& f);
 // 0.5.13-dev truce arrivals (defined with the manhunt module): record a new law candidate in the truce area and
 // log the arrival batch (rate-limited) after the hunters had a moment to be assigned.
 bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone);
+bool huntArrivalLivePos(const KeroHandle& h, KeroVec3& pos);  // stored lookup only (no ped_info); see arrivals
 bool huntGangSide(const Fighter& o);  // 0.5.13-dev review: defined with the claim helpers before manhuntPass
 bool huntLawSide(const Fighter& o);   // 0.5.13-dev review 3: used by huntSwitchToNearPolice before its definition
 void huntArrivalFinalize();           // 0.5.13-dev arrivals, review: end-of-truce classification (truceCeasefireEnd)
@@ -6955,45 +6990,106 @@ void noteCoverStyleHint() {
     logLine(KEROSENE_LOG_INFO, "spawn near cover on with Assault style; Cover style makes use of it");
 }
 
-// ---- spawn failure memo (pw-female lane) ----------------------------------------------------------
-// A model whose spawn_ped_placed fails twice this session is dropped from consideration: spawnOne advances to
-// the next model in the plan instead of failing the fighter. The memo is session-scoped because addons get
-// reloaded when Kerosene reloads, and it is shared by every faction pool because the model name is the key.
-bool modelBlacklisted(const char* name) {
-    if (!name) return false;
-    std::lock_guard<std::mutex> lock(g_modelFailMutex);
+// ---- spawn model pause memo (0.5.13-dev reinforcements fix) -----------------------------------------
+// See the memo globals. A model is blocked while it is paused (transient failure inside its backoff window) or
+// excluded for the session (definitely invalid). `now` is steadyNowSeconds(): monotonic, safe on the worker fiber
+// and valid across wars and outside wars (ally calls).
+int modelFindLocked(const char* name) {
     for (int i = 0; i < g_modelFailUsed; ++i)
-        if (g_modelFails[i].name[0] && std::strcmp(g_modelFails[i].name, name) == 0) return g_modelFails[i].fails >= 2;
-    return false;
+        if (g_modelFails[i].name[0] && std::strcmp(g_modelFails[i].name, name) == 0) return i;
+    return -1;
 }
-
-// Record one more spawn failure for `name`. The second failure blacklists it for the session; once any
-// model is blacklisted, one summary line names the count (never the excluded names the player didn't ask
-// about). The `g_modelFailSummaryLogged` flag is reset in addonInit so a reload re-arms the summary.
-void noteModelBlacklisted(const char* name) {
-    if (!name) return;
+bool modelBlocked(const char* name, double now) {
+    if (!name || !name[0]) return false;
     std::lock_guard<std::mutex> lock(g_modelFailMutex);
-    int entry = -1;
-    for (int i = 0; i < g_modelFailUsed; ++i)
-        if (g_modelFails[i].name[0] && std::strcmp(g_modelFails[i].name, name) == 0) entry = i;
-    bool newlyBlacklisted = false;
-    if (entry >= 0) {
-        if (g_modelFails[entry].fails < 2) ++g_modelFails[entry].fails;
-        newlyBlacklisted = g_modelFails[entry].fails >= 2;
-    } else if (g_modelFailUsed < kModelFailMax) {
-        std::snprintf(g_modelFails[g_modelFailUsed].name, sizeof g_modelFails[g_modelFailUsed].name, "%s", name);
-        g_modelFails[g_modelFailUsed].fails = 1;
-        ++g_modelFailUsed;
+    const int i = modelFindLocked(name);
+    if (i < 0) return false;
+    return spawnbackoff::blocked(g_modelFails[i].pause, now);
+}
+bool modelPausedNow(const char* name, double now) {
+    if (!name || !name[0]) return false;
+    std::lock_guard<std::mutex> lock(g_modelFailMutex);
+    const int i = modelFindLocked(name);
+    return i >= 0 && spawnbackoff::availability(g_modelFails[i].pause, now) == spawnbackoff::AV_PAUSED;
+}
+// A plan cannot spawn right now when every model in it is blocked. *anyPaused (optional) tells whether at least
+// one of them is only paused (transient), as opposed to permanently invalid. A plan with no models is not
+// judged here: the spawn path reports its BAD_ARG as before.
+bool planModelsBlocked(const FactionPlan& plan, double now, bool* anyPaused = nullptr) {
+    if (anyPaused) *anyPaused = false;
+    if (!plan.models || plan.modelCount <= 0) return false;
+    bool paused = false;
+    for (int i = 0; i < plan.modelCount; ++i) {
+        const char* name = plan.models[i];
+        if (!modelBlocked(name, now)) return false;
+        if (modelPausedNow(name, now)) paused = true;
     }
-    if (newlyBlacklisted && !g_modelFailSummaryLogged) {
-        g_modelFailSummaryLogged = true;
-        int count = 0;
-        for (int i = 0; i < g_modelFailUsed; ++i)
-            if (g_modelFails[i].fails >= 2) ++count;
-        g_modelBlacklisted = count;
-        logf(KEROSENE_LOG_WARNING, "spawn model blacklist: %d model(s) failed twice and will not be retried this session",
-             count);
+    if (anyPaused) *anyPaused = paused;
+    return true;
+}
+// Record a spawn failure for `name`: transient (pause, growing delay, one log line) or definitely invalid
+// (excluded for the session, one log line). A model already excluded stays excluded; `rc` is only for the log.
+void noteModelFailure(const char* name, int32_t rc, bool invalid, double now) {
+    if (!name || !name[0]) return;
+    bool paused = false;
+    int fails = 0;
+    double seconds = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(g_modelFailMutex);
+        int i = modelFindLocked(name);
+        if (i < 0) {
+            if (g_modelFailUsed >= kModelFailMax) return;  // table full: this model is not tracked
+            i = g_modelFailUsed++;
+            std::snprintf(g_modelFails[i].name, sizeof g_modelFails[i].name, "%s", name);
+        }
+        spawnbackoff::Pause& p = g_modelFails[i].pause;
+        if (p.invalid) return;
+        if (invalid) {
+            p.invalid = true;
+        } else {
+            seconds = spawnbackoff::noteFailure(p, false, now);
+            fails = p.fails;
+            paused = true;
+        }
     }
+    if (paused) {
+        g_modelPauses.fetch_add(1);
+        logf(KEROSENE_LOG_WARNING, "spawn model paused: %s rc %d, failure %d, pausing %.0f s", name, int(rc), fails,
+             seconds);
+    } else {
+        logf(KEROSENE_LOG_WARNING, "spawn model excluded: %s rc %d (invalid model); not retried this session", name,
+             int(rc));
+    }
+}
+// One success clears the model's failure streak and pause; logs the recovery when it was failing.
+void noteModelSuccess(const char* name) {
+    if (!name || !name[0]) return;
+    int had = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_modelFailMutex);
+        const int i = modelFindLocked(name);
+        if (i < 0) return;
+        had = spawnbackoff::noteSuccess(g_modelFails[i].pause);
+    }
+    if (had > 0) {
+        g_modelRecoveries.fetch_add(1);
+        logf(KEROSENE_LOG_INFO, "spawn model recovered: %s after %d failure(s)", name, had);
+    }
+}
+// Worker: a worker spawn attempt found a gang's models paused. Three such attempts in a row name the gang once
+// per war in a short player note (max 120 characters); no other gang's or other gender's models are substituted.
+void noteGangPaused(int faction, const char* label, unsigned epoch) {
+    if (faction < 0 || faction >= kMaxFactions) return;
+    const int tries = g_gangPausedTries[faction].fetch_add(1) + 1;
+    if (tries < kGangPausedNoteAt || g_gangPausedNoted[faction].load()) return;
+    if (g_gangPausedNoted[faction].exchange(true)) return;
+    char msg[120];
+    std::snprintf(msg, sizeof msg, "Ped War: %s can't spawn right now; trying again shortly.",
+                  (label && label[0]) ? label : "a gang");
+    msg[119] = 0;
+    logf(KEROSENE_LOG_WARNING, "spawn: faction %d (%s) has been unable to spawn %d times in a row; asked it again later, "
+         "no other models used", faction, (label && label[0]) ? label : "?", tries);
+    queueNotice(epoch, msg);
 }
 
 // 0.5.13 review 1: side snapshot for worker spawns. The UI fiber fills it when the job is posted (fighterSideFor
@@ -7023,20 +7119,32 @@ SpawnSide spawnSideFor(int faction) {
 // which callers must treat as "stop this wave", not "retry".
 // allowCover = false for wave/relocate spawns: PREFER_COVER collects six candidates and spends placement probes,
 // which is what made large-radius reinforcement waves hit Kerosene's 0.8 s spawn budget (0.5.3).
-// On a spawn failure the next model in the plan is tried (starting at modelIndex), up to the whole pool; a
-// model that fails twice this session is skipped from then on (pw-female lane). A gender-restricted plan
-// whose every model is blacklisted returns KEROSENE_ERROR and the caller stops the wave (logged once there).
+// 0.5.13-dev reinforcements fix: a failed model is only paused (growing 20..120 s backoff, spawn_backoff.h) and
+// one success clears it; only KEROSENE_BAD_ARG (null model key / malformed query: definitely invalid) is excluded
+// for the session. A paused model is not probed: the next model in the pool is tried instead while the job has
+// probe budget left (spawnbackoff::kJobProbeBudgetS; one host timeout costs 12 s, so a job spends at most two).
+// Returns kRcModelPaused when nothing could be tried (all models paused/invalid, or the budget is spent): that is
+// neither KEROSENE_NOT_FOUND (no safe point) nor KEROSENE_ERROR (another real failure). *modelFailed (optional)
+// is set when a probe really failed in this call. jobStartAt is the steadyNowSeconds() of the job invocation.
 int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& anchor, float minRadius,
                  float maxRadius, const KeroVec3 anchors[kMaxFactions], unsigned epoch, bool allowCover,
-                 const SpawnSide& ss, std::vector<Fighter>& out) {
+                 const SpawnSide& ss, std::vector<Fighter>& out, double jobStartAt = 0.0,
+                 bool* modelFailed = nullptr) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
-    (void)epoch;  // seed now comes from the monotonic query serial instead
     const int count = plan.modelCount;
-    int32_t lastRc = KEROSENE_ERROR;
+    bool probed = false;
     for (int attempt = 0; attempt < count; ++attempt) {
         const int slot = (modelIndex + attempt) % count;
         const char* name = plan.models[slot];
-        if (modelBlacklisted(name)) continue;
+        {
+            const double now = steadyNowSeconds();
+            if (modelBlocked(name, now)) continue;  // paused or excluded: no probe, no wait
+            if (!spawnbackoff::jobMayProbe(jobStartAt, now)) break;  // job probe budget spent: stop trying in this job
+        }
+        // A war cancelled while an earlier probe waited: do not ask the game for another ped (ally calls have
+        // their own generation check after the batch).
+        if (probed && ss.allyGen == 0 && (g_cancelSpawn || epoch != g_warEpoch.load())) return KEROSENE_NOT_ACTIVE;
+        probed = true;
         // Fresh across wars and waves: the counter never resets, so war 2's late waves cannot replay war 1's seeds.
         const unsigned serial = g_spawnQuerySerial.fetch_add(1);
         // Golden-angle pre-jitter: two peds never send an identical query centre to the placement helper.
@@ -7083,15 +7191,29 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
                      ss.allyIndex, name, int(rc));
             return rc;
         }
+        if (rc == KEROSENE_BAD_ARG) {
+            // The host answers BAD_ARG for a null model key or a malformed query: a definitely invalid model,
+            // excluded for the session (no wait was spent, so another model may still work in this call).
+            if (allyTrace)
+                logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s invalid model rc %d", ss.allyGen, ss.allyIndex,
+                     name, int(rc));
+            noteModelFailure(name, rc, true, steadyNowSeconds());
+            continue;
+        }
         if (rc != KEROSENE_OK || !handleValid(h)) {
-            lastRc = rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
             if (allyTrace)
                 logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: %s spawn failed rc %d", ss.allyGen, ss.allyIndex, name,
                      int(rc));
             if (handleValid(h)) g_api->despawn(g_api->context, h);
-            noteModelBlacklisted(name);
-            continue;
+            // A host timeout and a failed create both come back as KEROSENE_ERROR (or OK with no valid handle):
+            // transient, the model is paused with a growing delay. Any other code is not a model problem: report
+            // it unchanged, pause nothing.
+            if (rc != KEROSENE_OK && rc != KEROSENE_ERROR) return rc;
+            noteModelFailure(name, rc == KEROSENE_OK ? int32_t(KEROSENE_ERROR) : rc, false, steadyNowSeconds());
+            if (modelFailed) *modelFailed = true;
+            continue;  // the next attempt checks the pause and the job probe budget first
         }
+        noteModelSuccess(name);  // one success clears the model's failure streak and pause
         // Read the real position: the query is a request, placement decides where the ped actually stands.
         KeroPedInfoV1 info{};
         info.size = sizeof info;
@@ -7178,7 +7300,9 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         out.push_back(f);
         return KEROSENE_OK;
     }
-    return lastRc;
+    // Every model was paused/excluded, or the job probe budget was spent after a failed probe: nothing was
+    // attempted here that the caller should blame on the place or count as a real failure.
+    return kRcModelPaused;
 }
 
 // Per-batch placement telemetry: how many of each faction landed, at what anchor distance and how wide a spread.
@@ -7291,6 +7415,30 @@ void noteSpawnLimit() {
         logf(KEROSENE_LOG_INFO, "spawn still at Kerosene's world-ped limit %d; %s", worldPedLimit(), usage);
 }
 
+// 0.5.13-dev reinforcements fix: a deployment that could not place its peds because spawn models are paused is
+// retried from the war tick (deployRetryPass) kDeployRetryGapS apart, bounded by kDeployRetryMax tries per war;
+// with waves off a side whose models were paused at war start still gets its fighters once the pause ends, and a
+// side whose models never recover is reported short instead of staying silently empty. The worker owns every
+// change to the pending counts; the UI only reads them and posts the retry job.
+constexpr int kDeployRetryMax = 48;
+constexpr double kDeployRetryGapS = 5.0;
+std::atomic<int> g_deployRetryPending[kMaxFactions];  // peds still to deploy per faction
+std::atomic<int> g_deployRetryAnimals{0};
+std::atomic<double> g_deployRetryAt{0.0};  // g_elapsed of the next retry post
+std::atomic<double> g_sidePausedBlockedAt[kMaxFactions];  // g_elapsed of the last paused spawn answer per faction
+int g_deployRetryTriesLeft = 0;            // UI fiber only
+int g_deployRetryPendingTotal() {
+    int n = g_deployRetryAnimals.load();
+    for (int i = 0; i < kMaxFactions; ++i) n += g_deployRetryPending[i].load();
+    return n;
+}
+// A wave that spawned peds for a faction also covers that faction's pending deployment peds.
+void noteDeployPendingCovered(int faction, int made) {
+    if (faction < 0 || faction >= kMaxFactions || made <= 0) return;
+    int cur = g_deployRetryPending[faction].load();
+    while (cur > 0 && !g_deployRetryPending[faction].compare_exchange_weak(cur, std::max(0, cur - made))) {}
+}
+
 // Jobs own a snapshot of the plan, so a stop/start while a spawn is in flight can never mix two wars. A job spawns
 // at most kSpawnBatch peds and posts itself again for the rest, so no single job takes the whole deployment.
 struct StartCtx {
@@ -7312,10 +7460,19 @@ struct StartCtx {
     int animalsDone = 0;
     int animalNoSafeRun = 0;  // consecutive KEROSENE_NOT_FOUND answers at the animal anchor (reset on success)
     bool animalMade = false;
+    int animalsMade = 0;  // animals this deployment has spawned
     int made = 0;
     // fighters this deployment has spawned in total
     bool noSafeSeen = false;  // any no-safe answer in this deployment
     bool failedOther = false;  // any non-no-safe spawn failure in this deployment
+    // 0.5.13-dev reinforcements fix: peds left for the bounded deployment retry (models paused, or the job probe
+    // budget was spent), and whether this job is a retry whose counts come from g_deployRetryPending.
+    bool pausedBy[kMaxFactions] = {};    // faction could not spawn: its models are paused or excluded right now
+    bool deferredBy[kMaxFactions] = {};  // faction skipped by the job probe budget (its models are not the problem)
+    bool pausedAnimals = false;
+    bool deferredAnimals = false;
+    bool fromPending = false;  // retry job: plans[i].count / animals are taken from the pending counts on start
+    bool notifyPaused = false;  // counts toward the once-per-war "gang cannot spawn" note (initial deployment only)
     int reserve = 0;
     // 0.5.13 review M1: peds this job still has to spawn (counted as in flight in the room maths)
     KeroVec3 centre;
@@ -7336,7 +7493,8 @@ void reportDeployShortfall(const StartCtx& ctx) {
     body[0] = 0;
     for (int i = 0; i < ctx.planCount && i < kMaxFactions; ++i) {
         const int planned = ctx.plans[i].count;
-        if (planned <= 0 || ctx.madeBy[i] * 2 >= planned) continue;
+        // Paused/deferred sides get the bounded deployment retry instead of a premature shortfall note.
+        if (planned <= 0 || ctx.madeBy[i] * 2 >= planned || ctx.pausedBy[i] || ctx.deferredBy[i]) continue;
         char part[144];
         std::snprintf(part, sizeof part, "%s%s deployed %d of %d%s", used ? "; " : "", ctx.plans[i].label,
                       ctx.madeBy[i], planned, ctx.noSafeBy[i] ? " (no safe spawn)" : "");
@@ -7352,12 +7510,60 @@ void reportDeployShortfall(const StartCtx& ctx) {
     queueNotice(ctx.epoch, msg);
 }
 
+// Worker: the deployment ended with peds missing because spawn models are paused (or this job spent its probe
+// budget). They go into the pending counts for the bounded retry; the UI tick (deployRetryPass) posts the retry
+// kDeployRetryGapS later. Counts only grow here on the worker fiber, so the pending totals stay exact.
+void scheduleDeployRetry(const StartCtx& ctx) {
+    int added = 0;
+    for (int i = 0; i < ctx.planCount && i < kMaxFactions; ++i) {
+        if (!ctx.pausedBy[i] && !ctx.deferredBy[i]) continue;
+        const int rem = ctx.plans[i].count - ctx.madeBy[i];
+        if (rem <= 0) continue;
+        g_deployRetryPending[i].fetch_add(rem);
+        added += rem;
+        logf(KEROSENE_LOG_INFO, "spawn: faction %d (%s) left %d ped(s) for a deployment retry (spawn models %s)",
+             i, ctx.plans[i].label, rem, ctx.pausedBy[i] ? "paused" : "not probed in this job");
+    }
+    const int remAnimals = ctx.animals - ctx.animalsMade;
+    if ((ctx.pausedAnimals || ctx.deferredAnimals) && remAnimals > 0) {
+        g_deployRetryAnimals.fetch_add(remAnimals);
+        added += remAnimals;
+    }
+    if (added > 0) {
+        g_deployRetryAt.store(g_elapsed + kDeployRetryGapS);
+        logf(KEROSENE_LOG_INFO, "spawn: %d ped(s) deferred to the deployment retry (every %.0f s, pause ends first)",
+             added, kDeployRetryGapS);
+    }
+}
+
 void startJob(void* user) {
     StartCtx* ctx = static_cast<StartCtx*>(user);
     if (!ctx) return;
     const unsigned epoch = ctx->epoch;
     std::vector<Fighter> batch;
     const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
+    const double jobStartAt = steadyNowSeconds();
+    if (ctx->fromPending) {
+        // 0.5.13-dev reinforcements fix: the retry job takes the pending peds and reserves their slots itself, so
+        // the reserve always matches exactly what this job will try to spawn (a wave that covered some of them
+        // meanwhile already took them out of the pending counts).
+        ctx->fromPending = false;
+        ctx->animals = g_deployRetryAnimals.exchange(0);
+        for (int i = 0; i < ctx->planCount && i < kMaxFactions; ++i) {
+            ctx->plans[i].count = g_deployRetryPending[i].exchange(0);
+            ctx->k[i] = 0;
+            ctx->anchorStep[i] = 0;
+            ctx->noSafeRun[i] = 0;
+        }
+        ctx->reserve = ctx->animals;
+        for (int i = 0; i < ctx->planCount && i < kMaxFactions; ++i) ctx->reserve += ctx->plans[i].count;
+        if (stale() || ctx->reserve <= 0) {
+            delete ctx;
+            return;
+        }
+        addWaveReserve(epoch, ctx->reserve);
+        ctx->notifyPaused = true;  // a retry that really fails a probe counts toward the once-per-war gang note
+    }
     bool stopped = false;
     int inBatch = 0;
     while (inBatch < kSpawnBatch && !stopped && !stale()) {
@@ -7375,8 +7581,10 @@ void startJob(void* user) {
             ctx->fi = (fi + 1) % std::max(1, ctx->planCount);
             FactionPlan& p = ctx->plans[fi];
             const int step = clampInt(ctx->anchorStep[fi], 0, kAnchorSteps - 1);
+            bool probeFailed = false;
             const int32_t rc = spawnOne(p, ctx->k[fi], fi, ctx->altAnchors[fi][step], ctx->minRadius,
-                                        ctx->maxRadius, ctx->anchors, epoch, true, ctx->sides[fi], batch);
+                                        ctx->maxRadius, ctx->anchors, epoch, true, ctx->sides[fi], batch, jobStartAt,
+                                        &probeFailed);
             ++ctx->k[fi];
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -7386,6 +7594,27 @@ void startJob(void* user) {
             if (rc == KEROSENE_NOT_ACTIVE) {  // addon deactivated mid-deploy: stop quietly, not a model failure
                 stopped = true;
                 break;
+            }
+            if (rc == kRcModelPaused) {
+                // 0.5.13-dev reinforcements fix: the faction's models are paused/excluded (or the job spent its probe
+                // budget). Skip the rest of this faction for now; its missing peds go to the bounded deployment
+                // retry. Not a no-safe answer and not a failure: g_spawnNoSafe / g_spawnFailed stay untouched.
+                ++inBatch;  // counts as batch work so the loop cannot spin on it
+                ctx->noSafeRun[fi] = 0;
+                if (probeFailed) g_sidePausedBlockedAt[fi].store(g_elapsed);
+                // Only a real probe failure counts toward the once-per-war "gang cannot spawn" note; a retry that
+                // merely finds the models still paused inside their window does not.
+                if (probeFailed && ctx->notifyPaused) noteGangPaused(fi, p.label, epoch);
+                if (planModelsBlocked(p, steadyNowSeconds())) {
+                    ctx->pausedBy[fi] = true;
+                    logf(KEROSENE_LOG_INFO,
+                         "spawn: faction %d (%s) spawn models paused; %d ped(s) deferred to a deployment retry",
+                         fi, p.label, p.count - ctx->k[fi]);
+                } else {
+                    ctx->deferredBy[fi] = true;
+                }
+                ctx->k[fi] = p.count;
+                continue;
             }
             if (rc == KEROSENE_NOT_FOUND) {
                 // The place, not the model: count the attempt as batch work and keep trying the remaining peds.
@@ -7419,14 +7648,16 @@ void startJob(void* user) {
                 ++ctx->made;
                 ++ctx->madeBy[fi];
                 ctx->groupMade[fi] = true;
+                g_gangPausedTries[fi].store(0);  // one success clears the gang's paused streak
                 if (!stale()) g_noSafeDeployMask.fetch_and(~(1u << unsigned(fi)));
             } else {
                 ctx->failedOther = true;
             }
         } else if (ctx->animalsDone < ctx->animals) {
+            bool probeFailed = false;
             const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
                                         ctx->minRadius, ctx->maxRadius, ctx->anchors, epoch, false, SpawnSide{},
-                                        batch);
+                                        batch, jobStartAt, &probeFailed);
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -7436,6 +7667,14 @@ void startJob(void* user) {
             if (rc == KEROSENE_NOT_ACTIVE) {
                 stopped = true;
                 break;
+            }
+            if (rc == kRcModelPaused) {
+                ++inBatch;
+                ctx->animalNoSafeRun = 0;
+                if (planModelsBlocked(ctx->animalPlan, steadyNowSeconds())) ctx->pausedAnimals = true;
+                else ctx->deferredAnimals = true;
+                ctx->animalsDone = ctx->animals;
+                continue;
             }
             if (rc == KEROSENE_NOT_FOUND) {
                 // The place, not the model: count the attempt as batch work and keep trying the remaining animals.
@@ -7457,6 +7696,7 @@ void startJob(void* user) {
             if (rc == KEROSENE_OK) {
                 ++inBatch;
                 ++ctx->made;
+                ++ctx->animalsMade;
                 ctx->animalMade = true;
                 if (!stale()) g_noSafeDeployMask.fetch_and(~(1u << unsigned(kAnimalFaction)));
             } else {
@@ -7476,29 +7716,77 @@ void startJob(void* user) {
     commitBatch(batch, epoch);
     releaseWaveReserve(epoch, committed);
     ctx->reserve = std::max(0, ctx->reserve - committed);
+    bool anyDeferred = ctx->pausedAnimals || ctx->deferredAnimals;
+    for (int i = 0; i < ctx->planCount && i < kMaxFactions; ++i)
+        if (ctx->pausedBy[i] || ctx->deferredBy[i]) anyDeferred = true;
+    auto endDeployment = [&]() {
+        // 0.5.13-dev reinforcements fix: peds missing only because spawn models are paused (or the job probe
+        // budget ran out) are retried later instead of failing the war start; with no retry possible the old
+        // failure path stays.
+        if (!staleNow && !stopped && anyDeferred) scheduleDeployRetry(*ctx);
+        if (ctx->made == 0) {
+            if (anyDeferred && !staleNow && !stopped) return;  // the retry takes over; not a failed start
+            if (ctx->noSafeSeen && !ctx->failedOther) g_spawnNoSafe = true;
+            g_spawnFailed = true;
+        } else if (!staleNow && !stopped) {
+            reportDeployShortfall(*ctx);  // 0.5.13 spawn balance: one clear note when a side ended well short
+        }
+    };
     if (staleNow || stopped || !more) {
         releaseWaveReserve(epoch, ctx->reserve);  // peds this job will never spawn
         ctx->reserve = 0;
-        if (!staleNow && !stopped) {
-            if (ctx->made == 0) {
-                if (ctx->noSafeSeen && !ctx->failedOther) g_spawnNoSafe = true;
-                g_spawnFailed = true;
-            } else {
-                reportDeployShortfall(*ctx);  // 0.5.13 spawn balance: one clear note when a side ended well short
-            }
-        }
+        if (!staleNow && !stopped) endDeployment();
         delete ctx;
         return;
     }
     if (g_api->post_job(g_api->context, "Ped War: deploy", startJob, ctx) != KEROSENE_OK) {
         releaseWaveReserve(epoch, ctx->reserve);
         ctx->reserve = 0;
-        if (!staleNow && !stopped) {
-            if (ctx->made == 0) g_spawnFailed = true;
-            else reportDeployShortfall(*ctx);
-        }
+        if (!staleNow && !stopped) endDeployment();
         delete ctx;
     }
+}
+
+// UI tick: re-post a deployment job for the peds a paused model left behind (bounded tries, kDeployRetryGapS
+// apart). The ctx is marked fromPending: the worker takes the pending counts and reserves their slots itself when
+// the job starts, so nothing is reserved twice and nothing races the UI.
+void deployRetryPass() {
+    if (!g_warActive || !g_api) return;
+    if (g_elapsed < g_deployRetryAt.load()) return;
+    if (g_deployRetryPendingTotal() <= 0) return;
+    if (g_deployRetryTriesLeft <= 0) {
+        g_deployRetryAnimals.store(0);
+        for (int i = 0; i < kMaxFactions; ++i) g_deployRetryPending[i].store(0);
+        logLine(KEROSENE_LOG_WARNING,
+                "spawn: deployment retry tries used up with peds still missing; giving up on them");
+        if (g_fighters.empty()) {
+            g_spawnFailedPaused = true;
+            g_spawnFailed = true;
+        }
+        return;
+    }
+    StartCtx* ctx = new StartCtx;
+    ctx->epoch = g_warEpoch.load();
+    ctx->planCount = g_planCount;
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) ctx->plans[i] = g_plans[i];
+    ctx->animalPlan = g_animalPlan;
+    ctx->centre = g_spawnCentre;
+    for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = g_anchor[i];
+    for (int i = 0; i < kMaxFactions; ++i)
+        for (int s = 0; s < kAnchorSteps; ++s) ctx->altAnchors[i][s] = factionAnchorAt(i, ctx->centre, s);
+    for (int s = 0; s < kAnchorSteps; ++s) ctx->anchorDist[s] = anchorDistanceForStep(s);
+    for (int i = 0; i < kMaxFactions; ++i) ctx->sides[i] = spawnSideFor(i);
+    ctx->minRadius = g_spawnMin;
+    ctx->maxRadius = g_spawnMax;
+    ctx->fromPending = true;
+    ctx->notifyPaused = true;
+    if (g_api->post_job(g_api->context, "Ped War: deploy retry", startJob, ctx) != KEROSENE_OK) {
+        delete ctx;
+        g_deployRetryAt.store(g_elapsed + kDeployRetryGapS);
+        return;
+    }
+    --g_deployRetryTriesLeft;
+    g_deployRetryAt.store(g_elapsed + kDeployRetryGapS);
 }
 
 struct WaveCtx {
@@ -7526,14 +7814,17 @@ void waveJob(void* user) {
     if (!ctx) return;
     const unsigned epoch = ctx->epoch;
     std::vector<Fighter> batch;
+    const double jobStartAt = steadyNowSeconds();
     bool stopped = false;
     bool stoppedByNoSafe = false;
+    bool stoppedByPaused = false;
     int inBatch = 0;
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
+        bool probeFailed = false;
         const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor,
                                     float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, false, ctx->side,
-                                    batch);
+                                    batch, jobStartAt, &probeFailed);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
@@ -7543,6 +7834,20 @@ void waveJob(void* user) {
         }
         if (rc == KEROSENE_NOT_ACTIVE) {  // addon deactivated mid-wave: stop quietly
             stopped = true;
+            break;
+        }
+        if (rc == kRcModelPaused) {
+            // 0.5.13-dev reinforcements fix: this faction's models are paused/excluded (or the wave spent its
+            // probe budget). Stop the wave: no anchor cooldown (the place was never blamed), the peds not
+            // spawned leave the reserve below, and the wave is not counted as sent. A real probe failure in a
+            // reinforcement wave counts toward the once-per-war "gang cannot spawn" note.
+            ctx->noSafeRun = 0;
+            stopped = true;
+            stoppedByPaused = true;
+            if (probeFailed && ctx->faction >= 0 && ctx->faction < kMaxFactions) {
+                g_sidePausedBlockedAt[ctx->faction].store(g_elapsed);
+                if (!ctx->relocate) noteGangPaused(ctx->faction, ctx->plan.label, epoch);
+            }
             break;
         }
         if (rc == KEROSENE_NOT_FOUND) {
@@ -7571,6 +7876,7 @@ void waveJob(void* user) {
         if (rc == KEROSENE_OK) {
             ++inBatch;
             ++ctx->made;
+            if (ctx->faction >= 0 && ctx->faction < kMaxFactions) g_gangPausedTries[ctx->faction].store(0);
         }
     }
     logSpawnBatch(batch, ctx->centre, ctx->anchors);
@@ -7604,6 +7910,21 @@ void waveJob(void* user) {
              "spawn: no safe place for the last %d of %d ped(s) of faction %d wave; wave ended, anchor not cooled "
              "down",
              std::max(0, ctx->count - ctx->made), ctx->count, ctx->faction);
+    }
+    if (stoppedByPaused && !stale && !ctx->relocate)
+        logf(KEROSENE_LOG_INFO,
+             "spawn: faction %d wave ended early: spawn models paused, %d of %d ped(s) spawned, anchor not cooled",
+             ctx->faction, ctx->made, ctx->count);
+    // 0.5.13-dev reinforcements fix: a wave counts as sent only once it really spawned somebody, and only then
+    // covers pending deployment peds; a wave cancelled by a war stop/restart or one that made nobody is not a
+    // sent wave (updateWaves no longer counts a posted job).
+    if (!stale && !ctx->relocate) {
+        if (ctx->made > 0) {
+            ++g_wavesSent;
+            noteDeployPendingCovered(ctx->faction, ctx->made);
+        } else {
+            ++g_waveEmpty;
+        }
     }
     if (stopped || stale || ctx->done >= ctx->count) {
         releaseWaveReserve(epoch, ctx->reserve);
@@ -7664,6 +7985,14 @@ void relocatePass() {
     const bool wideTruceLine = (g_truceActive && g_warPoliceTruce) || g_elapsed < g_truceWideReclaimUntil;
     const float reclaimLine = wideTruceLine ? std::max(r * kReclaimFactor, truceAreaRadius() + kTruceAreaReleaseMargin)
                                             : r * kReclaimFactor;
+    // 0.5.13-dev reinforcements fix: a faction whose spawn models are paused/excluded right now is not reclaimed
+    // (despawning a living fighter that cannot be respawned would only thin out that side).
+    bool blockedPlan[kSideCount] = {};
+    {
+        const double steady = steadyNowSeconds();
+        for (int i = 0; i < g_planCount && i < kMaxFactions; ++i)
+            blockedPlan[i] = planModelsBlocked(g_plans[i], steady);
+    }
     std::vector<Fighter> doomed;
     int missing[kSideCount] = {};
     int reclaimed = 0;
@@ -7674,13 +8003,14 @@ void relocatePass() {
             continue;
         }
         const float d = dist3(f.pos, g_zoneCentre);
+        const bool factionBlocked = f.faction >= 0 && f.faction < kSideCount && blockedPlan[f.faction];
         // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals,
         // AA gunners, truce police (adopted: never despawned) and a rappel passenger still dropping (0.5.13
         // follow-up F3: off the ropes and armed by the dropping clear, never reclaimed mid-drop) are left alone
         // until they unload. At most
         // kReclaimPerPass per pass (0.5.3).
         if (d > reclaimLine && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole &&
-            !f.truceCop && !f.wantedCop && !f.allyAssist && !f.dropping) {
+            !f.truceCop && !f.wantedCop && !f.allyAssist && !f.dropping && !factionBlocked) {
             if (f.recruit) {
                 releaseRecruit(f, "left the zone");
             } else {
@@ -7980,7 +8310,8 @@ const char* pickGangArmouredCar(int side, const char** fallbackOut) {
     if (fallbackOut) *fallbackOut = prev;
     for (int k = 0; k < n; ++k) {
         const char* cand = kGangArmouredCarsT4[(start + k) % n];
-        if (!modelBlacklisted(cand)) return cand;
+        // 0.5.13-dev reinforcements fix: skip a T4 model that is paused or excluded right now (same memo).
+        if (!modelBlocked(cand, steadyNowSeconds())) return cand;
     }
     return prev;
 }
@@ -8084,7 +8415,8 @@ bool genderCrewApi() {
 // its one-time warning) and a pseudo faction with no plan keep the category models; a gender setting without
 // any usable crew model logs a rate-limited warning and keeps the category call too; a faction whose explicit
 // crew model already failed this war (g_crewModelFailed) goes straight to the category call.
-uint64_t crewModelKey(int faction) {
+uint64_t crewModelKey(int faction, const char** nameOut = nullptr) {
+    if (nameOut) *nameOut = nullptr;
     if (!genderCrewApi()) return 0;
     if (g_crewModelFailed[crewFactionSlot(faction)].load()) return 0;
     const int slot = crewPlanSlot(faction);
@@ -8094,20 +8426,27 @@ uint64_t crewModelKey(int faction) {
     if (gender != 1 && gender != 2) return 0;  // Mixed: category path stays
     const char* pick[kGenderPoolMax];
     int n = 0;
+    const double now = steadyNowSeconds();
     if (plan.type != FT_ANIMAL && plan.models)
         for (int i = 0; i < plan.modelCount && n < kGenderPoolMax; ++i) {
             const char* name = plan.models[i];
             if (!name || isFemaleModelName(name) != (gender == 1)) continue;
+            // 0.5.13-dev reinforcements fix: a paused/excluded ped model is not picked for a crew either (this is
+            // the only path that reached the model without the memo: the air wave timeout at 06:36:50).
+            if (modelBlocked(name, now)) continue;
             pick[n++] = name;
         }
     if (n <= 0) {
         if (crewWarnDue(faction))
             logf(KEROSENE_LOG_WARNING,
-                 "crew: faction %d is %s but its model pool has no usable crew model; the crew keeps the category model",
+                 "crew: faction %d is %s but its model pool has no usable crew model right now; the crew keeps the "
+                 "category model",
                  faction, genderName(gender));
         return 0;
     }
-    return modelKey(pick[g_crewModelSeq.fetch_add(1) % unsigned(n)]);
+    const char* chosen = pick[g_crewModelSeq.fetch_add(1) % unsigned(n)];
+    if (nameOut) *nameOut = chosen;
+    return modelKey(chosen);
 }
 
 // 0.5.12 review: is an explicit crew-model failure safe to retry once with the category call? Kerosene's
@@ -8138,12 +8477,18 @@ void noteCrewModelFallback(int faction, int32_t rcExplicit, int32_t rcCategory) 
 // used (see crewModelFailureRetryable). Same arguments and return code as spawn_vehicle_crew.
 int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, int crew,
                              KeroHandle* outVeh, KeroHandle* outPeds, int pedsCap) {
-    const uint64_t crewModel = crewModelKey(faction);
+    const char* crewName = nullptr;
+    const uint64_t crewModel = crewModelKey(faction, &crewName);
     if (crewModel) {
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t rc = g_api->spawn_vehicle_crew_model(g_api->context, model, at, heading, crew, crewModel,
                                                             outVeh, outPeds, int32_t(pedsCap));
+        if (rc == KEROSENE_OK) noteModelSuccess(crewName);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
+        // 0.5.13-dev reinforcements fix: a failed crew model is paused in the shared memo (never marked invalid:
+        // BAD_ARG can also mean the vehicle key was unknown), so later car waves skip it for a while instead of
+        // paying another timeout.
+        noteModelFailure(crewName, rc, false, steadyNowSeconds());
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type),
                                                        outVeh, outPeds, uint32_t(pedsCap));
@@ -8156,12 +8501,15 @@ int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at,
 // Worker: the same for aircraft (air wave, paradrop plane, landing plane).
 int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, int crew,
                              KeroHandle* outVeh, KeroHandle* outPeds, int pedsCap) {
-    const uint64_t crewModel = crewModelKey(faction);
+    const char* crewName = nullptr;
+    const uint64_t crewModel = crewModelKey(faction, &crewName);
     if (crewModel) {
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t rc = g_api->spawn_air_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh,
                                                         outPeds, int32_t(pedsCap));
+        if (rc == KEROSENE_OK) noteModelSuccess(crewName);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
+        noteModelFailure(crewName, rc, false, steadyNowSeconds());  // pause, same memo as the ped pools
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_air_crew(g_api->context, model, at, heading, crew,
                                                    int32_t(crewCategory(type)), outVeh, outPeds, int32_t(pedsCap));
@@ -8174,12 +8522,15 @@ int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at,
 // Worker: the same for boats (`type` is the transport theme, for the category fallback).
 int32_t spawnGenderedBoatCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
                               KeroHandle* outVeh, KeroHandle* outPeds, uint32_t pedsCap) {
-    const uint64_t crewModel = crewModelKey(faction);
+    const char* crewName = nullptr;
+    const uint64_t crewModel = crewModelKey(faction, &crewName);
     if (crewModel) {
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t rc = g_api->spawn_boat_crew_model(g_api->context, model, at, heading, crew, crewModel, outVeh,
                                                          outPeds, pedsCap);
+        if (rc == KEROSENE_OK) noteModelSuccess(crewName);
         if (!crewModelFailureRetryable(rc, outVeh)) return rc;
+        noteModelFailure(crewName, rc, false, steadyNowSeconds());  // pause, same memo as the ped pools
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_boat_crew(g_api->context, model, at, heading, crew,
                                                     uint32_t(crewCategory(type)), outVeh, outPeds, pedsCap);
@@ -8358,7 +8709,9 @@ void carSpawnJob(void* user) {
             abandon();
             return;
         }
-        noteModelBlacklisted(ctx->modelName);
+        // 0.5.13-dev reinforcements fix: same pause policy for vehicle models (BAD_ARG on a vehicle key = unknown
+        // model, excluded for the session; a timeout/ERROR = paused with growing delay).
+        noteModelFailure(ctx->modelName, made, made == KEROSENE_BAD_ARG, steadyNowSeconds());
         logf(KEROSENE_LOG_WARNING, "car: %s could not be spawned (%d); falling back to %s", ctx->modelName, int(made),
              ctx->fallbackName);
         ctx->model = ctx->fallbackModel;
@@ -9042,7 +9395,8 @@ void airSpawnJob(void* user) {
             finish();
             return;
         }
-        noteModelBlacklisted(ctx->modelName);
+        // 0.5.13-dev reinforcements fix: same pause policy for aircraft models.
+        noteModelFailure(ctx->modelName, made, made == KEROSENE_BAD_ARG, steadyNowSeconds());
         logf(KEROSENE_LOG_WARNING, "air: %s could not be spawned (%d); falling back to %s", ctx->modelName, int(made),
              ctx->fallbackName);
         ctx->model = ctx->fallbackModel;
@@ -12588,7 +12942,7 @@ void updateAirWaves(double dt) {
         fallback = kGangAirModels[0];
         for (int k = 0; k < n; ++k) {
             const char* cand = kGangArmedAirT4[(start + k) % n];
-            if (!modelBlacklisted(cand)) {
+            if (!modelBlocked(cand, steadyNowSeconds())) {  // paused/excluded T4 armed aircraft: skip it
                 name = cand;
                 break;
             }
@@ -14238,7 +14592,10 @@ void startWar() {
     g_lastPushTime = -1.0;
     g_waveIndex = 0;
     g_waveSkipLogged = false;
+    g_wavePauseLogged = false;
+    g_wavePauseLogAt = -1e9;
     g_spawnFailed = false;
+    g_spawnFailedPaused = false;
     g_cancelSpawn = false;
 
     // Fresh telemetry for this war.
@@ -14247,6 +14604,21 @@ void startWar() {
     g_spawnedTotal = 0;
     g_pushes = 0;
     g_wavesSent = 0;
+    g_waveEmpty = 0;
+    g_wavesToOtherSide = 0;
+    g_modelPauses = 0;
+    g_modelRecoveries = 0;
+    // 0.5.13-dev reinforcements fix: per-war paused-gang, paused-side and deployment-retry state.
+    for (int i = 0; i < kMaxFactions; ++i) {
+        g_gangPausedTries[i].store(0);
+        g_gangPausedNoted[i].store(false);
+        g_sidePausedSince[i] = -1.0;
+        g_sidePausedBlockedAt[i].store(-1e9);
+        g_deployRetryPending[i].store(0);
+    }
+    g_deployRetryAnimals.store(0);
+    g_deployRetryTriesLeft = kDeployRetryMax;
+    g_deployRetryAt.store(0.0);
     g_wantedClears = 0;
     g_telemetryTimer = -0.05;  // 0.5.13 perf: staggered first due (see pickPeriodicPass)
     g_perfLogAt = -1e9;
@@ -14365,6 +14737,8 @@ void startWar() {
     g_huntArrivalPulls = g_huntArriveGone = g_huntArriveOutLeash = g_huntArriveNever = 0;
     g_huntArrivalFirstPulls = g_huntArrivalExtraPulls = g_huntArrivalReservePulls = 0;
     g_huntArrivalCount = 0;
+    g_huntArrivalRetiredCount = 0;
+    g_huntArrivalRetiredNext = 0;
     g_arrivalPendCount = g_arrivalPendFoot = g_arrivalPendVeh = 0;
     g_arrivalPendNearest = -1.f;
     g_arrivalPendAt = g_arrivalLogAt = -1e9;
@@ -14730,6 +15104,7 @@ void startWar() {
     for (int i = 0; i < kMaxFactions; ++i) ctx->sides[i] = spawnSideFor(i);
     ctx->minRadius = g_spawnMin;
     ctx->maxRadius = g_spawnMax;
+    ctx->notifyPaused = true;  // the initial deployment counts toward the once-per-war "gang cannot spawn" note
     ctx->reserve = ctx->animals;  // 0.5.13 review M1: every ped this deployment still has to spawn is in flight
     for (int i = 0; i < g_planCount; ++i) ctx->reserve += g_plans[i].count;
     addWaveReserve(epoch, ctx->reserve);
@@ -15283,7 +15658,10 @@ void stopWar(const char* reason) {
     for (int i = 0; i < kSideCount; ++i) deathsPer[i] = g_deathsByFaction[i];
     const double firstDeath = g_firstDeathTime;
     const int pushes = g_pushes;
-    const int wavesSent = g_wavesSent;
+    const int wavesSent = g_wavesSent.load();
+    const int waveEmpty = g_waveEmpty.load();
+    const int wavesOther = g_wavesToOtherSide;
+    const int modelPauses = g_modelPauses.load(), modelRecoveries = g_modelRecoveries.load();
     const int spawned = g_spawnedTotal;
     const int carsSent = g_carsSent, carsArrived = g_carsArrived;
     const int carsGaveUp = g_carsGaveUp, carsUnloaded = g_carsUnloaded;
@@ -15376,6 +15754,12 @@ void stopWar(const char* reason) {
     ++g_warEpoch;
     for (int i = 0; i < kMaxFactions; ++i) g_launcherPermits[i].store(0);  // this war's permits are void now
     resetWaveReserve(g_warEpoch.load());  // 0.5.13 review M1: queued waves/relocates will drop on their epoch check
+    // 0.5.13-dev reinforcements fix: no pending deployment retry survives the war (the retry job, if queued, is stale).
+    for (int i = 0; i < kMaxFactions; ++i) {
+        g_deployRetryPending[i].store(0);
+        g_sidePausedSince[i] = -1.0;
+    }
+    g_deployRetryAnimals.store(0);
     // 0.5.13 gear accuracy: drop the tier-4 gang boost state at war stop (the next war starts clean). g_escTier
     // is deliberately left alone here (it is not this lane's state; startWar sets it afresh).
     g_gangAccBoosted = 0;
@@ -15479,6 +15863,10 @@ void stopWar(const char* reason) {
              pushes, wavesSent, spawned, deathsPer[0], deathsPer[1], deathsPer[2], deathsPer[3],
              alivePer[kPoliceFaction], deathsPer[kPoliceFaction], deathsPer[kAnimalFaction],
              coverActive() ? "on" : "off");
+    // 0.5.13-dev reinforcements fix: one line per war for the slow/failing spawn model handling.
+    logf(KEROSENE_LOG_INFO,
+         "reinforcements: model pauses %d, recoveries %d, waves given to another side %d, empty waves %d", modelPauses,
+         modelRecoveries, wavesOther, waveEmpty);
     logf(KEROSENE_LOG_INFO, "results: ped_accuracy %d ok/%d failed, blip_colour %d ok/%d failed, wanted_clear %d",
          g_accuracyOk, g_accuracyFailed, g_blipColourOk, g_blipColourFailed, g_wantedClears);
     logf(KEROSENE_LOG_INFO, "cars sent %d, arrived %d, gave up %d, unloaded %d", carsSent, carsArrived, carsGaveUp,
@@ -17117,18 +17505,42 @@ void updateWaves(double dt) {
     // Skip an anchor whose recent wave met no safe spawn point (kWaveAnchorCooldownS); if every faction is waiting,
     // skip this interval and try again next time. The faction with the fewest fighters alive goes first, so a side
     // that fell short gets the first reinforcement. Waves never exceed Max alive, Max total, the ped cap or reserves.
-    int faction = -1;
-    int fewest = 0;
+    // 0.5.13-dev reinforcements fix: a faction whose spawn models are all paused/excluded right now is skipped too
+    // (pure pick in spawn_backoff.h) and the wave goes to the next eligible side; once the pause ends the short
+    // side is the fewest alive again and goes first. The anchor cooldown is untouched by a pause. While one side is
+    // paused the other may take its turns, but every wave is still bounded by Max alive, Max total, the ped cap
+    // and the reserves, so the paused side cannot be buried beyond the Max alive limit.
+    int aliveNow[kMaxFactions] = {};
+    bool cooling[kMaxFactions] = {};
+    bool blockedNow[kMaxFactions] = {};
     const double now = g_elapsed;
-    for (int i = 0; i < g_planCount; ++i) {
-        if (now < g_waveAnchorCooldownUntil[i].load()) continue;
-        const int n = factionAlive(i);
-        if (faction < 0 || n < fewest) {
-            faction = i;
-            fewest = n;
-        }
+    const double steady = steadyNowSeconds();
+    bool anyBlocked = false;
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
+        aliveNow[i] = factionAlive(i);
+        cooling[i] = now < g_waveAnchorCooldownUntil[i].load();
+        bool paused = false;
+        blockedNow[i] = planModelsBlocked(g_plans[i], steady, &paused);
+        if (blockedNow[i] && !cooling[i]) anyBlocked = true;
     }
+    const int natural = spawnbackoff::pickWaveNatural(g_planCount, aliveNow, cooling);
+    const int faction = spawnbackoff::pickWaveFaction(g_planCount, aliveNow, cooling, blockedNow);
     if (faction < 0) return;
+    if (faction != natural) {
+        ++g_wavesToOtherSide;
+        if (!g_wavePauseLogged || now - g_wavePauseLogAt >= 30.0) {
+            g_wavePauseLogged = true;
+            g_wavePauseLogAt = now;
+            logf(KEROSENE_LOG_INFO,
+                 "wave: faction %d skipped (spawn models paused or excluded); wave given to faction %d", natural,
+                 faction);
+        }
+    } else if (anyBlocked && (!g_wavePauseLogged || now - g_wavePauseLogAt >= 30.0)) {
+        g_wavePauseLogged = true;
+        g_wavePauseLogAt = now;
+        logf(KEROSENE_LOG_INFO, "wave: a faction is skipped (spawn models paused or excluded); wave given to faction %d",
+             faction);
+    }
 
     KeroVec3 centre = g_zoneCentre;
     if (g_zoneMode == 1 && g_api->player_pos(g_api->context, &centre) != KEROSENE_OK) centre = g_zoneCentre;
@@ -17157,8 +17569,31 @@ void updateWaves(double dt) {
         releaseWaveReserve(ctx->epoch, count);
         delete ctx;
         logLine(KEROSENE_LOG_WARNING, "reinforcement job not queued.");
-    } else {
-        ++g_wavesSent;
+    }
+    // 0.5.13-dev reinforcements fix: the wave is counted in waveJob once it really spawned somebody (not here:
+    // a posted job may be cancelled by a war stop or make nobody).
+}
+
+// UI tick: keeps g_sidePausedSince per plan faction. A plan faction with nobody alive is "waiting", not beaten,
+// while its models are paused now (or answered paused within kSidePauseGraceS: the pause clock is the worker's),
+// or its deployment retry for paused models is pending. updateStatusEnd lets it wait at most
+// spawnbackoff::kPausedSideWaitS (180 s); after that the war ends normally. Pure predicate: spawn_backoff.h.
+constexpr double kSidePauseGraceS = 20.0;
+void updatePausedSideClock() {
+    const double steady = steadyNowSeconds();
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
+        bool waiting = false;
+        if (factionAlive(i) == 0) {
+            bool pausedNow = false;
+            const bool blocked = planModelsBlocked(g_plans[i], steady, &pausedNow);
+            const bool recently = g_elapsed - g_sidePausedBlockedAt[i].load() < kSidePauseGraceS;
+            const bool pending = g_deployRetryPending[i].load() > 0;
+            waiting = (blocked && pausedNow) || recently || pending;
+        }
+        if (!waiting)
+            g_sidePausedSince[i] = -1.0;
+        else if (g_sidePausedSince[i] < 0.0)
+            g_sidePausedSince[i] = g_elapsed;
     }
 }
 
@@ -17176,8 +17611,20 @@ void updateStatusEnd(double dt) {
         for (int i = 0; i < g_planCount && i < kMaxFactions; ++i)
             if (noSafeMask & (1u << unsigned(i))) sideNeverDeployed = true;
         if (g_animalCount > 0 && (noSafeMask & (1u << unsigned(kAnimalFaction)))) sideNeverDeployed = true;
+        // 0.5.13-dev reinforcements fix: a side that is only waiting for its paused spawn models (see
+        // updatePausedSideClock) is not called beaten yet; the wait is bounded by spawnbackoff::kPausedSideWaitS
+        // (180 s of g_elapsed), so the war cannot hang on a model that never recovers.
+        bool sideWaiting = false, sidePaused = false;
+        for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
+            if (g_sidePausedSince[i] < 0.0 || factionAlive(i) != 0) continue;
+            if (spawnbackoff::pausedSideWait(true, g_elapsed - g_sidePausedSince[i])) sideWaiting = true;
+            else sidePaused = true;
+        }
+        if (groups > 0 && sideWaiting) return;
         if (groups == 0)
             stopWar("War over: no side left standing.");
+        else if (sidePaused)
+            stopWar("War over: one side left standing; the other side's spawn models kept failing.");
         else if (sideNeverDeployed)
             stopWar("War over: one side left standing; the other side could not be deployed (no safe spawn point).");
         else
@@ -19544,7 +19991,7 @@ void tickWar(double dt) {
                  "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d ambient %d, "
                  "backup %d wanted %d score %s heat %s cops %d busters %d, ally %d hostile %d/%d, "
                  "no-gun %d melee %d unarmed %d",
-                 g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
+                 g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent.load(), activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier(), truceOn, trucePol,
                  truceHold, g_truceAmbient, backupTelOn, wanted, scoreText, heatText, backupTelCops, backupTelBusters,
                  g_wantedAllyActive ? 1 : 0, g_hostileDetected, g_hostileCorrected, meleeTel + unarmedTel, meleeTel,
@@ -19555,7 +20002,7 @@ void tickWar(double dt) {
                  "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d ambient %d, "
                  "backup %d wanted %d score %s heat %s cops %d busters %d, ally %d hostile %d/%d, "
                  "no-gun %d melee %d unarmed %d",
-                 g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
+                 g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent.load(), activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, truceOn, trucePol, truceHold,
                  g_truceAmbient, backupTelOn, wanted, scoreText, heatText, backupTelCops, backupTelBusters,
                  g_wantedAllyActive ? 1 : 0, g_hostileDetected, g_hostileCorrected, meleeTel + unarmedTel, meleeTel,
@@ -19581,6 +20028,8 @@ void tickWar(double dt) {
         const long long t0 = qpcNow();
         updateMoving(dt);  // 0.5.7: rolling detection, skirmish lifecycle and spawn posts (before the wave gates)
         updateWaves(dt);
+        updatePausedSideClock();
+        deployRetryPass();  // 0.5.13-dev reinforcements fix: bounded retry for peds a paused model left undeployed
         updateCarWaves(dt);
         updateAirWaves(dt);
         tms.waves += qpcMs(t0, qpcNow());
@@ -19653,8 +20102,10 @@ void tickWar(double dt) {
         if (g_spawnFailed && g_fighters.empty()) {
             g_spawnFailed = false;
             const bool noSafe = g_spawnNoSafe.exchange(false);
+            const bool pausedOut = g_spawnFailedPaused.exchange(false);
             stopWar(noSafe ? "Ped War: no safe place to spawn peds here."
-                           : "Ped War: no peds could be spawned here.");
+                           : pausedOut ? "Ped War: peds could not be spawned here (spawn models kept failing)."
+                                       : "Ped War: no peds could be spawned here.");
             return;
         }
         updateStatusEnd(dt);
@@ -20086,6 +20537,9 @@ struct AllySpawnResult {
     bool areaValid = false;
     float areaCx = 0.f, areaCy = 0.f, areaR = 0.f;
     bool noSafe = false;  // the host returned KEROSENE_NOT_FOUND: no safe place to spawn the rest of this stage
+    // 0.5.13-dev reinforcements fix: the stage stopped because the ally spawn models are paused/excluded (or the
+    // job probe budget was spent). Distinct from noSafe; bounded (no retry stage: it would only hit the pause).
+    bool paused = false;
 };
 struct AllyCleanCtx {
     std::vector<KeroHandle> handles;
@@ -20096,6 +20550,7 @@ std::deque<AllySpawnResult> g_allySpawnedQ;
 bool g_allyRoomWarned = false;
 bool g_allyNoSafeNoted = false;
 bool g_allyNoSafeSeen = false;  // a stage answered NOT_FOUND this encounter (kept: a call retries before it ends)
+bool g_allyPausedNoted = false; // 0.5.13-dev reinforcements fix: the paused-model ally note was shown this encounter
 double g_allyPollTimer = 0.0;
 bool g_allyActive = false;
 uint32_t g_allySide = 0;
@@ -20163,13 +20618,15 @@ void allySpawnJob(void* user) {
     plan.modelCount = ctx->modelCount;
     std::vector<Fighter> out;
     bool noSafe = false;
+    bool paused = false;     // 0.5.13-dev reinforcements fix: ally spawn models paused (or job budget spent)
     bool notActive = false;  // addon deactivated mid-spawn: drop this batch without queueing or counting it
+    const double jobStartAt = steadyNowSeconds();
     if (plan.modelCount > 0) {
         for (int i = 0; i < ctx->count; ++i) {
             SpawnSide ss = ctx->ss;
             ss.allyIndex = i;  // breadcrumb tag; playerPos was snapshotted on the UI side
             const int32_t rc = spawnOne(plan, i, ctx->planIdx, ctx->anchor, 1.f, 5.f, ctx->anchors, ctx->epoch,
-                                        false, ss, out);
+                                        false, ss, out, jobStartAt);
             if (rc == KEROSENE_NOT_FOUND) {
                 noSafe = true;
                 break;
@@ -20177,6 +20634,12 @@ void allySpawnJob(void* user) {
             if (rc == KEROSENE_LIMIT) break;
             if (rc == KEROSENE_NOT_ACTIVE) {
                 notActive = true;
+                break;
+            }
+            if (rc == kRcModelPaused) {
+                // 0.5.13-dev reinforcements fix: nothing was probed (paused models) or the budget is gone. Stop this
+                // stage with what already spawned, counted short below; bounded, never a probe loop.
+                paused = true;
                 break;
             }
         }
@@ -20205,6 +20668,7 @@ void allySpawnJob(void* user) {
         r.areaCy = ctx->areaCy;
         r.areaR = ctx->areaR;
         r.noSafe = noSafe;
+        r.paused = paused;
         g_allySpawnedQ.push_back(std::move(r));
     }
     delete ctx;
@@ -20782,6 +21246,19 @@ void allyDrainSpawnResults(bool adopt) {
                          "ally: no-safe at stage %d (asked %d, spawned %d, missing %d): retry stages used up, %d short",
                          g_allyStage, r.asked, int(r.fs.size()), missing, todo);
             }
+        } else if (r.paused) {
+            // 0.5.13-dev reinforcements fix: an ally spawn model failed and is paused (or the job budget was spent).
+            // Bounded: nothing is retried for this stage (a retry would only meet the pause); the missing allies
+            // stay counted short, and the player is told once per encounter, truthfully, without the no-safe note.
+            logf(KEROSENE_LOG_WARNING,
+                 "ally: spawn model paused at stage %d (asked %d, spawned %d, missing %d); not retried, %d short",
+                 g_allyStage, r.asked, int(r.fs.size()), missing, g_allyShort);
+            if (missing > 0 && !g_allyPausedNoted) {
+                g_allyPausedNoted = true;
+                logLine(KEROSENE_LOG_WARNING, "ally: a spawn model is resting; missing allies are not retried");
+                note("Ped War: some allies could not come; their spawn model failed and is resting a while. Try again "
+                     "shortly.");
+            }
         }
     }
 }
@@ -20895,6 +21372,7 @@ void startAllyAssist(const char* how) {
         g_allyStageTotal = stageTotal;
         g_allyRetryStagesLeft = kAllyRetryStages;
         g_allyNoSafeSeen = false;
+    g_allyPausedNoted = false;
     }
     ++g_allyGen;  // new encounter generation: any stale in-flight spawn result is despawned, never adopted
     g_allyRoomWarned = false;
@@ -21412,16 +21890,45 @@ bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
     if (!handleValid(h)) return false;
     for (int i = 0; i < g_huntArrivalCount; ++i)
         if (sameHandle(g_huntArrival[i].h, h)) return false;
+    for (int i = 0; i < g_huntArrivalRetiredCount; ++i)
+        if (sameHandle(g_huntArrivalRetired[i], h)) return false;  // evicted/untracked earlier: never counted twice
+    // 0.5.13-dev reinforcements fix: the table is bounded; a new arrival takes a free slot, else the oldest
+    // finished slot is reused (first order given and share reached, or the ped is gone). What the replaced entry
+    // already earned stays exact in the war totals: a done arrival was timed when its first order landed, one
+    // that never got an order counts as never served. With no reusable slot the candidate still counts as seen
+    // and never served, and is not tracked (the totals add up: seen = timed + gone + out of leash + never).
+    int slot = -1;
     if (g_huntArrivalCount < kHuntArrivalMax) {
-        g_huntArrival[g_huntArrivalCount].h = h;
-        g_huntArrival[g_huntArrivalCount].at = g_huntNow;
-        g_huntArrival[g_huntArrivalCount].done = false;
-        g_huntArrival[g_huntArrivalCount].batch = true;
-        g_huntArrival[g_huntArrivalCount].retryAt = 0.0;
-        g_huntArrival[g_huntArrivalCount].topped = false;
-        g_huntArrival[g_huntArrivalCount].zeroServes = 0;
-        g_huntArrival[g_huntArrivalCount].nextZeroAt = 0.0;
-        ++g_huntArrivalCount;
+        slot = g_huntArrivalCount++;
+    } else {
+        trucearrivals::ArrivalSlot slots[kHuntArrivalMax];
+        for (int i = 0; i < kHuntArrivalMax; ++i) {
+            const HuntArrival& a = g_huntArrival[i];
+            KeroVec3 tmp{};
+            const bool gone = !huntArrivalLivePos(a.h, tmp);
+            slots[i].used = true;
+            slots[i].at = a.at;
+            slots[i].reusable = trucearrivals::arrivalReusable(a.done, a.topped, gone);
+        }
+        slot = trucearrivals::arrivalSlotFor(slots, kHuntArrivalMax, nullptr);
+        // The handle leaving the table (the evicted entry, or this candidate when no slot is reusable) is
+        // remembered in the retired ring, so the same ped is never counted as a new arrival a second time.
+        const KeroHandle leaving = slot >= 0 ? g_huntArrival[slot].h : h;
+        if (slot >= 0 && trucearrivals::arrivalEvicted(g_huntArrival[slot].done) == trucearrivals::EV_NEVER)
+            ++g_huntArriveNever;
+        if (slot < 0) ++g_huntArriveNever;  // seen, never served, not tracked (table full of live unfinished arrivals)
+        if (g_huntArrivalRetiredNext >= 0 && g_huntArrivalRetiredNext < trucearrivals::kArrivalRetiredMax) {
+            g_huntArrivalRetired[g_huntArrivalRetiredNext] = leaving;
+            if (g_huntArrivalRetiredCount < trucearrivals::kArrivalRetiredMax) ++g_huntArrivalRetiredCount;
+            g_huntArrivalRetiredNext = trucearrivals::arrivalRetireNext(g_huntArrivalRetiredNext);
+        }
+    }
+    if (slot >= 0) {
+        HuntArrival& a = g_huntArrival[slot];
+        a = HuntArrival{};
+        a.h = h;
+        a.at = g_huntNow;
+        a.batch = true;
     }
     ++g_huntArrivalsSeen;
     ++g_arrivalPendCount;
@@ -21719,10 +22226,6 @@ bool huntIdleCheck(Fighter& f, bool ally, const KeroHandle& tgt, const KeroVec3&
 bool huntSwitchToNearPolice(Fighter& f, HuntClaims& claims, int perLimit, const KeroVec3& tpos) {
     if (!g_api) return false;
     if (!handleValid(f.huntTarget)) return false;
-    KeroPedInfoV1 pi{};
-    pi.size = sizeof pi;
-    if (hostPedInfo(f.h, &pi) != KEROSENE_OK || !pi.alive) return false;
-    if (!(pi.flags & KEROSENE_PEDFLAG_IN_COMBAT)) return false;
     const float d = dist3(f.pos, tpos);
     bool oldIsArrival = false;
     for (int i = 0; i < g_huntArrivalCount && !oldIsArrival; ++i)
@@ -21753,6 +22256,12 @@ bool huntSwitchToNearPolice(Fighter& f, HuntClaims& claims, int perLimit, const 
     if (!handleValid(best) || sameHandle(best, f.huntTarget)) return false;
     if (!trucearrivals::nearerPoliceSwitch(d, bestD, g_huntNow - f.huntSwitchAt)) return false;  // saving + hold
     if (claims.get(best) >= perLimit && bestD > kHuntSwitchBesideM) return false;  // crowded, and not beside him
+    // 0.5.13-dev reinforcements review: the cheap distance scan runs first; only a candidate that passed the
+    // distance, hold and crowding checks reads the hunter's own ped_info (alive and IN_COMBAT).
+    KeroPedInfoV1 pi{};
+    pi.size = sizeof pi;
+    if (hostPedInfo(f.h, &pi) != KEROSENE_OK || !pi.alive) return false;
+    if (!(pi.flags & KEROSENE_PEDFLAG_IN_COMBAT)) return false;
     if (!bestIsFighter) {
         KeroVec3 vp{};
         if (!huntTargetPos(f, false, best, vp, true)) return false;  // live ped_info check for an ambient officer
@@ -22099,6 +22608,8 @@ void huntArrivalFinalize() {
         else ++g_huntArriveNever;
     }
     g_huntArrivalCount = 0;
+    g_huntArrivalRetiredCount = 0;
+    g_huntArrivalRetiredNext = 0;
     g_huntArrivePassAt = -1e9;
 }
 // 0.5.13-dev review 3 (unverified in game): why 258 moves for 16 arrivals happened. 0f30b37 served any arrival
@@ -22538,6 +23049,8 @@ void truceCeasefireBegin() {
     g_truceCheckCursor = 0;
     g_truceClearEpoch = g_warEpoch;
     g_huntArrivalCount = 0;  // arrival table: fresh per truce (war totals stay cumulative)
+    g_huntArrivalRetiredCount = 0;
+    g_huntArrivalRetiredNext = 0;
     g_truceFixLogAt = -1e9;
     if (!g_truceActive || !g_warPoliceTruce || !g_api) return;
     for (Fighter& f : g_fighters) f.truceSuspectAt = -1.0;  // review 3 (e): no suspicion carried into a new truce
@@ -23250,13 +23763,11 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_meleeFallbackGiven = 0;
     g_meleeFallbackFailed = 0;
     logSessionWeaponSummary();
-    // pw-female lane: the model-fail memo and the per-faction gender warnings are session-scoped too.
+    // 0.5.13-dev reinforcements fix: the model pause memo and the per-faction gender warnings are session-scoped too.
     {
         std::lock_guard<std::mutex> lock(g_modelFailMutex);
         for (int i = 0; i < g_modelFailUsed; ++i) g_modelFails[i] = ModelFail{};
         g_modelFailUsed = 0;
-        g_modelBlacklisted = 0;
-        g_modelFailSummaryLogged = false;
     }
     for (int i = 0; i < kMaxFactions; ++i) g_genderWarnLogged[i] = false;
     g_warActive = false;
