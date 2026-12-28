@@ -170,5 +170,12 @@ inline int arrivalEvicted(bool done, bool live, bool insideLeash) {
 }
 constexpr int kArrivalRetiredMax = 64;
 inline int arrivalRetireNext(int next) { return (next + 1) % kArrivalRetiredMax; }
+// Retired arrivals remember an evicted handle only briefly. KeroHandle is opaque and carries no generation
+// guarantee we can rely on, so an entry older than this is ignored and a reused handle is not mistaken for the
+// retired ped. Long enough to bridge the same tick's arrival re-scan without pinning a recycled handle for the war.
+constexpr double kArrivalRetiredAgeS = 15.0;
+inline bool arrivalRetiredActive(double retiredAtS, double nowS) {
+    return nowS >= retiredAtS && (nowS - retiredAtS) <= kArrivalRetiredAgeS;
+}
 
 }  // namespace trucearrivals

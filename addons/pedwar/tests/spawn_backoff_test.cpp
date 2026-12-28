@@ -56,15 +56,22 @@ int main() {
         CHECK(noteFailure(p, false, 200000.0) == 0.0);
         CHECK(availability(p, 200000.0) == AV_INVALID);
     }
-    // Probe budget per job: a job may probe while it has spent under kJobProbeBudgetS (< 2 host timeouts of 12 s).
-    CHECK(kJobProbeBudgetS == 24.0);
+    // Probe budget per job: one full host timeout (12 s) must still fit in kJobProbeBudgetS (~13 s), so a job
+    // can hold the single worker for about one slow probe, never two 12 s timeouts.
     CHECK(jobMayProbe(0.0, 9999.0));  // no job start given (tests / standalone call): no budget applied
-    CHECK(jobMayProbe(100.0, 100.0));  // first probe
-    CHECK(jobMayProbe(100.0, 111.9));
-    CHECK(jobMayProbe(100.0, 112.0));   // after one timeout: one more probe allowed
-    CHECK(jobMayProbe(100.0, 123.9));
-    CHECK(!jobMayProbe(100.0, 124.0));  // two timeouts spent: no third probe in this job
+    // Constants are checked through behaviour: the last allowed start keeps one full host timeout inside the budget,
+    // and even 0.1 s later it already fails (24 s budget + 12 s timeout would still allow this probe).
+    CHECK(jobMayProbe(100.0, 100.0 + (kJobProbeBudgetS - kHostSpawnTimeoutS)));
+    CHECK(!jobMayProbe(100.0, 100.0 + (kJobProbeBudgetS - kHostSpawnTimeoutS) + 0.1));
+    CHECK(jobMayProbe(100.0, 100.0));  // first probe at once
+    CHECK(jobMayProbe(100.0, 100.9));
+    CHECK(jobMayProbe(100.0, 101.0));   // last start that still leaves a full 12 s timeout within 13 s
+    CHECK(!jobMayProbe(100.0, 101.1));  // less than 12 s left: no new probe
+    CHECK(!jobMayProbe(100.0, 112.0));  // the first probe timed out at 12 s: no second slow probe in this job
     CHECK(!jobMayProbe(100.0, 130.0));
+    CHECK(!jobMayProbe(100.0, 99.0));   // clock went backwards: do not start a probe
+    // A re-posted batch gets a new job start (after yielding to other queued jobs) and may probe again.
+    CHECK(jobMayProbe(113.0, 113.0));
     // Wave pick: fewest alive first; a cooling or blocked faction is skipped; the natural pick ignores blocked.
     {
         const int alive[3] = {5, 9, 2};
@@ -116,6 +123,16 @@ int main() {
     CHECK(!sideWaitElapsed(179.9));
     CHECK(sideWaitElapsed(180.0));
     CHECK(sideWaitElapsed(500.0));
+    // Last standing: only a side that never fielded anyone waits; fielded+wiped-out never waits on pending peds.
+    CHECK(sideWaitingLastStand(true, 3, 0) == false);
+    CHECK(sideWaitingLastStand(true, 0, 2) == false);
+    CHECK(sideWaitingLastStand(false, 3, 0) == true);
+    CHECK(sideWaitingLastStand(false, 0, 2) == true);
+    CHECK(sideWaitingLastStand(false, 0, 0) == false);
+    // A fielded wiped-out side with pending peds ends at once; the 180 s bound only applies to never-fielded sides.
+    CHECK(pausedSideWait(sideWaitingLastStand(true, 3, 0), 10.0) == false);
+    CHECK(pausedSideWait(sideWaitingLastStand(false, 3, 0), 10.0) == true);
+    CHECK(pausedSideWait(sideWaitingLastStand(false, 3, 0), 180.0) == false);
 
     // Wave finish accounting (review 1): an 8-ped wave in 3 + 3 + 2 chunks with 12 pending deployment peds.
     {
@@ -168,6 +185,18 @@ int main() {
     CHECK(crewOutcome(2, false, 2, 2) == CO_NO_VEHICLE);
     CHECK(crewOutcome(0, true, 0, 2) == CO_NONE_ASKED);
     CHECK(crewOutcome(0, true, 2, 0) == CO_NONE_ASKED);
+    // Crew model choice: a gendered gang whose own models are all paused skips the spawn; category fallback only
+    // for plans that never had a specific model or the existing explicit-failed cache.
+    CHECK(crewPick(true, false, 1, 3, 0) == CP_PAUSED_SKIP);     // female-only gang, every model paused
+    CHECK(crewPick(true, false, 2, 3, 0) == CP_PAUSED_SKIP);     // male-only gang, every model paused
+    CHECK(crewPick(true, false, 1, 3, 1) == CP_EXPLICIT);        // one model ready
+    CHECK(crewPick(true, false, 1, 0, 0) == CP_CATEGORY);        // never had a specific crew model
+    CHECK(crewPick(true, false, 0, 3, 3) == CP_CATEGORY);        // Mixed plan
+    CHECK(crewPick(true, true, 1, 3, 0) == CP_CATEGORY);         // explicit-call-failed cache still falls back
+    CHECK(crewPick(false, false, 1, 3, 3) == CP_CATEGORY);       // no gender crew API
+    CHECK(crewModelInvalidByBadArg(true, true));                  // BAD_ARG + category worked: exclude
+    CHECK(!crewModelInvalidByBadArg(true, false));                // not proven: pause only
+    CHECK(!crewModelInvalidByBadArg(false, true));
 
     // Retry allowance (review 4): min of Max alive room and spawnRoom, split fewest-alive first, animals last.
     CHECK(retryRoom(10, 4) == 4);
@@ -175,6 +204,23 @@ int main() {
     CHECK(retryRoom(0, 40) == 0);
     CHECK(retryRoom(-5, 40) == 0);
     CHECK(retryRoom(10, -1) == 0);
+    // Live re-limit: two free slots (Max alive=20, alive=18), retry posted with allowance 2, wave of 2 posts first.
+    // While the wave holds its reserve: death room 0, total room 0 -> retry takes 0 (pending stays).
+    CHECK(retryRoom(20 - 18 - 0 - 2, 0) == 0);
+    CHECK(retryLiveAllowance(2, 0) == 0);
+    // Once the wave's 2 peds are committed pending (not yet drained): alive room 0, spawn room 0 -> still 0.
+    CHECK(retryRoom(20 - 18 - 2 - 0, 20 - 20) == 0);
+    CHECK(retryLiveAllowance(2, retryRoom(20 - 18 - 2, 20 - 20)) == 0);
+    // The retry alone sees the 2 slots and may take 2.
+    CHECK(retryLiveAllowance(2, retryRoom(2, 2)) == 2);
+    CHECK(retryLiveAllowance(5, retryRoom(2, 10)) == 2);  // re-limit can only shrink the posted allowance
+    CHECK(retryLiveAllowance(2, retryRoom(10, 10)) == 2);
+    CHECK(retryLiveAllowance(0, retryRoom(10, 10)) == 0);
+    // Per-batch: own carried reserve is not double-counted against itself; batch may spawn at most room now.
+    CHECK(retryBatchAllowance(4, 4) == 4);
+    CHECK(retryBatchAllowance(4, 2) == 2);
+    CHECK(retryBatchAllowance(4, 0) == 0);
+    CHECK(retryBatchAllowance(0, 4) == 0);
     {
         const int alive[2] = {10, 2};
         const int pending[2] = {5, 4};

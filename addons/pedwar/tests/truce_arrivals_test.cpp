@@ -263,6 +263,11 @@ int main() {
         int next = 0;
         for (int i = 0; i < kArrivalRetiredMax; ++i) next = arrivalRetireNext(next);
         CHECK(next == 0);  // ring comes back to start after kArrivalRetiredMax writes
+        // Retired handles expire by age so a reused ped handle cannot match an old eviction forever.
+        CHECK(arrivalRetiredActive(100.0, 100.0));                 // just retired
+        CHECK(arrivalRetiredActive(100.0, 100.0 + kArrivalRetiredAgeS));  // boundary still active
+        CHECK(!arrivalRetiredActive(100.0, 100.0 + kArrivalRetiredAgeS + 0.1));  // expired: reused handle allowed
+        CHECK(!arrivalRetiredActive(100.0, 99.0));                 // clock before retirement: not active
     }
     std::printf("truce_arrivals_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

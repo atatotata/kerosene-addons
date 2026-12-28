@@ -54,13 +54,17 @@ inline int noteSuccess(Pause& p) {
     return had;
 }
 
-// Probe budget for one spawn job: after a failed probe the job may try another model only while it has spent less
-// than kJobProbeBudgetS since the job started. One timeout is the host's 12 s wait, so a job can spend at most
-// two of them, never one per model of a 9-model pool.
-constexpr double kJobProbeBudgetS = 24.0;
+// Probe budget for one spawn job: the job may start a probe only while a full host slow-probe wait still fits in
+// kJobProbeBudgetS since the job started. One timeout is the host's 12 s wait, so a job can hold the worker for
+// at most about 13 s of probing (one full slow probe) and fast failures can still try another model while ~1 s of
+// headroom is left. After a timeout no second probe starts in the same job; a re-posted batch gets a fresh job
+// start only after it queues behind other jobs.
+constexpr double kHostSpawnTimeoutS = 12.0;
+constexpr double kJobProbeBudgetS = 13.0;
 inline bool jobMayProbe(double jobStartS, double nowS) {
     if (jobStartS <= 0.0) return true;
-    return (nowS - jobStartS) < kJobProbeBudgetS;
+    const double elapsed = nowS - jobStartS;
+    return elapsed >= 0.0 && elapsed + kHostSpawnTimeoutS <= kJobProbeBudgetS;
 }
 
 // Wave selection: the cooling-down-free, spawnable faction with the fewest alive goes first (-1 if none).
@@ -95,6 +99,11 @@ inline bool sideWaitingDeploy(int pendingPeds, int carriedInFlight) {
     return pendingPeds > 0 || carriedInFlight > 0;
 }
 inline bool sideWaitElapsed(double secondsWaiting) { return secondsWaiting >= kPausedSideWaitS; }
+// Last standing: a side that has already fielded fighters and was wiped out is never waiting, even if some
+// original deployment peds are still pending or carried; only a side that has never fielded anyone waits.
+inline bool sideWaitingLastStand(bool everFielded, int pendingPeds, int carriedInFlight) {
+    return !everFielded && sideWaitingDeploy(pendingPeds, carriedInFlight);
+}
 
 // Wave finish accounting (0.5.13-dev reinforcements review 1): a wave job runs in chunks of kSpawnBatch peds and
 // re-posts itself with the same context, so a wave must be counted once, when it finishes, and pending deployment
@@ -138,12 +147,40 @@ inline int crewOutcome(int rc, bool vehicleValid, int crewRequested, int pedsCap
     return rc < asked ? CO_SHORT : CO_FULL;
 }
 
+// Gendered crew choice: never substitute another gender's or gang's model because a pause blocked the gang's own
+// crew models. A gang whose per-war plan is Female or Male only and has models of that sex skips the vehicle/air
+// spawn while every one of them is paused or excluded. Category fallback stays for plans without a specific crew
+// model (Mixed, no plan, empty gendered pool) and for the existing explicit-call-failed fallback cache.
+enum CrewPick { CP_CATEGORY = 0, CP_EXPLICIT = 1, CP_PAUSED_SKIP = 2 };
+inline int crewPick(bool crewModelApi, bool crewModelFailed, int gender, int genderedModels, int readyModels) {
+    if (!crewModelApi || crewModelFailed) return CP_CATEGORY;
+    if (gender != 1 && gender != 2) return CP_CATEGORY;
+    if (genderedModels <= 0) return CP_CATEGORY;  // never had a specific crew model
+    if (readyModels <= 0) return CP_PAUSED_SKIP;
+    return CP_EXPLICIT;
+}
+// An explicit-call BAD_ARG is proven to be about the crew model only when the category retry with the same
+// vehicle model and arguments made a vehicle; then the crew model key is definitely invalid (exclude, like foot).
+inline bool crewModelInvalidByBadArg(bool explicitBadArg, bool categoryWorked) {
+    return explicitBadArg && categoryWorked;
+}
+
 // Deployment retry allowance (0.5.13-dev reinforcements review 4): what the live limits allow is
 // min(Max alive room, spawnRoom). The worker splits it fewest-alive side first (ties by lower index), each side
 // taking min(pending, allowance left); animals come last. The remainder stays pending for the next retry.
 inline int retryRoom(int maxAliveRoom, int spawnRoomFree) {
     if (maxAliveRoom <= 0 || spawnRoomFree <= 0) return 0;
     return maxAliveRoom < spawnRoomFree ? maxAliveRoom : spawnRoomFree;
+}
+// Live re-limit: the job posted allowance can only shrink (never grow) at take time and per re-posted batch.
+inline int retryLiveAllowance(int postedAllowance, int liveAllowance) {
+    if (postedAllowance <= 0 || liveAllowance <= 0) return 0;
+    return postedAllowance < liveAllowance ? postedAllowance : liveAllowance;
+}
+// Per-batch cap against this job's own remaining carried reserve: 0 means return the reserve to pending.
+inline int retryBatchAllowance(int ownReserve, int liveAllowanceNow) {
+    if (ownReserve <= 0 || liveAllowanceNow <= 0) return 0;
+    return ownReserve < liveAllowanceNow ? ownReserve : liveAllowanceNow;
 }
 // Returns the allowance used; take[] gets one entry per side (zeroed first) and *animalsTake the animals part.
 inline int retryTakeFor(int planCount, const int alive[], const int pending[], int animalsPending, int allowance,
