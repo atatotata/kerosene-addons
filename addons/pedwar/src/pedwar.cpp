@@ -7,6 +7,7 @@
 #include "spawn_backoff.h"  // 0.5.13-dev reinforcements fix: pure model pause ladder, job probe budget, wave pick
 #include "truce_ceasefire.h"  // 0.5.13-dev truce crossfire ceasefire v2: pure two-distance rule for the in-truce detector
 #include "indoor_exit.h"      // 0.5.13-dev indoor hunt exits: pure inside-fighter/outside-target rule
+#include "wanted_surge.h"     // 0.5.13-dev 5-star gang surge: pure trigger level, tempo, grace and coalition rules
 
 #include <algorithm>
 #include <atomic>
@@ -259,6 +260,11 @@ int g_bustersIdx = 1;
 // 0..2 -> 0, 25, 50 % of partner gang fighters are vehicle busters
 const int kBackupRadiusChoices[3] = {150, 200, 250};
 const int kBusterChoices[3] = {0, 25, 50};
+// 5-star gang surge (0.5.13-dev, off by default, unverified in game): while wanted stars are 5 or more in a war with
+// at least one partner (gang or local) faction, the partners become one player-allied coalition against law, an
+// active police truce ends, and uncapped T4 foot waves plus armoured cars and an armed helicopter spawn up to
+// Kerosene's world-ped limit. Ends 5 s after wanted drops below 5 stars or at war stop. Snapshotted at startWar.
+int g_wantedSurge = 0;
 
 // Transport reinforcements (0.4.0, off by default): boats, paradrops, plane landings and trains replace the
 // occasional car wave. g_trMode: 0 Auto (terrain), 1 Cars only, 2 Mixed.
@@ -521,6 +527,7 @@ bool g_sidesMade = false;
 
 struct Fighter {
     KeroHandle h;
+    bool surge = false;  // 0.5.13-dev 5-star gang surge: spawned by a surge wave (log/diagnostic only)
     int faction = 0;
     int type = 0;
     // FT_* of the owning faction, for tier loadouts
@@ -1789,6 +1796,57 @@ std::atomic<int> g_escTier{-1};
 // current weapons/vehicles tier, -1 before the first tick
 int g_escTierLogged = -1;
 // last tier written to the log
+// 0.5.13-dev 5-star gang surge runtime state. UI fiber except g_surgeGear (worker-safe atomic tier override).
+bool g_warWantedSurge = false;  // setting on and this war qualifies (partner faction + wanted read)
+bool g_surgeActive = false;
+std::atomic<int> g_surgeGear{0};  // 1 while the surge forces effective tier 4 (read from worker fibers)
+int g_warBaseCap = 0, g_warBaseMaxAlive = 0;  // caps saved at surge start and restored on end
+double g_surgeBelowSince = -1.0;  // g_elapsed when wanted first read below 5 stars during the surge
+double g_surgeFootTimer = 0.0, g_surgeVehTimer = 0.0, g_surgeAirTimer = 0.0, g_surgeScanTimer = 0.0;
+double g_surgeLogAt = -1e9, g_surgeScanLogAt = -1e9;
+double g_surgeOnAt = 0.0, g_surgeSeconds = 0.0;
+bool g_surgeNoPartnerLogged = false, g_surgePausedLogged = false, g_surgeRoomLogged = false;
+int g_surgeStarts = 0, g_surgeCars = 0, g_surgeAir = 0, g_surgeRearmQueued = 0;
+int g_surgeWaveSerial = 0;
+std::atomic<int> g_surgeWaves{0};    // wave worker increments when a surge wave finishes
+std::atomic<int> g_surgeSpawned{0};  // surge-spawned fighters committed
+size_t g_surgeRearmCursor = 0;
+bool g_surgeRearmComplete = false;
+float g_surgeVehAngle = 0.0f, g_surgeAirAngle = 0.0f;
+bool effectiveSurgeGear() { return g_surgeGear.load() != 0; }
+// Worker-safe: atomics only. Partner (gang/local) faction types get the surge T4 override; law and animals keep
+// the saved escalation tier (g_escTier, -1 when escalation is off).
+bool surgePartnerType(int type) { return type == FT_GANG || type == FT_LOCAL; }
+int effectiveEscTier() { return g_escTier.load(); }
+int effectiveEscTierFor(int type) {
+    if (surgePartnerType(type) && g_surgeGear.load() != 0) return wanted_surge::kSurgeTier;
+    return g_escTier.load();
+}
+// Arm/queue paths branch on the effective tier being set (escalation on, or the surge override for a partner).
+bool surgeTierGearOnFor(int type) { return g_escalation != 0 || (surgePartnerType(type) && g_surgeGear.load() != 0); }
+// Worker-safe: the T4 launcher draw frequency while the surge runs is at least High (index 2); the saved setting
+// (g_launcherFreqIdx) is never changed.
+int launcherFreqIdxForDraw() {
+    int cur = g_launcherFreqIdx.load();
+    if (cur < 0) cur = 0;
+    if (cur > kLauncherFreqCount - 1) cur = kLauncherFreqCount - 1;
+    return wanted_surge::launcherFreqForDraw(cur, effectiveSurgeGear());
+}
+struct SurgeScanState {
+    int phase = 0;  // 0 idle, 1 scan
+    unsigned epoch = 0;
+    bool havePlayer = false;
+    KeroHandle player{};
+    KeroVec3 centre{};
+    float area = 0.0f;
+    int scanCount = 0, scanCursor = 0;
+    KeroHandle scanList[128] = {};
+    int foundCount = 0;
+    KeroHandle found[64] = {};
+    KeroVec3 foundPos[64] = {};
+    float foundDist[64] = {};
+};
+SurgeScanState g_surgeScan;
 // 0.5.13 gear accuracy: tier-4 gang accuracy boost for fighters already alive when the tier reaches 4. UI fiber
 // only; reset at war start and war stop so nothing carries over into the next war.
 constexpr int kGangAccuracyBoostPerTick = 4;  // eligible fighters examined per UI tick (spread, never a whole wave at once)
@@ -2158,6 +2216,7 @@ struct AircraftRun {
     double stateTimer = 0.0, taskTimer = 0.0, watchTimer = 0.0, lowTimer = 0.0;
     float altitude = 0.f, dist = 0.f, spawnDist = 0.f;
     bool exists = true;
+    bool circleShoot = false;  // 0.5.13-dev 5-star gang surge run: circle & shoot regardless of the saved air mode
     // 0.5.13-dev air approach: posOk is set by the first successful vehicle_info watch read. a.pos / a.altitude
     // start at the real spawn point/height (r.spawnPos / r.altitude, never the anchor) and are only overwritten by
     // that read; approach start, near-anchor LAND and the drop check require posOk.
@@ -2247,6 +2306,7 @@ struct AirSpawnResult {
     float altitude = 0.f;
     KeroVec3 spawnPos{};  // 0.5.13-dev air approach: real spawn point (ctx->at), not the anchor
     char model[32] = {};
+    bool circleShoot = false;  // 0.5.13-dev 5-star gang surge: per-run circle & shoot override
 };
 
 struct AirSpawnCtx {
@@ -2261,6 +2321,7 @@ struct AirSpawnCtx {
     KeroVec3 at{};
     float heading = 0.f;
     float spawnDist = 0.f;
+    bool circleShoot = false;  // 0.5.13-dev 5-star gang surge: force circle & shoot for this run only
 };
 
 std::vector<AircraftRun> g_aircraft;
@@ -2301,6 +2362,8 @@ void allyOnShutdown();
 // 0.5.13 manhunt toggle (defined with the manhunt module before buildMenus); early declarations for callers above.
 void manhuntPass(double dt);
 void manhuntClearAll(bool restoreOrders);
+void updateWantedSurge(double dt);   // 0.5.13-dev 5-star gang surge state machine (defined with the surge block)
+void updateSurgeVehicles(double dt); // 0.5.13-dev 5-star gang surge armored car / armed air waves
 constexpr float kAllyManhuntRadius = 150.f;
 constexpr int kHuntAmbientMax = 64;  // unadopted ambient law handles kept from the truce scan for hunting (0.5.13-dev: was 32)
 extern int g_manhunt, g_huntAmbientCount, g_huntOrders, g_huntMoves, g_huntFights, g_huntSearches, g_huntStuckTotal;
@@ -3203,7 +3266,7 @@ uint32_t t4LauncherHashFor(uint32_t triedMask) {
 }
 bool pickT4Weighted(uint32_t triedMask, bool allowLaunchers, T4Pick& out) {
     const uint32_t launcherHash = allowLaunchers ? t4LauncherHashFor(triedMask) : 0u;  // never the fallback if disallowed
-    const int freq = g_launcherFreqIdx.load();  // worker fiber reads the atomic; the menu writes it on the UI fiber
+    const int freq = launcherFreqIdxForDraw();  // worker-safe: saved setting, raised to High while the surge runs
     int total = 0;
     for (int i = 0; i < kT4GunCount; ++i) {
         if (triedMask & (1u << i)) continue;
@@ -3564,19 +3627,22 @@ const int kHeavyEquivTier = 3;  // 0.5.13 (H1)
 // 0.5.13 review 6: tier for an arm item; seated aircrew (flag or recorded seat handle) are capped at T2
 // on every arm path (give, deferred recheck, repair).
 int fallbackGiveTier();
+int fallbackGiveTierFor(int type);
 bool isLauncherRoleHash(uint32_t h);  // defined with the anti-air block below
-int armItemTier(const ArmItem& it, int ctxTier) {
-    const int b = std::max(ctxTier, fallbackGiveTier());
-    return (it.aircrew || isAircrewPed(it.h)) ? std::min(b, 2) : b;
-}
-int fallbackGiveTier() {
-    if (g_escalation) return clampInt(g_escTier.load(), 0, 4);
+int fallbackGiveTierFor(int type) {
+    const int eff = effectiveEscTierFor(type);
+    if (eff >= 0) return clampInt(eff, 0, 4);
     if (warAmmoOn() && hasGiveWeapon()) return kHeavyEquivTier;
     return 0;
 }
+int fallbackGiveTier() { return fallbackGiveTierFor(-1); }
+int armItemTier(const ArmItem& it, int ctxTier) {
+    const int b = std::max(ctxTier, fallbackGiveTierFor(it.type));
+    return (it.aircrew || isAircrewPed(it.h)) ? std::min(b, 2) : b;  // seated aircrew stay capped at T2
+}
 // Name of that loadout for the log line ("T0".."T4", or the Heavy equivalent when escalation is off).
 const char* fallbackGiveName(int tier) {
-    if (!g_escalation && tier == kHeavyEquivTier) return "heavy-equivalent (T3)";
+    if (effectiveEscTier() < 0 && tier == kHeavyEquivTier) return "heavy-equivalent (T3)";
     return kTierNames[clampInt(tier, 0, 4)];
 }
 // Worker fiber: the ped is alive and has nothing in hand. With tryGive the give loadout for the war tier is tried
@@ -3589,7 +3655,7 @@ const char* fallbackGiveName(int tier) {
 int noWeaponFallback(KeroHandle ped, int type, const char* why, bool tryGive, bool countSeen, uint32_t* gunHashOut = nullptr,
                      int32_t carryRounds = -1, bool allowLaunchers = true) {
     if (countSeen) g_armNoWeaponSeen.fetch_add(1);
-    const int giveTier = isAircrewPed(ped) ? std::min(fallbackGiveTier(), 2) : fallbackGiveTier();  // review 3: T2 cap for seated aircrew
+    const int giveTier = isAircrewPed(ped) ? std::min(fallbackGiveTierFor(type), 2) : fallbackGiveTierFor(type);  // review 3: T2 cap for seated aircrew
     if (isAircrewPed(ped)) {
         // 0.5.13-dev air seat guns: seated passengers only get the allowed seat guns (giveWeaponsFor takes the
         // aircrew branch), never the melee bat and never ped_arm_set.
@@ -3805,9 +3871,10 @@ struct SpawnStow {
 };
 int armSpawnedFighter(KeroHandle ped, int type, uint32_t* gunHashOut = nullptr, SpawnStow* stowOut = nullptr) {
     if (!g_api) return WPN_UNKNOWN;
-    if (!g_escalation && warAmmoOn() && hasGiveWeapon()) return armHeavyGive(ped, type, "heavy give", gunHashOut);
-    if (g_escalation) {
-        const int tier = std::max(0, g_escTier.load());
+    const int effTier = effectiveEscTierFor(type);
+    if (effTier < 0 && warAmmoOn() && hasGiveWeapon()) return armHeavyGive(ped, type, "heavy give", gunHashOut);
+    if (effTier >= 0) {
+        const int tier = std::max(0, effTier);
         if (hasGiveWeapon()) {
             bool gave = false;
             uint32_t gh = 0;
@@ -4092,7 +4159,7 @@ void queueAmmoOnly(KeroHandle ped, int type = 0, bool recheckTick = false, uint3
 // 0.5.13 launcher frequency (B): a normal resupply may borrow the T4 launcher share only while the faction's
 // living launcher carriers are below ceil(living fighters x frequency %), at least 1. Everything here is UI-fiber
 // state (g_fighters, g_launcherPermits, g_launcherFreqIdx read atomically), called from queueResupply.
-int launcherFreqPct() { return kLauncherFreqPct[clampInt(g_launcherFreqIdx.load(), 0, kLauncherFreqCount - 1)]; }
+int launcherFreqPct() { return kLauncherFreqPct[clampInt(launcherFreqIdxForDraw(), 0, kLauncherFreqCount - 1)]; }
 bool launcherCarrierCounted(const Fighter& f, int faction) {
     return f.alive && !f.despawned && !f.allyAssist && !f.animal && !f.truceCop && !f.wantedCop && f.faction == faction;
 }
@@ -4136,7 +4203,7 @@ void queueResupply(KeroHandle ped, int type, uint32_t launcherHash = 0, int laun
         Fighter* fp = findFighterByHandle(ped);
         // 0.5.13-dev indoor launcher stow: a fighter holding or owed a stowed launcher, or one read as indoors,
         // gets an ordinary resupply (no new launcher); his launcher is restored separately with its own rounds.
-        if (fp && g_escTier.load() >= 4 && fp->faction >= 0 && fp->faction < kMaxFactions &&
+        if (fp && effectiveEscTierFor(fp->type) >= 4 && fp->faction >= 0 && fp->faction < kMaxFactions &&
             !fp->launcherStowed && !fp->launcherStowPending && g_elapsed >= fp->indoorBlockedUntil) {
             const int faction = fp->faction;
             // 0.5.13 review P1: the fighter being resupplied is excluded from the carrier count, so an existing
@@ -4952,7 +5019,8 @@ void armOrQueue(KeroHandle ped, int type, bool aircrew = false) {
         if (hasGiveWeapon()) queueArm(ped, type, false, 0, true);
         return;
     }
-    if (!g_escalation) {
+    const int effTier = effectiveEscTierFor(type);
+    if (effTier < 0) {
         // 0.5.13 (H1): escalation off with Finite Ammo and ped_give_weapon: the worker gives the Heavy-equivalent
         // loadout and caps it (armHeavyGive); ped_arm_set is only its fallback when every give fails, so the UI
         // fiber does not set the Heavy collection here and the T0 fallback is not reached.
@@ -4969,7 +5037,7 @@ void armOrQueue(KeroHandle ped, int type, bool aircrew = false) {
         return;
     }
     if (!hasGiveWeapon()) {
-        g_api->ped_arm_set(g_api->context, ped, armSetForTier(std::max(0, g_escTier.load())));
+        g_api->ped_arm_set(g_api->context, ped, armSetForTier(std::max(0, effTier)));
         if (warAmmoOn()) queueAmmoOnly(ped, type);
         return;
     }
@@ -5174,7 +5242,7 @@ void armJob(void* user) {
                         else if (st == WW_UNCONFIRMED)
                             w = resolveUnconfirmed(it.h, it.type, "arm set", it.gunHash, false, &gh, itemEpoch, false,
                                                it.launcherRepairTries);
-                        else if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
+                        else if (!surgeTierGearOnFor(it.type) && warAmmoOn() && hasGiveWeapon()) {
                             gaveRan = true;
                             w = armHeavyGive(it.h, it.type, "arm set", &gh);  // 0.5.13 H1: Heavy-equivalent, not T0
                         } else {
@@ -5183,7 +5251,7 @@ void armJob(void* user) {
                             // gets no launcher on this no-weapon give.
                             w = noWeaponFallback(it.h, it.type, "arm set", true, false, &gh, -1, false);
                         }
-                    } else if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
+                    } else if (!surgeTierGearOnFor(it.type) && warAmmoOn() && hasGiveWeapon()) {
                         // 0.5.13 H1: escalation off + Finite Ammo + ped_give_weapon. A gun already in hand is just
                         // capped (OK); "nothing in hand" (BAD_ARG) gives the Heavy-equivalent loadout and caps it.
                         // 0.5.13 re-review M2: with a tracked hash the unconfirmed re-equip / carry-over runs first.
@@ -5766,7 +5834,7 @@ void armJob(void* user) {
                     int w = WPN_UNKNOWN;
                     bool gaveRan = false;
                     const int32_t carry = it.carryRounds >= 0 ? it.carryRounds : -1;
-                    if (g_escalation && hasGiveWeapon()) {
+                    if (surgeTierGearOnFor(it.type) && hasGiveWeapon()) {
                         bool gave = false;
                         // 0.5.13 lane old-gun: a restore (launcher role ended, or launcher gone) never draws a
                         // launcher from the T4 mix, with Finite Ammo on or off: allowLaunchers false, like the
@@ -5781,7 +5849,7 @@ void armJob(void* user) {
                             else if (st == WW_UNKNOWN) w = WPN_UNKNOWN;
                             else w = noWeaponFallback(it.h, it.type, "restore", false, true, &gh, carry, false);
                         }
-                    } else if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
+                    } else if (!surgeTierGearOnFor(it.type) && warAmmoOn() && hasGiveWeapon()) {
                         // Escalation off: the Heavy-equivalent give with the same carry cap (no free full budget).
                         bool gave = false;
                         gaveRan = true;
@@ -5841,13 +5909,13 @@ void armJob(void* user) {
                     int32_t rc = KEROSENE_OK;
                     int w;
                     bool gaveRan = false;
-                    if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
+                    if (!surgeTierGearOnFor(it.type) && warAmmoOn() && hasGiveWeapon()) {
                         // 0.5.13 H1: escalation-off resupply gives the Heavy-equivalent loadout itself (capped),
                         // bat only when every give fails, instead of ped_arm_set + a T0 give-loadout fallback.
                         gaveRan = true;
                         w = armHeavyGive(it.h, it.type, "resupply", &gh);
                     } else {
-                        if (g_escalation && hasGiveWeapon()) {
+                        if (surgeTierGearOnFor(it.type) && hasGiveWeapon()) {
                             gaveRan = true;
                             // 0.5.13 gear-weapons: it.noLaunchers keeps the resupply draw off launchers when the UI
                             // fiber refused the permit (carrier limit reached, or not a tier-4 resupply); a permit
@@ -5859,7 +5927,10 @@ void armJob(void* user) {
                             // 0.5.13-dev air seat guns: ped_arm_set is never used on a seated passenger; the
                             // verification below then uses the allowed seat give path only.
                             if (!seatedAircrew)
-                                g_api->ped_arm_set(g_api->context, it.h, g_escalation ? armSetForTier(ctx->tier) : 2);
+                                g_api->ped_arm_set(g_api->context, it.h,
+                                                   surgeTierGearOnFor(it.type)
+                                                       ? armSetForTier(std::max(0, effectiveEscTierFor(it.type)))
+                                                       : 2);
                             if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());
                         }
                         // 0.5.12: a resupply that left no gun in hand gets the same verification as any arm step.
@@ -6127,7 +6198,7 @@ void armJob(void* user) {
                     bool giveLanded = false;  // lane 1: the upgrade item's new-gun give really landed
                     const int upSideSlotN = pickWeaponIndex(kTierWeapons[0], 2);
                     const uint32_t upSideHashN = upSideSlotN >= 0 ? kTierWeapons[0][upSideSlotN] : 0u;
-                    if ((g_escalation || it.aircrew) && hasGiveWeapon()) {
+                    if ((surgeTierGearOnFor(it.type) || it.aircrew) && hasGiveWeapon()) {
                         bool gave = false;
                         // 0.5.13 (A): the tier current at processing time (g_escTier), not a tier captured when the
                         // item was queued, so coalesced tier rises give the latest tier.
@@ -6156,7 +6227,7 @@ void armJob(void* user) {
                                 w = WPN_RECHECK;
                             } else w = noWeaponFallback(it.h, it.type, "arm", false, true, &gh);
                         }
-                    } else if (!g_escalation && warAmmoOn() && hasGiveWeapon()) {
+                    } else if (!surgeTierGearOnFor(it.type) && warAmmoOn() && hasGiveWeapon()) {
                         // 0.5.13 H1: escalation off + Finite Ammo + ped_give_weapon: Heavy-equivalent give loadout,
                         // capped on the primary; never the T0 fallback while the heavy give is the first try.
                         gaveRan = true;
@@ -6308,7 +6379,7 @@ void pumpArmQueue() {
         delete ctx;
         return;
     }
-    ctx->tier = std::max(0, g_escTier.load());
+    ctx->tier = std::max(0, g_escTier.load());  // escalation floor; armItemTier adds the per-type surge override
     ctx->epoch = g_warEpoch.load();
     if (g_api->post_job(g_api->context, "Ped War: re-arm", armJob, ctx) != KEROSENE_OK) {
         // 0.5.5 review (H1): post_job failed (queue full). Put the popped items back at the front of the queue in
@@ -6594,6 +6665,13 @@ bool sameCamp(int a, int b) { return g_formation == 1 && a < kMaxFactions && b <
 bool areEnemiesEx(int a, bool holdA, int b, bool holdB) {
     if (a == b) return false;  // same faction: a gang's main body and holdout never fight each other
     if (a == kAnimalFaction || b == kAnimalFaction) return true;   // animals stay hostile to everyone
+    // 0.5.13-dev 5-star gang surge: partner (gang/local) factions are one coalition (never enemies), partners fight
+    // every non-partner side (same-camp law factions included); non-partner pairs keep the normal rule below.
+    if (g_surgeActive) {
+        const bool ap = isPartnerFaction(a), bp = isPartnerFaction(b);
+        if (wanted_surge::partnerVsPartnerNeutral(true, ap, bp)) return false;
+        if (wanted_surge::surgeHostile(ap, bp)) return true;
+    }
     if (g_truceActive && g_warPoliceTruce && (a == kPoliceFaction || b == kPoliceFaction)) {
         // 0.5.10: during a truce the truce police and a law war faction are the same police force: they do not
         // fight each other, only partner sides (animals were handled above).
@@ -6799,7 +6877,7 @@ int boostedGangAccuracyRoll() {
 // factionType is the FT_* of the ped's owning faction (carCrewType for the standalone police side and anything
 // outside the plans); -1 means "not a war faction" (ally assist spawns). *boosted (optional) reports whether the
 // roll was the tier-4 gang range, so a Fighter remembers it was already boosted.
-bool gangAccuracyBoostFor(int factionType) { return factionType == FT_GANG && g_escTier.load() >= kGangBoostTier; }
+bool gangAccuracyBoostFor(int factionType) { return factionType == FT_GANG && effectiveEscTierFor(factionType) >= kGangBoostTier; }
 int randomAccuracy(int factionType, bool* boosted = nullptr) {
     const bool boost = gangAccuracyBoostFor(factionType);
     if (boosted) *boosted = boost;
@@ -6864,6 +6942,13 @@ int relationLevelFor(int a, int b) {
     const int aSlot = aHold ? holdoutGangOf(a) : a;
     const int bSlot = bHold ? holdoutGangOf(b) : b;
     if (a == kAnimalFaction || b == kAnimalFaction) return KEROSENE_REL_HATE;  // animals stay hostile to everyone
+    // 0.5.13-dev 5-star gang surge: partner sides (mains and holdout sides) are NEUTRAL to each other and HATE
+    // every non-partner side; everything else keeps the normal matrix.
+    if (g_surgeActive) {
+        const bool ap = isPartnerFaction(aSlot), bp = isPartnerFaction(bSlot);
+        if (wanted_surge::partnerVsPartnerNeutral(true, ap, bp)) return KEROSENE_REL_NEUTRAL;
+        if (ap != bp) return KEROSENE_REL_HATE;
+    }
     if (g_truceActive && g_warPoliceTruce && (a == kPoliceFaction || b == kPoliceFaction)) {
         // 0.5.10: during a truce the truce police side and any law war-faction side are the same police force: they
         // are NEUTRAL to each other and HATE to every partner main and holdout side.
@@ -6923,7 +7008,7 @@ void applyRelations() {
 
 // 0.5.13 wanted alliance: is this plan slot a partner (non-law) war faction allied to a wanted player?
 bool wantedAllyFaction(int slot) {
-    return g_wantedAllyActive && slot >= 0 && slot < g_planCount && isPartnerFaction(slot);
+    return (g_wantedAllyActive || g_surgeActive) && slot >= 0 && slot < g_planCount && isPartnerFaction(slot);
 }
 
 // Player relation level for one owned side index under the current role and wanted alliance. The wanted alliance
@@ -8060,6 +8145,7 @@ struct WaveCtx {
     int noSafeRun = 0;  // consecutive KEROSENE_NOT_FOUND answers in this job (reset on success)
     int made = 0;  // peds this job has spawned (for the relocate lost-count log)
     bool relocate = false;  // posted by relocatePass after reclaiming fighters
+    bool surge = false;  // 0.5.13-dev 5-star gang surge wave: separate counters, never cools normal anchors / pauses
     // 0.5.13-dev reinforcements review 1: the job re-posts itself in chunks of kSpawnBatch with this same context,
     // so the wave tally lives here and the wave is counted once, when it finishes (pure rules: spawn_backoff.h).
     spawnbackoff::WaveTally tally;
@@ -8078,12 +8164,13 @@ void waveJob(void* user) {
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
         bool probeFailed = false;
+        const size_t batchBefore = batch.size();
         const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor,
                                     float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, false, ctx->side,
                                     batch, &failedProbeS, &probeFailed);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
-            noteSpawnLimit();
+            if (!ctx->surge) noteSpawnLimit();  // a surge wave never triggers the normal war's limit stop
             ctx->noSafeRun = 0;
             stopped = true;
             break;
@@ -8101,7 +8188,7 @@ void waveJob(void* user) {
             ctx->noSafeRun = 0;
             stopped = true;
             stoppedByPaused = true;
-            if (probeFailed && ctx->faction >= 0 && ctx->faction < kMaxFactions && !ctx->relocate)
+            if (probeFailed && ctx->faction >= 0 && ctx->faction < kMaxFactions && !ctx->relocate && !ctx->surge)
                 noteGangPaused(ctx->faction, ctx->plan.label, epoch);
             break;
         }
@@ -8111,6 +8198,11 @@ void waveJob(void* user) {
             // kWaveNoSafeBreak consecutive answers stop the wave (reserve released below) and leave this faction out of
             // wave selection for kWaveAnchorCooldownS seconds.
             ++ctx->noSafeRun;
+            if (ctx->surge) {  // surge waves spawn around one moving centre: just stop, never cool normal anchors
+                stopped = true;
+                stoppedByNoSafe = true;
+                break;
+            }
             if (ctx->noSafeRun >= kWaveNoSafeBreak) {
                 stopped = true;
                 stoppedByNoSafe = true;
@@ -8131,7 +8223,11 @@ void waveJob(void* user) {
         if (rc == KEROSENE_OK) {
             ++inBatch;
             ++ctx->made;
-            if (ctx->faction >= 0 && ctx->faction < kMaxFactions) g_gangPausedTries[ctx->faction].store(0);
+            if (ctx->surge) {
+                for (size_t bi = batchBefore; bi < batch.size(); ++bi) batch[bi].surge = true;
+            } else if (ctx->faction >= 0 && ctx->faction < kMaxFactions) {
+                g_gangPausedTries[ctx->faction].store(0);
+            }
         }
     }
     logSpawnBatch(batch, ctx->centre, ctx->anchors);
@@ -8139,6 +8235,7 @@ void waveJob(void* user) {
     // limit, cancelled, stale epoch, failed re-post) leaves it here, once.
     const int committed = int(batch.size());
     commitBatch(batch, epoch);
+    if (ctx->surge) g_surgeSpawned.fetch_add(committed);
     releaseWaveReserve(epoch, committed);
     ctx->reserve = std::max(0, ctx->reserve - committed);
     const bool stale = g_cancelSpawn || epoch != g_warEpoch.load();
@@ -8146,7 +8243,7 @@ void waveJob(void* user) {
     // 0.5.13 spawn balance review fix: the trailing case (the wave's last attempt alone answered no-safe, with no
     // anchor alternatives left) is only a blocked anchor when the wave spawned nothing; a wave that spawned peds
     // ends without cooling its anchor for kWaveAnchorCooldownS.
-    const bool noSafeEnded = !stale && (stoppedByNoSafe || (trailingNoSafe && ctx->made == 0));
+    const bool noSafeEnded = !stale && !ctx->surge && (stoppedByNoSafe || (trailingNoSafe && ctx->made == 0));
     if (noSafeEnded) {
         // Remember the bad anchor so wave selection gives other factions a turn (bounded wait, not permanent).
         if (ctx->faction >= 0 && ctx->faction < kMaxFactions)
@@ -8160,20 +8257,20 @@ void waveJob(void* user) {
             logf(KEROSENE_LOG_WARNING,
                  "spawn: no safe place near faction %d anchor after %d consecutive tries; reinforcement wave stopped (%d of %d not spawned)",
                  ctx->faction, ctx->noSafeRun, notSpawned, ctx->count);
-    } else if (!stale && trailingNoSafe && !ctx->relocate) {
+    } else if (!stale && trailingNoSafe && !ctx->relocate && !ctx->surge) {
         logf(KEROSENE_LOG_INFO,
              "spawn: no safe place for the last %d of %d ped(s) of faction %d wave; wave ended, anchor not cooled "
              "down",
              std::max(0, ctx->count - ctx->made), ctx->count, ctx->faction);
     }
-    if (stoppedByPaused && !stale && !ctx->relocate)
+    if (stoppedByPaused && !stale && !ctx->relocate && !ctx->surge)
         logf(KEROSENE_LOG_INFO,
              "spawn: faction %d wave ended early: spawn models paused, %d of %d ped(s) spawned, anchor not cooled",
              ctx->faction, ctx->made, ctx->count);
     // 0.5.13-dev reinforcements review 1: cover pending deployment peds only with the peds THIS chunk made (a
     // re-posted job runs 3 + 3 + 2 for an 8-ped wave; the old code covered the cumulative 3, 6, 8). Nothing is
     // covered for a stale chunk or a relocation job.
-    if (!stale && !ctx->relocate) {
+    if (!stale && !ctx->relocate && !ctx->surge) {
         spawnbackoff::waveAddChunk(ctx->tally, inBatch);
         noteDeployPendingCovered(ctx->faction, inBatch);
     }
@@ -8182,6 +8279,10 @@ void waveJob(void* user) {
     auto countFinishedWave = [&]() {
         if (ctx->relocate || ctx->tally.finished) return;
         spawnbackoff::waveFinish(ctx->tally, ctx->made, stale, true);
+        if (ctx->surge) {  // separate surge counters: normal wave counters and anchors are never touched
+            if (ctx->tally.sent || ctx->tally.empty) g_surgeWaves.fetch_add(1);
+            return;
+        }
         if (ctx->tally.sent) ++g_wavesSent;
         else if (ctx->tally.empty) ++g_waveEmpty;
     };
@@ -8606,7 +8707,7 @@ int carWaveCrew(int type, int tier, const char* name) {
     return crew;
 }
 
-int factionTier() { return std::max(0, g_escTier.load()); }
+int factionTier() { return std::max(0, g_escTier.load()); }  // escalation tier for the normal car/air/transport waves
 // Police cars reinforce the law faction when the war has one; otherwise they get their own hostile side.
 int policeFaction() {
     for (int i = 0; i < g_planCount; ++i)
@@ -9806,6 +9907,7 @@ void airSpawnJob(void* user) {
     r.spawnDist = ctx->spawnDist;
     r.altitude = ctx->at.z;
     r.spawnPos = ctx->at;
+    r.circleShoot = ctx->circleShoot;
     std::snprintf(r.model, sizeof r.model, "%s", ctx->modelName);
     {
         std::lock_guard<std::mutex> lock(g_airMutex);
@@ -10627,6 +10729,7 @@ void drainAircraft() {
         for (int i = 0; i < kAirCrewCap; ++i) a.crew[i] = r.crew[i];
         a.crewCount = r.crewCount;
         a.state = AIR_FLY;
+        a.circleShoot = r.circleShoot;
         a.seatAuditAt = steadyNowSeconds() + kAirSeatAuditS;
         a.spawnDist = r.spawnDist;
         a.altitude = r.altitude;
@@ -10776,7 +10879,7 @@ void updateAircraft(double dt) {
             continue;
         }
         if (a.state == AIR_FLY) {
-            if (g_escAirMode == 1) {
+            if (g_escAirMode == 1 && !a.circleShoot) {
                 // 0.5.13-dev air approach: decide nothing from an unread position. The approach starts only once
                 // the first vehicle_info read (posOk) has given the real position; until then the aircraft keeps
                 // its spawn read position. 0.5.13-dev follow-up: if no position read arrives (the 1 Hz watch runs
@@ -14837,6 +14940,7 @@ void truceJobDrop(TruceJob& j) {
 
 void resetSpreadJobs() {
     truceJobDrop(g_truceJob);
+    g_surgeScan = SurgeScanState();  // 0.5.13-dev 5-star gang surge: the law scan never survives a war reset
     g_wantedJob = WantedJob();
     g_recruitJob = RecruitJob();
     g_retargetJob = RetargetJob();
@@ -14946,6 +15050,47 @@ void startWar() {
     const int cap = std::min(g_maxTotal, limit);
     g_effectiveCap = cap;
     g_effectiveMaxAlive = std::min(g_maxAliveWave, cap);
+    // 0.5.13-dev 5-star gang surge: remember the war-start caps (restored when the surge ends) and snapshot the
+    // setting; the surge needs at least one partner (non-law) faction and a wanted read.
+    g_warBaseCap = g_effectiveCap;
+    g_warBaseMaxAlive = g_effectiveMaxAlive;
+    g_warWantedSurge = false;
+    g_surgeActive = false;
+    g_surgeGear.store(0);
+    g_surgeBelowSince = -1.0;
+    g_surgeFootTimer = 0.0;
+    g_surgeVehTimer = 0.0;
+    g_surgeAirTimer = 0.0;
+    g_surgeScanTimer = 0.0;
+    g_surgeLogAt = -1e9;
+    g_surgeScanLogAt = -1e9;
+    g_surgeOnAt = 0.0;
+    g_surgeSeconds = 0.0;
+    g_surgeNoPartnerLogged = false;
+    g_surgePausedLogged = false;
+    g_surgeRoomLogged = false;
+    g_surgeStarts = 0;
+    g_surgeWaves.store(0);
+    g_surgeSpawned.store(0);
+    g_surgeCars = 0;
+    g_surgeAir = 0;
+    g_surgeRearmQueued = 0;
+    g_surgeWaveSerial = 0;
+    g_surgeRearmCursor = 0;
+    g_surgeRearmComplete = false;
+    g_surgeVehAngle = rndAngle();
+    g_surgeAirAngle = rndAngle();
+    if (g_wantedSurge) {
+        int partners = 0;
+        for (int i = 0; i < g_planCount; ++i)
+            if (isPartnerFaction(i)) ++partners;
+        if (partners < 1)
+            logLine(KEROSENE_LOG_INFO, "surge: skipped this war (no partner factions)");
+        else if (!KEROSENE_API_HAS(g_api, wanted_get) && !KEROSENE_API_HAS(g_api, wanted_state_get))
+            logLine(KEROSENE_LOG_INFO, "surge: skipped this war (wanted read not available)");
+        else
+            g_warWantedSurge = true;
+    }
     int per = perBase;
     if (per * g_planCount + animals > cap)
         per = std::max(1, (cap - animals) / std::max(1, g_planCount));
@@ -16159,8 +16304,20 @@ void stopWar(const char* reason) {
     const int backupStarts = g_backupStarts, backupAdopted = g_backupCopsAdopted, backupKilled = g_backupCopsKilled;
     const int backupOrders = g_backupBusterOrders;
     const double backupSeconds = g_backupSeconds;
+    // (surge summary counters captured just below with the other late locals)
+    // 0.5.13-dev 5-star gang surge counters for the summary.
+    const bool surgeOn = g_warWantedSurge && g_surgeStarts > 0;
+    const int surgeStartsN = g_surgeStarts, surgeWavesN = g_surgeWaves.load(), surgeSpawnedN = g_surgeSpawned.load();
+    const int surgeCarsN = g_surgeCars, surgeAirN = g_surgeAir, surgeRearmN = g_surgeRearmQueued;
+    const double surgeSecondsN = g_surgeSeconds;
 
     g_warActive = false;
+    g_warWantedSurge = false;  // the surge ends with the war; spawned fighters/vehicles stay ordinary war units
+    g_surgeActive = false;
+    g_surgeGear.store(0);
+    g_surgeBelowSince = -1.0;
+    g_warBaseCap = 0;
+    g_warBaseMaxAlive = 0;
     partnerClear("war stopped");  // 0.5.13-dev partner safety: the cached partner goes with the war (logged once)
     resetSpreadJobs();  // 0.5.13-dev perf spread: abandon every partial scan/order/configure job at once
     g_cancelSpawn = true;
@@ -16424,6 +16581,11 @@ void stopWar(const char* reason) {
         logf(KEROSENE_LOG_INFO,
              "police truce: starts %d, active %.0f s, truce police killed %d, released %d, ambient peak %d",
              truceStarts, truceSeconds, trucePoliceKilled, trucePoliceReleased, truceAmbientPeak);
+    if (surgeOn)
+        logf(KEROSENE_LOG_INFO,
+             "surge: starts %d, active %.0f s, waves %d, spawned %d, armored cars %d, armed aircraft %d, re-arm "
+             "queued %d",
+             surgeStartsN, surgeSecondsN, surgeWavesN, surgeSpawnedN, surgeCarsN, surgeAirN, surgeRearmN);
     if (backupOn)
         logf(KEROSENE_LOG_INFO,
              "wanted backup: starts %d, active %.0f s, cops adopted %d, killed %d, released %d, buster orders %d",
@@ -18655,6 +18817,14 @@ float truceAreaRadius() {
     const float setting = float(g_warTruceArea);
     return setting > float(g_radius) ? setting : float(g_radius);
 }
+// 0.5.13-dev 5-star gang surge: law scan radius is at least 200 m, wider when Backup radius is wider.
+float surgeScanRadius() { return wanted_surge::scanRadius(g_warBackupRadius); }
+// Hunt band / search base under the current state: the truce area while a truce hunts, the wider surge scan while
+// the surge hunts, the larger of the two if both apply (pure rule: wanted_surge::huntBandBase).
+float huntTruceRadius() {
+    return wanted_surge::huntBandBase(g_truceActive && g_warPoliceTruce, truceAreaRadius(),
+                                      g_surgeActive && g_warWantedSurge, surgeScanRadius());
+}
 
 int trucePoliceAlive() {
     int n = 0;
@@ -18667,7 +18837,8 @@ int trucePoliceAlive() {
 // want max(0, Max Police Needed - truce police alive) slots. Not armed (or no shortfall) -> 0.
 int truceReserveWant() {
     if (!g_warActive || !g_warPoliceTruce) return 0;
-    return std::max(0, g_warTruceNeed - trucePoliceAlive());
+    if (g_surgeActive && g_warWantedSurge) return 0;  // surge suppresses the truce: no unused truce reserve held
+    return wanted_surge::truceReserveWanted(true, true, g_warTruceNeed, trucePoliceAlive(), false);
 }
 // 0.5.13 (B): the same idea for Wanted backup. While this war has Wanted backup armed, a partner can assist in
 // the current role (Watching / Join faction A with faction A a partner), and fewer than kWantedReserveCops wanted
@@ -18997,6 +19168,7 @@ void stopTruce(const char* why) {
 constexpr int kTruceZoneMisses = 3;
 
 void startTruceScan() {
+    if (g_surgeActive && g_warWantedSurge) return;  // surge never coexists with a police truce (scan or active)
     TruceJob& j = g_truceJob;
     j = TruceJob();
     j.epoch = g_warEpoch;
@@ -19037,7 +19209,8 @@ void truceJobStep() {
     if (j.phase == TR_IDLE) return;
     // Follow mode moves g_zoneCentre every 0.5 s: the scan keeps its own centre and continues through ordinary
     // movement; only a jump beyond scanDriftLimit (80 m or 3/4 of the scan radius) abandons it.
-    const bool valid = g_warActive && g_warPoliceTruce && g_api && hasAdopt() && j.epoch == unsigned(g_warEpoch) &&
+    const bool trArmed = wanted_surge::truceAllowed(g_warPoliceTruce != 0, g_surgeActive && g_warWantedSurge);
+    const bool valid = g_warActive && trArmed && g_api && hasAdopt() && j.epoch == unsigned(g_warEpoch) &&
                        j.activeAtStart == g_truceActive && j.havePlayer == g_havePlayer &&
                        (!j.havePlayer || sameHandle(j.player, g_player)) && j.need == g_warTruceNeed &&
                        j.area == truceAreaRadius() && dist3(j.centre, g_zoneCentre) <= scanDriftLimit(j.area);
@@ -20338,7 +20511,9 @@ int pickPeriodicPass() {
     // 0.5.13-dev perf spread: fighter polling runs every tick (pollStep), so there is no PP_POLL here any more;
     // g_pollTimer only paces despawnCorpses(). A stepped job that is still running is not restarted: the truce and
     // recruit entries wait for the active scan to end (their timers keep running).
-    if (g_warPoliceTruce && hasAdopt() && g_truceTimer >= 1.0 && g_truceJob.phase == TR_IDLE) return PP_TRUCE;
+    if (wanted_surge::truceAllowed(g_warPoliceTruce != 0, g_surgeActive && g_warWantedSurge) && hasAdopt() &&
+        g_truceTimer >= 1.0 && g_truceJob.phase == TR_IDLE)
+        return PP_TRUCE;
     if (g_warWantedBackup && hasAdopt() && g_backupTimer >= 1.0) return PP_WANTED;
     if ((g_pursue && g_pursueTimer >= 1.0) || g_stalemateTimer >= 1.0) return PP_PURSUIT;
     if (g_aaTimer >= 3.0) return PP_ANTIAIR;
@@ -20452,6 +20627,9 @@ void tickWar(double dt) {
             refreshPlayerHandle();
             // 0.5.13 wanted alliance: state machine from this tick's wanted snapshot, then the cheap 1 Hz re-apply of
             // the role relations (also restores them if the player ped or its group changed).
+            // 0.5.13-dev 5-star gang surge: state machine first (it may end a truce / rewrite the coalition
+            // relations), then the wanted alliance refresh.
+            updateWantedSurge(dt);
             updateWantedAlliance(false);
             g_playerRelTimer += dt;
             if (g_playerRelTimer >= kPlayerRelReapplyS) {
@@ -20548,7 +20726,8 @@ void tickWar(double dt) {
 
     // 0.5.8: Keep wanted down is suppressed for the whole war when the wanted backup is armed: clearing wanted
     // would close the backup window the war is built around. The menu setting itself is untouched.
-    if (g_keepWanted && g_wantedWasZero && !g_warWantedBackup && g_wantedTimer >= 1.0) {
+    if (g_keepWanted && g_wantedWasZero &&
+        !wanted_surge::suppressesKeepWantedDown(g_warWantedBackup, g_warWantedSurge) && g_wantedTimer >= 1.0) {
         const long long t0 = qpcNow();
         g_wantedTimer = 0.0;
         g_api->wanted_clear(g_api->context);
@@ -20654,6 +20833,7 @@ void tickWar(double dt) {
         deployRetryPass();  // 0.5.13-dev reinforcements fix: bounded retry for peds a paused model left undeployed
         updateCarWaves(dt);
         updateAirWaves(dt);
+        updateSurgeVehicles(dt);  // 0.5.13-dev 5-star gang surge waves (no-op unless the surge is active)
         tms.waves += qpcMs(t0, qpcNow());
     }
     {
@@ -20931,6 +21111,8 @@ void KEROSENE_CALL onMovingSpacing(void*, int32_t value) { g_movingSpacingIdx = 
 void KEROSENE_CALL onMovingLead(void*, int32_t value) { g_movingLeadIdx = clampInt(value, 0, 2); }
 // 0.5.8 wanted backup + vehicle busters rows (snapshotted in startWar, so changes take effect next war).
 void KEROSENE_CALL onWantedBackup(void*, int32_t value) { g_wantedBackup = value ? 1 : 0; }
+// 0.5.13-dev 5-star gang surge row (snapshotted in startWar, so a change takes effect next war).
+void KEROSENE_CALL onWantedSurge(void*, int32_t value) { g_wantedSurge = value ? 1 : 0; }
 void KEROSENE_CALL onBackupRadius(void*, int32_t value) { g_backupRadiusIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onBusters(void*, int32_t value) { g_bustersIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
@@ -22465,6 +22647,434 @@ void manhuntClearAll(bool restoreOrders) {
         if (g_allyActive && anyAlly) allyRetargetAll();
     }
 }
+// ---- 0.5.13-dev 5-star gang surge (optional, off by default; unverified in game) ---------------------------
+// While the war is active and wanted >= 5 stars (5, or 6+ with the faster tempo), partner (gang/local) factions
+// become one coalition with the player against the law: an active police truce ends, no new truce scan starts,
+// caps open up to the host world-ped limit, surge foot waves / armored cars / armed Valkyries spawn on their own
+// timers, partner T4 military gear is forced (atomic g_surgeGear, read by the worker fibers) and existing partner
+// fighters are queued for a T4 re-arm. Five seconds after wanted drops below 5 the surge ends: gear off, base
+// caps restored, ambient law scan cleared, normal relations re-applied and everyone retargeted. Spawned surge
+// units stay ordinary war units and keep their gear until their next arm/repair.
+int surgePickPartner(double steady, bool needCrew) {
+    int best = -1, fewest = 0;
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
+        if (!isPartnerFaction(i)) continue;
+        if (planModelsBlocked(g_plans[i], steady)) continue;
+        if (needCrew && crewModelPaused(i)) continue;
+        const int a = factionAlive(i);
+        if (best < 0 || a < fewest) {
+            best = i;
+            fewest = a;
+        }
+    }
+    return best;
+}
+KeroVec3 surgePlayerOrZoneCentre() {
+    KeroVec3 centre = g_zoneCentre;
+    if (g_api && g_api->player_pos && g_api->player_pos(g_api->context, &centre) != KEROSENE_OK) centre = g_zoneCentre;
+    return centre;
+}
+void surgeScanPublish() {
+    SurgeScanState& s = g_surgeScan;
+    for (int a = 1; a < s.foundCount; ++a) {
+        const KeroHandle h = s.found[a];
+        const KeroVec3 p = s.foundPos[a];
+        const float d = s.foundDist[a];
+        int b = a - 1;
+        while (b >= 0 && s.foundDist[b] > d) {
+            s.found[b + 1] = s.found[b];
+            s.foundPos[b + 1] = s.foundPos[b];
+            s.foundDist[b + 1] = s.foundDist[b];
+            --b;
+        }
+        s.found[b + 1] = h;
+        s.foundPos[b + 1] = p;
+        s.foundDist[b + 1] = d;
+    }
+    const int n = std::min(s.foundCount, kHuntAmbientMax);
+    for (int i = 0; i < n; ++i) {
+        g_huntAmbient[i] = s.found[i];
+        g_huntAmbientPos[i] = s.foundPos[i];
+    }
+    g_huntAmbientCount = n;
+    if (g_elapsed - g_surgeScanLogAt >= 10.0) {
+        g_surgeScanLogAt = g_elapsed;
+        logf(KEROSENE_LOG_INFO, "surge: law scan found %d ambient law ped(s) within %.0f m (published %d)",
+             s.foundCount, double(s.area), n);
+    }
+}
+// Dedicated staged ambient-law scan for the surge (separate state from the truce scan). Every ~2 s it snapshots
+// the nearby handles around the current player/zone centre, then reads ped_info within the shared budget (at
+// most 4 reads per tick) and publishes the nearest living ambient law peds into g_huntAmbient/g_huntAmbientPos.
+void updateSurgeScan(double dt) {
+    if (!g_api) return;
+    SurgeScanState& s = g_surgeScan;
+    g_surgeScanTimer += dt;
+    if (s.phase == 0) {
+        if (g_surgeScanTimer < 2.0) return;
+        g_surgeScanTimer = 0.0;
+        s = SurgeScanState();
+        s.epoch = unsigned(g_warEpoch.load());
+        s.centre = surgePlayerOrZoneCentre();
+        s.area = surgeScanRadius();
+        s.phase = 1;
+        if (KEROSENE_API_HAS(g_api, peds_near_wide) && g_api->peds_near_wide) {
+            const int n = int(g_api->peds_near_wide(g_api->context, s.centre, s.area, s.scanList, uint32_t(128)));
+            s.scanCount = clampInt(n, 0, 128);
+        } else {
+            s.scanCount = nearHandles(s.centre, s.area, 128, s.scanList, 128);
+        }
+        return;
+    }
+    int budget = 4;  // at most 4 ped_info reads per tick, all taken from the shared budget
+    while (budget > 0 && g_pedInfoBudgetLeft > 0 && s.scanCursor < s.scanCount) {
+        const KeroHandle h = s.scanList[s.scanCursor];
+        if (!handleValid(h) || isWarOwnedHandle(h)) {
+            ++s.scanCursor;
+            continue;
+        }
+        if (!pedInfoBudgetTake()) break;
+        --budget;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (hostPedInfo(h, &info) != KEROSENE_OK) {
+            ++s.scanCursor;
+            continue;
+        }
+        ++s.scanCursor;
+        if (info.alive != 1) continue;
+        if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        if (partnerBlocked(h, info)) {
+            ++g_partnerBlockedScans;
+            continue;
+        }
+        if (!isLawPed(info)) continue;
+        const float d = dist3(info.pos, s.centre);
+        if (d > s.area) continue;
+        if (s.foundCount < kHuntAmbientMax) {
+            s.found[s.foundCount] = h;
+            s.foundPos[s.foundCount] = info.pos;
+            s.foundDist[s.foundCount] = d;
+            ++s.foundCount;
+        }
+    }
+    if (s.scanCursor >= s.scanCount) {
+        surgeScanPublish();
+        s.phase = 0;
+        s.scanCount = 0;
+        s.scanCursor = 0;
+        s.foundCount = 0;
+    }
+}
+void updateSurgeFoot(double dt) {
+    const int lvl = wanted_surge::level(g_wantedSnap.wanted) >= 2 ? 2 : 1;
+    g_surgeFootTimer += dt;
+    if (g_surgeFootTimer < wanted_surge::footInterval(lvl)) return;
+    g_surgeFootTimer = 0.0;
+    const int faction = surgePickPartner(steadyNowSeconds(), false);
+    if (faction < 0) {
+        if (!g_surgePausedLogged) {
+            g_surgePausedLogged = true;
+            logLine(KEROSENE_LOG_INFO, "surge: wave skipped (all partner spawn models are paused or excluded)");
+        }
+        return;
+    }
+    const int alive = aliveWithin(1.5f);
+    const int roomWave = g_effectiveMaxAlive - alive;
+    const int roomTotal = spawnRoom(g_effectiveCap);
+    const int count = std::min(wanted_surge::footBatch(lvl), std::min(roomWave, roomTotal));
+    if (count <= 0) {
+        if (!g_surgeRoomLogged) {
+            g_surgeRoomLogged = true;
+            logf(KEROSENE_LOG_INFO, "surge: wave skipped, no room (alive %d/%d, owned %d/%d)", alive,
+                 g_effectiveMaxAlive, ownedPedCount(), g_effectiveCap);
+        }
+        return;
+    }
+    const KeroVec3 centre = surgePlayerOrZoneCentre();
+    KeroVec3 anchors[kMaxFactions];
+    for (int i = 0; i < kMaxFactions; ++i) anchors[i] = factionAnchor(i, centre);
+    KeroVec3 anchorsByStep[kAnchorSteps];
+    for (int s = 0; s < kAnchorSteps; ++s) anchorsByStep[s] = factionAnchorAt(faction, centre, s);
+    WaveCtx* ctx = new WaveCtx;
+    ctx->faction = faction;
+    ctx->count = count;
+    ctx->modelOffset = g_surgeWaveSerial;
+    ctx->plan = g_plans[faction];
+    ctx->anchor = anchorsByStep[0];
+    ctx->centre = centre;
+    ctx->side = spawnSideFor(faction);
+    for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
+    for (int s = 0; s < kAnchorSteps; ++s) {
+        ctx->anchorsByStep[s] = anchorsByStep[s];
+        ctx->anchorDist[s] = anchorDistanceForStep(s);
+    }
+    ctx->epoch = g_warEpoch.load();
+    ctx->reserve = count;
+    ctx->surge = true;
+    addWaveReserve(ctx->epoch, count);
+    g_surgeWaveSerial += count;
+    if (g_api->post_job(g_api->context, "Ped War: surge wave", waveJob, ctx) != KEROSENE_OK) {
+        releaseWaveReserve(ctx->epoch, count);
+        delete ctx;
+        logLine(KEROSENE_LOG_WARNING, "surge: wave job not queued.");
+    }
+}
+// Existing eligible partner fighters are queued for a T4 re-arm through the normal arm queue (upgrade lane),
+// bounded to 8 queue slots per tick. New surge spawns arm T4 automatically through the effective tier.
+void updateSurgeRearm() {
+    if (g_surgeRearmComplete) return;
+    int budget = 8;
+    int queued = 0;
+    while (budget > 0 && g_surgeRearmCursor < g_fighters.size()) {
+        Fighter& f = g_fighters[g_surgeRearmCursor++];
+        if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop || f.allyAssist || f.recruit) continue;
+        if (!isPartnerFaction(f.faction)) continue;
+        if (f.inVehicle || f.dropping) continue;
+        if (f.aaRole || f.buster || f.launcherHash != 0) continue;
+        if (f.launcherStowed || f.launcherStowPending) continue;
+        if (f.ammoEmptyAction != -1 || f.ammoMeleeGiven || f.ammoMeleePending || f.ammoMeleeRetry ||
+            f.meleeFallback || f.unarmed)
+            continue;
+        if (ammoWalkingBack(f)) continue;
+        if (isUpgradeActive(f.h)) continue;
+        queueArm(f.h, f.type, true, f.gunHash);
+        ++queued;
+        --budget;
+    }
+    g_surgeRearmQueued += queued;
+    if (g_surgeRearmCursor >= g_fighters.size()) {
+        g_surgeRearmComplete = true;
+        logf(KEROSENE_LOG_INFO, "surge: T4 re-arm pass queued %d existing partner fighter(s)", g_surgeRearmQueued);
+    }
+}
+void surgeStart() {
+    g_surgeActive = true;
+    g_surgeGear.store(1);  // published first: every worker fiber sees the T4 override from here on
+    ++g_surgeStarts;
+    g_surgeOnAt = g_elapsed;
+    g_surgeBelowSince = -1.0;
+    g_surgeFootTimer = -0.3;  // first surge foot wave after 0.3 s
+    g_surgeVehTimer = 0.0;
+    g_surgeAirTimer = 0.0;
+    g_surgeScanTimer = 0.0;
+    g_surgeLogAt = g_elapsed;
+    g_surgeScanLogAt = -1e9;
+    g_surgeRearmCursor = 0;
+    g_surgeRearmComplete = false;
+    g_surgePausedLogged = false;
+    g_surgeRoomLogged = false;
+    g_surgeScan = SurgeScanState();
+    g_huntAmbientCount = 0;
+    // The surge never coexists with a police truce: end an active truce first ("5-star gang surge").
+    if (g_truceActive) endTruce("5-star gang surge");
+    // Clear any holdout flags: every partner fights as one coalition side (the base side).
+    for (Fighter& f : g_fighters) {
+        if (!f.holdout) continue;
+        f.holdout = false;
+        if (g_api && handleValid(f.h)) g_api->ped_set_side(g_api->context, f.h, fighterSideFor(f.faction, false));
+        f.lastActivity = g_elapsed;
+    }
+    applyRelations();
+    if (g_warActive) applyPlayerRelations();
+    resetPursuitState();
+    retargetAll();
+    g_retargetTimer = 3.0;
+    g_pursueTimer = 1.0;
+    int partners = 0;
+    for (int i = 0; i < g_planCount; ++i)
+        if (isPartnerFaction(i)) ++partners;
+    logf(KEROSENE_LOG_INFO, "surge: ON (wanted %d stars, %d partner faction(s), tier %d, host ped cap %d)",
+         g_wantedSnap.wanted, partners, wanted_surge::kSurgeTier, worldPedLimit());
+}
+void surgeEnd(const char* why) {
+    if (!g_surgeActive) return;
+    g_surgeGear.store(0);  // clear first: no worker fiber uses the T4 override from here on
+    g_surgeActive = false;
+    g_surgeBelowSince = -1.0;
+    g_surgeSeconds += std::max(0.0, g_elapsed - g_surgeOnAt);
+    // Restore the caps saved at the start of the surge (fallback: the war-start base caps, then recompute).
+    if (g_warBaseCap > 0) g_effectiveCap = g_warBaseCap;
+    if (g_warBaseMaxAlive > 0) g_effectiveMaxAlive = g_warBaseMaxAlive;
+    // The surge scan and the ambient law list belong to the surge.
+    g_surgeScan = SurgeScanState();
+    g_huntAmbientCount = 0;
+    if (!g_truceActive) manhuntClearAll(false);
+    applyRelations();
+    if (g_warActive) applyPlayerRelations();
+    resetPursuitState();
+    retargetAll();
+    g_retargetTimer = 0.0;
+    logf(KEROSENE_LOG_INFO,
+         "surge: OFF (%s; wanted %d stars, %d wave(s), %d spawned, armored cars %d, armed aircraft %d; caps %d/%d "
+         "restored)",
+         why, g_wantedSnap.wanted, g_surgeWaves.load(), g_surgeSpawned.load(), g_surgeCars, g_surgeAir, g_effectiveCap,
+         g_effectiveMaxAlive);
+}
+void updateWantedSurge(double dt) {
+    if (!g_warActive || !g_warWantedSurge) return;
+    const int stars = g_wantedSnap.wanted;
+    const bool atFive = wanted_surge::armed(stars);
+    if (!g_surgeActive) {
+        if (!atFive) return;
+        surgeStart();
+    }
+    // Uncapped while the surge runs: both caps follow the host world-ped limit, recomputed every tick.
+    const int limit = worldPedLimit();
+    g_effectiveCap = limit;
+    g_effectiveMaxAlive = limit;
+    if (atFive) {
+        g_surgeBelowSince = -1.0;
+    } else if (g_surgeBelowSince < 0.0) {
+        g_surgeBelowSince = g_elapsed;
+    }
+    if (!atFive &&
+        wanted_surge::graceDone(true, stars, g_elapsed, g_surgeBelowSince, wanted_surge::kSurgeGraceS)) {
+        surgeEnd("wanted below 5 stars for 5 s");
+        return;
+    }
+    updateSurgeFoot(dt);
+    updateSurgeRearm();
+    if (!g_truceActive) updateSurgeScan(dt);
+    if (g_elapsed - g_surgeLogAt >= 10.0) {
+        g_surgeLogAt = g_elapsed;
+        logf(KEROSENE_LOG_INFO,
+             "surge: active %.0f s, wanted %d, waves %d, spawned %d, armored cars %d, armed aircraft %d, cap %d",
+             g_elapsed - g_surgeOnAt, stars, g_surgeWaves.load(), g_surgeSpawned.load(), g_surgeCars, g_surgeAir,
+             g_effectiveCap);
+    }
+}
+// Dedicated surge vehicle/air waves, independent of the saved Car waves / Aircraft / Escalation settings.
+// Ground: armored T4 gang car waves (up to 2 active surge cars, active cars <= 10, total vehicles < 12).
+// Air: one armed Valkyrie every 24 s (5 stars) / 18 s (6+), active aircraft < 2, leaving cap, total < 12.
+void updateSurgeVehicles(double dt) {
+    if (!g_warActive || !g_surgeActive || !g_api) return;
+    const int lvl = wanted_surge::level(g_wantedSnap.wanted) >= 2 ? 2 : 1;
+    const KeroVec3 centre = surgePlayerOrZoneCentre();
+    if (hasCars()) {
+        g_surgeVehTimer += dt;
+        if (g_surgeVehTimer >= wanted_surge::vehInterval(lvl)) {
+            g_surgeVehTimer = 0.0;
+            const int activeCars = activeCarCount() + std::max(0, g_carJobs.load());
+            const int totalVeh = totalWorldVehicles();
+            int slots = 2 - activeCars;
+            if (slots > 10 - activeCars) slots = 10 - activeCars;
+            if (slots > kVehicleHardCap - totalVeh) slots = kVehicleHardCap - totalVeh;
+            const int faction = slots > 0 ? surgePickPartner(steadyNowSeconds(), true) : -1;
+            if (faction >= 0) {
+                const int planType = g_plans[faction].type;
+                for (int c = 0; c < slots; ++c) {
+                    const char* fallback = nullptr;
+                    const char* name = pickCarWaveModel(FT_GANG, wanted_surge::kSurgeTier, faction, &fallback);
+                    const int crew = carWaveCrew(FT_GANG, wanted_surge::kSurgeTier, name);
+                    const int room = spawnRoom(g_effectiveCap);
+                    if (room < crew + 1) {
+                        if (!g_surgeRoomLogged) {
+                            g_surgeRoomLogged = true;
+                            logf(KEROSENE_LOG_INFO, "surge: car wave skipped, no room (owned %d/%d, crew %d)",
+                                 ownedPedCount(), g_effectiveCap, crew);
+                        }
+                        break;
+                    }
+                    CarSpawnCtx* ctx = new CarSpawnCtx;
+                    ctx->epoch = g_warEpoch.load();
+                    ctx->faction = faction;
+                    ctx->type = planType;
+                    ctx->crew = crew;
+                    ctx->model = carModelKey(planType, name);
+                    std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+                    if (fallback && std::strcmp(fallback, name) != 0) {
+                        ctx->fallbackModel = carModelKey(planType, fallback);
+                        std::snprintf(ctx->fallbackName, sizeof ctx->fallbackName, "%s", fallback);
+                    }
+                    ctx->centre = centre;
+                    ctx->anchor = factionAnchor(faction, centre);
+                    ctx->sector = g_surgeVehAngle;
+                    g_surgeVehAngle += 2.f * kPi / float(std::max(1, slots));
+                    ctx->sectorStep = 2.f * kPi / float(std::max(1, g_planCount + 2));
+                    ctx->seed = g_warEpoch.load() * 1000u + unsigned(g_carsSent + 1);
+                    ctx->radius = float(g_radius);
+                    g_carJobs.fetch_add(1);
+                    g_carReserve.fetch_add(ctx->crew);
+                    ++g_carsSent;
+                    ++g_surgeCars;
+                    if (g_api->post_job(g_api->context, "Ped War: surge car wave", carSpawnJob, ctx) !=
+                        KEROSENE_OK) {
+                        g_carJobs.fetch_sub(1);
+                        g_carReserve.fetch_sub(ctx->crew);
+                        --g_carsSent;
+                        --g_surgeCars;
+                        delete ctx;
+                        logLine(KEROSENE_LOG_WARNING, "surge: car job not queued.");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (hasAircraft()) {
+        g_surgeAirTimer += dt;
+        if (g_surgeAirTimer >= wanted_surge::airInterval(lvl)) {
+            g_surgeAirTimer = 0.0;
+            int airActive = std::max(0, g_airJobs.load()), airLeaving = 0;
+            for (const AircraftRun& a : g_aircraft) {
+                if (a.state == AIR_LEAVE) ++airLeaving;
+                else ++airActive;
+            }
+            const int totalVeh = totalWorldVehicles();
+            const int room = spawnRoom(g_effectiveCap);
+            const int faction =
+                (airActive < 2 && airActive + airLeaving < 2 + kAirLeavingCap && totalVeh < kVehicleHardCap &&
+                 room >= kAirCrewWanted)
+                    ? surgePickPartner(steadyNowSeconds(), true)
+                    : -1;
+            if (faction >= 0) {
+                const char* fallback = kGangAirModels[0];
+                const char* name = nullptr;
+                const int n = int(sizeof kGangArmedAirT4 / sizeof kGangArmedAirT4[0]);
+                for (int k = 0; k < n; ++k) {
+                    const char* cand = kGangArmedAirT4[k];
+                    if (!modelBlocked(cand, steadyNowSeconds())) {
+                        name = cand;
+                        break;
+                    }
+                }
+                if (!name) name = fallback;
+                AirSpawnCtx* ctx = new AirSpawnCtx;
+                ctx->epoch = g_warEpoch.load();
+                ctx->faction = faction;
+                ctx->type = g_plans[faction].type;  // partner plan type; the model list is the T4 gang one
+                ctx->model = modelKey(name);
+                std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+                if (fallback && std::strcmp(fallback, name) != 0) {
+                    ctx->fallbackModel = modelKey(fallback);
+                    std::snprintf(ctx->fallbackName, sizeof ctx->fallbackName, "%s", fallback);
+                }
+                const float angle = g_surgeAirAngle;
+                g_surgeAirAngle += 2.f * kPi / 3.f;
+                const float dist = kAirSpawnMin + float(rnd() % 101u);  // 150-250 m out
+                ctx->at.x = centre.x + std::cos(angle) * dist;
+                ctx->at.y = centre.y + std::sin(angle) * dist;
+                ctx->at.z = kAirSpawnAlt;
+                ctx->heading = angle + kPi;  // toward the centre
+                ctx->spawnDist = dist;
+                ctx->circleShoot = true;  // circle & shoot regardless of the saved Aircraft behaviour setting
+                g_airJobs.fetch_add(1);
+                g_airReserve.fetch_add(kAirCrewWanted);
+                ++g_surgeAir;
+                if (g_api->post_job(g_api->context, "Ped War: surge air wave", airSpawnJob, ctx) != KEROSENE_OK) {
+                    g_airJobs.fetch_sub(1);
+                    g_airReserve.fetch_sub(kAirCrewWanted);
+                    --g_surgeAir;
+                    delete ctx;
+                    logLine(KEROSENE_LOG_WARNING, "surge: air job not queued.");
+                } else {
+                    logf(KEROSENE_LOG_INFO, "surge: armed air wave (%s) for faction %d", name, faction);
+                }
+            }
+        }
+    }
+}
 void KEROSENE_CALL onManhunt(void*, int32_t value) {
     const int v = value ? 1 : 0;
     if (v == g_manhunt) return;
@@ -22547,7 +23157,7 @@ bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
             // not automatically as never.
             const bool wasDone = g_huntArrival[slot].done;
             KeroVec3 oldPos{};
-            const float band = truceAreaRadius() + kHuntBandMargin;
+            const float band = huntTruceRadius() + kHuntBandMargin;
             const bool oldLive = huntArrivalValidate(g_huntArrival[slot].h, oldPos);
             const int evicted =
                 trucearrivals::arrivalEvicted(wasDone, oldLive, oldLive && dist3(oldPos, g_zoneCentre) <= band);
@@ -22650,7 +23260,9 @@ void huntSearch(Fighter& f, int idx, HuntSide side, const KeroVec3& pp) {
         if (g_huntNow - f.huntBestAt < kHuntStuckS) return;
     }
     const KeroVec3 mid = ally ? pp : g_zoneCentre;
-    const float lim = ally ? 130.f : std::max(10.f, truceAreaRadius() - 5.f);
+    const float lim = ally ? 130.f
+                           : wanted_surge::huntSearchLimit(g_truceActive && g_warPoliceTruce, truceAreaRadius(),
+                                                           g_surgeActive && g_warWantedSurge, surgeScanRadius());
     const int step = f.huntSearchStep++;
     const float ang = 2.f * kPi * float(((idx / 3) * 5 + step * 7) % 12) / 12.f;  // small groups share a point
     KeroVec3 goal = mid;
@@ -22661,7 +23273,7 @@ void huntSearch(Fighter& f, int idx, HuntSide side, const KeroVec3& pp) {
         const float d = huntFlatDist(goal, mid);
         if (d > lim) { goal.x = mid.x + (goal.x - mid.x) / d * lim; goal.y = mid.y + (goal.y - mid.y) / d * lim; }
     } else {
-        const float r = (ally ? 80.f : std::max(10.f, truceAreaRadius() * 0.6f)) * (step % 2 ? 0.6f : 1.f);
+        const float r = (ally ? 80.f : std::max(10.f, huntTruceRadius() * 0.6f)) * (step % 2 ? 0.6f : 1.f);
         goal.x = mid.x + std::cos(ang) * r;
         goal.y = mid.y + std::sin(ang) * r;
     }
@@ -22946,7 +23558,7 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
     const bool ally = side == HS_ALLY;
     if (manhuntExcluded(f)) { if (f.huntMode != 0) huntResetOrders(f); return; }  // order state only: the idle budget survives
     if (g_huntNow < f.huntNextAt) return;
-    const float band = truceAreaRadius() + kHuntBandMargin;
+    const float band = huntTruceRadius() + kHuntBandMargin;
     KeroVec3 tpos{};
     bool have = false;
     if (handleValid(f.huntTarget)) {
@@ -23267,7 +23879,7 @@ bool huntArrivalValidate(const KeroHandle& h, KeroVec3& pos) {  // one ped_info,
 }
 // End of the truce (or war, before the summary): classify every arrival that never got a hunt order.
 void huntArrivalFinalize() {
-    const float band = truceAreaRadius() + kHuntBandMargin;
+    const float band = huntTruceRadius() + kHuntBandMargin;
     for (int i = 0; i < g_huntArrivalCount; ++i) {
         if (g_huntArrival[i].done) continue;
         KeroVec3 p{};
@@ -23312,7 +23924,7 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
         if (kindOf(i) != SK_NONE) open = true;
     if (!open || g_huntNow - g_huntArrivePassAt < kHuntArrivePassS) return;  // nothing serveable / about 5 Hz
     g_huntArrivePassAt = g_huntNow;
-    const float band = truceAreaRadius() + kHuntBandMargin;
+    const float band = huntTruceRadius() + kHuntBandMargin;
     int bad = 0;  // arrivals that failed in this call (bounded, so a table of dead entries cannot stall a tick)
     for (int round = 0; round < kHuntArrivalPullPerTick;) {
         // serveable arrival by stored data: first/reserve before extras, fewest living hunters, then oldest
@@ -23446,9 +24058,12 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
     }
 }
 void manhuntPass(double dt) {
-    if (!g_manhunt || !g_api) return;
-    const bool warSrv = g_warActive && g_truceActive && g_warPoliceTruce && g_live;
-    const bool allySrv = g_allyActive && g_live;
+    // 0.5.13-dev 5-star gang surge: the war hunt service runs while the surge is active even when the saved
+    // Manhunt toggle is off (the toggle itself is never written). Ally hunters stay gated on Manhunt.
+    const bool surgeHunt = g_warActive && g_live && g_surgeActive && g_warWantedSurge;
+    if ((!g_manhunt && !surgeHunt) || !g_api) return;
+    const bool warSrv = g_warActive && g_live && ((g_truceActive && g_warPoliceTruce && g_manhunt != 0) || surgeHunt);
+    const bool allySrv = g_manhunt && g_allyActive && g_live;
     if (!warSrv && !allySrv) {
         if (g_huntServing) manhuntClearAll(false);
         return;
@@ -23469,14 +24084,14 @@ void manhuntPass(double dt) {
     if (allySrv) g_huntAllyTime += dt;
     if (!g_huntServing) {
         g_huntServing = true;
-        logf(KEROSENE_LOG_INFO, "manhunt: on (war truce hunters %s, ally hunters %s)", warSrv ? "on" : "off",
+        logf(KEROSENE_LOG_INFO, "manhunt: on (war truce/surge hunters %s, ally hunters %s)", warSrv ? "on" : "off",
              allySrv ? "on" : "off");
     }
     const size_t total = g_fighters.size();
     if (total == 0) return;
     // One O(n) scan: claims, and hunters and targets per side (a side's targets are the other side).
     HuntClaims claims;
-    const float huntBand = truceAreaRadius() + kHuntBandMargin;
+    const float huntBand = huntTruceRadius() + kHuntBandMargin;
     int gangs = 0, gangHunters = 0, police = 0, policeHunters = 0, allyHunters = 0;
     // 0.5.13-dev review 2: only huntable ambient law counts as a target (inside the leash, not one of ours)
     for (int i = 0; i < g_huntAmbientCount; ++i)
@@ -23524,8 +24139,9 @@ void manhuntPass(double dt) {
             manhuntOne(f, idx, gang ? HS_GANG : HS_POLICE, claims, gang ? limGang : limPolice, KeroVec3{});
         }
     }
-    if (warSrv) huntArrivalRebalance(claims, gangHunters, police);  // 0.5.13-dev arrivals, review: move hunters to new candidates
-    huntArrivalLogPass(warSrv, claims);  // 0.5.13-dev truce arrivals: one rate-limited line per arrival batch
+    // Truce arrivals only exist while a truce runs; the surge hunt never feeds that machinery.
+    if (warSrv && g_truceActive) huntArrivalRebalance(claims, gangHunters, police);
+    huntArrivalLogPass(warSrv && g_truceActive, claims);
     if (allySrv) {
         int done = 0;
         const size_t start = g_huntCursorAlly % total;
@@ -24358,6 +24974,10 @@ void buildMenus() {
                      "While you are wanted, nearby police become targets for your partner gangs (needs at least "
                      "one gang or local faction). Takes effect next war.",
                      g_wantedBackup, onWantedBackup, nullptr);
+        syncedToggle(ctx, g_factionsMenu, g_policeMenu, "5-star gang surge",
+                     "Optional: at 5 wanted stars (or 6 if reported) partner factions join you against the law with "
+                     "military gear, surge waves, armored cars and armed helicopters. Off by default; takes effect "
+                     "next war.", g_wantedSurge, onWantedSurge, nullptr);
         syncedList(ctx, g_factionsMenu, g_policeMenu, "Backup radius",
                    "How far around you police are adopted and partners engage them. Takes effect next war.",
                    kBackupRadiusOptions, 3, g_backupRadiusIdx, onBackupRadius, nullptr);
@@ -24484,6 +25104,26 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_recruitLawBackupLogged = false;
     // 0.5.8 wanted backup runtime state starts clean; the saved settings are clamped below.
     g_warWantedBackup = false;
+    // 0.5.13-dev 5-star gang surge runtime state starts clean.
+    g_warWantedSurge = false;
+    g_surgeActive = false;
+    g_surgeGear.store(0);
+    g_warBaseCap = 0;
+    g_warBaseMaxAlive = 0;
+    g_surgeBelowSince = -1.0;
+    g_surgeFootTimer = 0.0;
+    g_surgeVehTimer = 0.0;
+    g_surgeAirTimer = 0.0;
+    g_surgeScanTimer = 0.0;
+    g_surgeStarts = 0;
+    g_surgeWaves.store(0);
+    g_surgeSpawned.store(0);
+    g_surgeCars = 0;
+    g_surgeAir = 0;
+    g_surgeRearmQueued = 0;
+    g_surgeScan = SurgeScanState();
+    g_surgeRearmCursor = 0;
+    g_surgeRearmComplete = false;
     g_warBackupRadius = 200;
     g_warBustersPct = 25;
     g_backupTimer = 0.0;
@@ -24617,6 +25257,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_movingSpacingIdx = clampInt(g_movingSpacingIdx, 0, 2);
     g_movingLeadIdx = clampInt(g_movingLeadIdx, 0, 2);
     g_wantedBackup = g_wantedBackup ? 1 : 0;
+    g_wantedSurge = g_wantedSurge ? 1 : 0;  // 0.5.13-dev 5-star gang surge (off by default)
     g_backupRadiusIdx = clampInt(g_backupRadiusIdx, 0, 2);
     g_bustersIdx = clampInt(g_bustersIdx, 0, 2);
     // 0.5.13 large calls: old saved indices 0-2 (3/5/7 allies) keep their meaning; 3-5 are 10/15/20.
@@ -24783,6 +25424,12 @@ void addonShutdown() {
     g_seatGunAircraftSerial = 0;
     g_warActive = false;
     g_warWantedBackup = false;
+    g_warWantedSurge = false;  // 0.5.13-dev 5-star gang surge
+    g_surgeActive = false;
+    g_surgeGear.store(0);
+    g_surgeScan = SurgeScanState();
+    g_warBaseCap = 0;
+    g_warBaseMaxAlive = 0;
     g_backupNoPartnerLogged = false;
     g_backupEpisode = false;
     g_backupTimer = 0.0;
