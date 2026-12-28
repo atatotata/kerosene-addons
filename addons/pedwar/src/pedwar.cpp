@@ -13371,8 +13371,7 @@ int partnerRelLevelForSide(int idx, int* playerLevelOut) {
     if (playerLevelOut) *playerLevelOut = pl;
     return (pl == KEROSENE_REL_DISLIKE || pl == KEROSENE_REL_HATE) ? KEROSENE_REL_NEUTRAL : pl;
 }
-// force=false: only sides whose level is not yet in place (or whose last write failed) are called again; a side
-// already set with the same level costs nothing. Logs: one line per side each time a relation is written or the
+// Every owned side is written on each call; force only makes an unchanged result count and log again. Logs: one line per side each time a relation is written or the
 // result/level changed (side, her group, both levels, the player level and the result code); one line when her
 // group is the player's (nothing written: already covered, with the remaining suspects); one line on an older host.
 void applyPartnerRelations(const char* why, bool force) {
@@ -13410,12 +13409,14 @@ void applyPartnerRelations(const char* why, bool force) {
         }
         int pl = 0;
         const int lvl = partnerRelLevelForSide(i, &pl);
-        if (!force && g_partnerRelCode[i] == KEROSENE_OK && g_partnerRelLevel[i] == lvl) continue;  // already in place
+        // Written again on every pass (about once a second), like the player relations: the addon cannot read a relation
+        // back, so one the game reset would otherwise go unnoticed. Only a change is counted and logged.
         const int32_t rc = g_api->partner_side_relation(g_api->context, side, g_partner, lvl, KEROSENE_REL_NEUTRAL);
         const bool changed = g_partnerRelCode[i] != rc || g_partnerRelLevel[i] != lvl;
         g_partnerRelCode[i] = int8_t(rc);
         g_partnerRelLevel[i] = lvl;
-        if (rc == KEROSENE_OK) ++g_partnerRelSets; else ++g_partnerRelFails;
+        if (rc != KEROSENE_OK) ++g_partnerRelFails;
+        else if (changed || force) ++g_partnerRelSets;
         if (changed || force) {
             logf(KEROSENE_LOG_INFO,
                  "partner: relation set (%s): side %d %08X <-> her group %08X; side->partner %d (%s), partner->side %d (NEUTRAL); towards the player %d (%s); her side %s the player's; result %d (%s)%s",
