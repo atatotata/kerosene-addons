@@ -1780,18 +1780,21 @@ typedef struct KeroseneApiV1 {
      * UNKNOWN. Evidence, in order: (1) the interior natives for THIS ped (GET_INTERIOR_FROM_ENTITY, IS_VALID_INTERIOR
      * when id > 0, GET_ROOM_KEY_FROM_ENTITY, IS_INTERIOR_SCENE; guarded per call; 2 of 3 positive votes = natives
      * say inside, otherwise natives say outside); (2) a roof-overhead test: the ground probe from z=1000 above the ped
-     * (guarded GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, the same wrapper the player check uses, no shape test): a
+     * (guarded GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, a non-latching read: a fault fails only this call, no shape test): a
      * surface more than 2.5 m above the ped = roof overhead. A native vote of inside = INSIDE; otherwise roof
      * overhead = INSIDE (this also catches buildings reporting no interior id, but an awning, bridge, tunnel or tree
      * canopy also counts as a roof: a false "inside", never a false "outdoors"); otherwise a native vote of outside
      * = OUTSIDE; otherwise roof clear = OUTSIDE; otherwise UNKNOWN. Cost per call: at most 3 interior natives (the
      * valid-interior call only when the id is above 0) plus 1 ground probe; no shape test, no ped_info. A fault in
-     * a non-player read is caught and reads as UNKNOWN (evidence KEROSENE_INDOOR_EV_FAULT), never outdoors,
-     * and never faults an interior native for the session; the player-only indoor validation state is untouched,
-     * so a non-player read cannot switch the interior natives off for the player or anyone else. UNSUPPORTED when
-     * none of those probes is usable. *out is zeroed (size filled) first. Returns KEROSENE_OK with a state (maybe
-     * UNKNOWN); KEROSENE_BAD_ARG (null out, or non-zero size smaller than the struct; nothing written);
-     * KEROSENE_BAD_HANDLE (not a ped, or gone); KEROSENE_NOT_ACTIVE; KEROSENE_UNSUPPORTED (no probe usable). */
+     * a non-player read (interior native or ground probe) is caught and answered KEROSENE_OK with state UNKNOWN
+     * and evidence containing KEROSENE_INDOOR_EV_FAULT, never outdoors. No probe here latches a fault: it never
+     * calls nativeFaulted, so neither the interior natives nor the ground probe are switched off for the player's
+     * search or anyone else; the player-only indoor validation state is untouched. UNSUPPORTED when none of those
+     * probes is usable (out zeroed with size). After argument validation *out is zeroed (size filled) before
+     * anything else, so it is zeroed on every error too (including BAD_HANDLE). Returns KEROSENE_OK with a state
+     * (maybe UNKNOWN; a fault included, with EV_FAULT); KEROSENE_BAD_ARG (null out, or non-zero size smaller than
+     * the struct; nothing written); KEROSENE_BAD_HANDLE (not a ped, or gone; out zeroed); KEROSENE_NOT_ACTIVE;
+     * KEROSENE_UNSUPPORTED (no probe usable; out zeroed). */
     int32_t(KEROSENE_CALL* ped_indoors)(void* ctx, KeroHandle ped, KeroPedIndoorsV1* out);
 } KeroseneApiV1;
 

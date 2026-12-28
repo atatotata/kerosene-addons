@@ -39,6 +39,31 @@ int main() {
     CHECK(!sameOp(5, 0));
     CHECK(!sameOp(5, 6));   // late result of an older op after a newer one was queued
     CHECK(sameOp(5, 5));
+    // Candidate-once picking: each index is accepted once per pass; a refused candidate can never be re-picked
+    // by the while-loop (review 3 point 1: the indoor-carrier hang).
+    {
+        std::vector<unsigned char> tried;
+        CHECK(markTried(tried, 3));    // first visit
+        CHECK(!markTried(tried, 3));   // refused candidate re-selected by the scan: skipped
+        CHECK(!markTried(tried, 3));
+        CHECK(markTried(tried, 0));    // another index still allowed
+        CHECK(markTried(tried, 40));   // vector grows as needed
+        CHECK(!markTried(tried, 40));
+    }
+    // Read budget per picker pass: reads are allowed while fewer than maxReads were spent.
+    CHECK(readBudgetLeft(0, 4));
+    CHECK(readBudgetLeft(3, 4));
+    CHECK(!readBudgetLeft(4, 4));
+    // Removed verdict (review 3 point 4), decided on the worker's flags alone, never on the reported gun:
+    CHECK(removedVerdict(false, false, false) == REMOVED_NO);     // no removal transaction ran: launcher untouched
+    CHECK(removedVerdict(false, true, false) == REMOVED_NO);      // impossible combination stays safe (not owed)
+    CHECK(removedVerdict(true, false, false) == REMOVED_UNKNOWN); // attempted, not confirmed
+    CHECK(removedVerdict(true, true, true) == REMOVED_NO);        // confirmed gone, rollback put it back
+    CHECK(removedVerdict(true, true, false) == REMOVED_YES);      // confirmed gone
+    // Only a confirmed removal makes a refused stow owe the launcher; NO / UNKNOWN keep the role as it was.
+    CHECK(!refusalOwesLauncher(REMOVED_UNKNOWN));
+    CHECK(refusalOwesLauncher(REMOVED_YES));
+    CHECK(!refusalOwesLauncher(REMOVED_NO));
     std::printf("indoor_switch_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
