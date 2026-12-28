@@ -1828,11 +1828,21 @@ constexpr double kAirFallBonusS = 4.0;         // limit extension granted per wa
 // Orbit bound: the circle centre may sit at most zone radius + kAirCircleCentrePad from the zone centre (the zone
 // is the war's active area; adding the 50 m circle radius lets the orbit still touch the zone edge, 100 m at the
 // smallest 50 m zone, 170 m at the default 120 m zone, 350 m at the largest 300 m zone, inside kAaKeep 400 m).
-// A circling aircraft farther than zone radius + kAirCircleDriftPad (twice the circle radius: still reachable by a
-// legal clamped orbit at zone radius + pad centre) for kAirCircleDriftS despite the 10 s re-orders leaves through
-// the normal leave path and frees its slot (not counted lost).
+// 0.5.13-dev air stay: the drift bound is HORIZONTAL only. The old 3D distance counted height: an aircraft
+// orbiting about 200 m above the zone (game obstacle avoidance over tall buildings) read as 190-220 m "from zone"
+// and left. Derived horizontal reach of a normal orbit: clamped centre (zone radius + kAirCircleCentrePad) + the
+// circle radius (kAirCircleRadius) = zone radius + 100 m; one more circle radius is allowed on top for the capture
+// from the 150-250 m spawn ring and for fast wide turns before a re-order, so zone radius + kAirCircleDriftPad
+// (150 m at the 50 m zone, 450 m at the 300 m zone) is never a normal orbit. A circling aircraft beyond that,
+// not closing in, and with no passenger gunner in range and fighting, for kAirCircleDriftS leaves through the
+// normal leave path and frees its slot (not counted lost); kAirCircleGunRange bounds "in range". Fighting holds
+// the timer only up to driftMax + kAirCircleGunRange horizontally (derive: a target the gunner is in range of is
+// at most kAirCircleGunRange from the aircraft, so inside that limit the fight can still be with the zone area,
+// possibly pulled out by one gun range; farther out it is stragglers or a zone that moved away, e.g. a player
+// teleport or a long Follow drive, and the normal timer runs: 500 m at the 50 m zone, 750 m at the 300 m zone).
 constexpr float kAirCircleCentrePad = kAirCircleRadius;
-constexpr float kAirCircleDriftPad = 2.f * kAirCircleRadius;
+constexpr float kAirCircleDriftPad = kAirCircleCentrePad + 2.f * kAirCircleRadius;
+constexpr float kAirCircleGunRange = 300.f;  // 3D aircraft-to-target range of a gunner still fighting (log: 173-255 m)
 constexpr double kAirCircleDriftS = 18.0;
 constexpr double kAirCircleCentreLogS = 10.0;  // rate limit of the clamped-centre log line
 constexpr double kAirRappelHoldRefreshS = 4.0; // re-issue LAND at the anchor while passengers use the ropes
@@ -8440,6 +8450,27 @@ bool airEnemyDist(const AircraftRun& a, int c, const KeroHandle& h, float& distO
 // 0.5.13-dev air approach: largest horizontal distance of the circle centre from the zone centre.
 float airCircleCentreMax() { return float(g_radius) + kAirCircleCentrePad; }
 
+// 0.5.13-dev air stay: horizontal (X/Y) distance only; height never counts as drift from the zone or the player.
+float horizDist(const KeroVec3& p, const KeroVec3& q) {
+    const float dx = p.x - q.x, dy = p.y - q.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+// 0.5.13-dev air stay: true when a living passenger gunner is in combat (IN_COMBAT from the latest passenger
+// read) with his current target within kAirCircleGunRange (3D) of the aircraft. The AIR_CIRCLE drift hold uses
+// this so a helicopter whose gunners are in range and fighting is not removed as drifted; a lost aircraft has no
+// such target and still leaves at the drift bound. The caller also bounds it horizontally: beyond driftMax +
+// kAirCircleGunRange from the zone centre fighting does not hold the timer (see the drift rule).
+bool airGunnersFighting(const AircraftRun& a) {
+    for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
+        if (!a.crewAliveOk[c] || !a.crewAlive[c] || !a.crewInCombat[c]) continue;
+        if (!handleValid(a.crew[c]) || !handleValid(a.crewTarget[c])) continue;
+        float d = 1e9f;
+        if (airEnemyDist(a, c, a.crewTarget[c], d) && d <= kAirCircleGunRange) return true;
+    }
+    return false;
+}
+
 // 0.5.13-dev air approach: the circle centre is the enemy centroid, clamped to airCircleCentreMax() around the
 // live zone centre (Follow mode moves it; the 10 s re-order re-clamps); with no living enemy it is the zone centre
 // itself. The aircraft position is never used as the centre. A clamped centre is logged, rate limited.
@@ -8591,9 +8622,11 @@ void airStartLeaving(AircraftRun& a, const char* why) {
     a.stateTimer = 0.0;
     float pDist = -1.f;
     const KeroVec3 at = airIssueLeave(a, &pDist);  // one GOTO issue through airIssueLeave
-    const float zoneM = dist3(at, g_zoneCentre);
-    logf(KEROSENE_LOG_INFO, "air %d: leaving (%s), GOTO %.0f m from zone, %.0f m from player", a.index, why,
-         double(zoneM), double(pDist));
+    // 0.5.13-dev air stay: horizontal distance and height logged separately (the leave line used to show only 3D).
+    logf(KEROSENE_LOG_INFO,
+         "air %d: leaving (%s), %.0f m horizontally from zone, alt %.0f m; GOTO %.0f m horizontally from zone, %.0f m (3D) from player",
+         a.index, why, double(horizDist(a.pos, g_zoneCentre)), double(a.altitude), double(horizDist(at, g_zoneCentre)),
+         double(pDist));
 }
 
 bool airSetSeatCombat(KeroHandle ped, int on, int airIndex);  // 0.5.13 ABI 1.17 (defined before drainAircraft)
@@ -9237,6 +9270,8 @@ void drainAircraft() {
         {
             // 0.5.13-dev repair: evidence of how many spawned crew are really in the aircraft (one ped_info per
             // crew member, once per drained aircraft; an unseated passenger starts at the spawn altitude).
+            // "seated" is the vehicle only (in_vehicle and the same aircraft), never a seat index, so a passenger
+            // the host seated in a higher seat index (host air crew seat retry) still counts as seated.
             int seated = 0;
             for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
                 if (!handleValid(a.crew[i])) continue;
@@ -9645,13 +9680,20 @@ void updateAircraft(double dt) {
                     airStartLeaving(a, "no living passenger");
                 }
             }
-            // 0.5.13-dev air approach: a circling aircraft that stays beyond zone radius + kAirCircleDriftPad
+            // 0.5.13-dev air stay: a circling aircraft that stays beyond zone radius + kAirCircleDriftPad HORIZONTALLY
             // (kAirCircleDriftS, although the 10 s re-order keeps aiming it at the clamped centre near the live
             // zone) leaves through the normal leave path, so its slot frees; not counted as lost, no flapping
-            // (the timer resets inside the bound and AIR_FLY / AIR_LAND never accumulate it).
+            // (the timer resets inside the bound and AIR_FLY / AIR_LAND never accumulate it). Height is never
+            // counted here (the old 3D distance made an aircraft orbiting overhead at 200 m "drift" 200 m), and the
+            // timer is held at zero while a passenger gunner is in combat with a target in kAirCircleGunRange and
+            // the aircraft is no farther than driftMax + kAirCircleGunRange horizontally: a helicopter still
+            // shooting near the zone is not lost, a really lost one has no such target and still leaves, and a
+            // helicopter dragged kilometres away (teleport, long Follow drive) still fighting stragglers leaves too
+            // (the fight hold has that absolute horizontal limit, so it can never hold a slot far from the zone).
             if (a.state == AIR_CIRCLE) {
-                const float dz = dist3(a.pos, g_zoneCentre);
+                const float dz = horizDist(a.pos, g_zoneCentre);
                 const float driftMax = float(g_radius) + kAirCircleDriftPad;
+                const float fightHoldMax = driftMax + kAirCircleGunRange;
                 if (!a.posOk || dz <= driftMax) {
                     a.circleDriftTimer = 0.0;
                     a.circleDriftBest = 1e9f;
@@ -9659,13 +9701,17 @@ void updateAircraft(double dt) {
                     // Still flying in (or coming back): every restart needs 5 m of new progress, so this is bounded.
                     a.circleDriftTimer = 0.0;
                     a.circleDriftBest = dz;
+                } else if (dz <= fightHoldMax && airGunnersFighting(a)) {
+                    // 0.5.13-dev air stay: gunners in range and fighting, and still inside the fight-hold limit:
+                    // not lost, the drift timer does not grow. Beyond fightHoldMax the fight does not protect it.
+                    a.circleDriftTimer = 0.0;
                 } else {
                     a.circleDriftTimer += dt;
                 }
                 if (a.circleDriftTimer >= kAirCircleDriftS) {
-                    char why[96];
-                    std::snprintf(why, sizeof why, "drifted %.0f m from zone for %.0f s", double(dz),
-                                  a.circleDriftTimer);
+                    char why[128];
+                    std::snprintf(why, sizeof why, "drifted %.0f m horizontally from zone for %.0f s, alt %.0f m",
+                                  double(dz), a.circleDriftTimer, double(a.altitude));
                     airStartLeaving(a, why);
                 }
             }
@@ -9729,6 +9775,8 @@ void updateAircraft(double dt) {
                 const int32_t infoRc = hostPedInfo(a.crew[c], &api);
                 const bool readOk = infoRc == KEROSENE_OK;
                 const bool alive = readOk && api.alive != 0;
+                // Vehicle only, not a seat index (confirmed 0.5.13-dev): a passenger the host moved to a higher
+                // seat index reads seated here. The "seat %d" in these lines is the crew slot c, not the game seat.
                 const bool seated = alive && api.in_vehicle && sameHandle(api.vehicle, a.veh);
                 if (alive && !seated && c >= 1) {
                     if (a.seatAuditOutAt[c] > 0.0) {
@@ -17970,8 +18018,10 @@ void tickWar(double dt) {
                  g_wantedAllyActive ? 1 : 0, g_hostileDetected, g_hostileCorrected, meleeTel + unarmedTel, meleeTel,
                  unarmedTel);
         for (const AircraftRun& a : g_aircraft)
-            logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
-                 double(a.dist), a.pilotOk ? "ok" : "dead");
+            // 0.5.13-dev air stay: height and horizontal distance from the zone logged separately (the 3D dist stays).
+            logf(KEROSENE_LOG_INFO, "air %d alt %.0f m, %.0f m horizontally from zone (%.0f m 3D), pilot %s", a.index,
+                 double(a.altitude), double(horizDist(a.pos, g_zoneCentre)), double(a.dist),
+                 a.pilotOk ? "ok" : "dead");
         // 0.5.5 finite ammo: only when the war runs with a finite budget.
         if (g_warFiniteAmmo)
             logf(KEROSENE_LOG_INFO, "ammo empty %d, resupplied %d (budget %d)", g_ammoEmptyCount, g_ammoResupplied,
@@ -17979,8 +18029,8 @@ void tickWar(double dt) {
         logf(KEROSENE_LOG_INFO, "recruits %d (law %d, gang %d)", recruitCount(), g_recruitsLaw, g_recruitsGang);
         KeroVec3 playerAt{};
         if (g_api->player_pos(g_api->context, &playerAt) == KEROSENE_OK)
-            logf(KEROSENE_LOG_INFO, "player at %.0f, %.0f, %.0f (%.0f m from zone)", double(playerAt.x),
-                 double(playerAt.y), double(playerAt.z), double(dist3(playerAt, g_zoneCentre)));
+            logf(KEROSENE_LOG_INFO, "player at %.0f, %.0f, %.0f (%.0f m horizontally from zone)", double(playerAt.x),
+                 double(playerAt.y), double(playerAt.z), double(horizDist(playerAt, g_zoneCentre)));
         tms.telemetry = qpcMs(telT0, qpcNow());
     }
 
