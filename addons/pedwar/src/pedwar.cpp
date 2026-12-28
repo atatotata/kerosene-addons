@@ -21848,10 +21848,11 @@ void huntBuildWarClaims(HuntClaims& claims, int& limit) {
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned) continue;
         if (huntGangSide(o)) {
-            if (o.huntMode != 0 && handleValid(o.huntTarget)) {
-                ++gangHunters;
-                claims.add(o.huntTarget);
-            }
+            // Every fighter who can hunt counts, with or without a target yet, plus those waiting for this same
+            // hand-off (pendingReissue): right after a truce start nobody has a target, and counting only current
+            // hunters would keep the limit at its minimum and pile the overflow onto the nearest officer.
+            if (o.pendingReissue || !manhuntExcluded(o)) ++gangHunters;
+            if (o.huntMode != 0 && handleValid(o.huntTarget)) claims.add(o.huntTarget);
         } else if (huntLawSide(o)) {
             ++police;
         }
