@@ -21756,6 +21756,11 @@ bool huntSwitchToNearPolice(Fighter& f, HuntClaims& claims, int perLimit, const 
     if (!bestIsFighter) {
         KeroVec3 vp{};
         if (!huntTargetPos(f, false, best, vp, true)) return false;  // live ped_info check for an ambient officer
+        // the stored position can be about 2 s old: the live one must still be on his floor, in reach and nearer
+        bestD = dist3(f.pos, vp);
+        if (bestD > kHuntFightOut || std::fabs(vp.z - f.pos.z) > kHuntIdleFloorDz) return false;
+        if (!trucearrivals::nearerPoliceSwitch(d, bestD, g_huntNow - f.huntSwitchAt)) return false;
+        if (claims.get(best) >= perLimit && bestD > kHuntSwitchBesideM) return false;
         bpos = vp;
     }
     const KeroHandle old = f.huntTarget;
@@ -22244,8 +22249,8 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
             ++round;
         } else {
             // no order landed on this arrival. If nothing new was picked, put the old state back; if manhuntOne
-            // re-picked another target for him, move the claim with him (review 3 (c) - the old code left the
-            // old claim behind and added none for the new target). Either way the arrival waits
+            // re-picked another target for him it also added that claim, so only the old one is taken off here
+            // (review 3 (c) - the old code left it behind). Either way the arrival waits
             // kHuntArriveRetryS, nothing is counted for it, and the next serveable arrival is tried.
             if (sameHandle(f.huntTarget, ah) || !handleValid(f.huntTarget)) {
                 f.huntTarget = oldLive ? oldTarget : KeroHandle{};
@@ -22253,8 +22258,7 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
                 f.huntNextAt = 0.0;
                 f.huntHoldUntil = 0.0;
             } else if (oldLive) {
-                claims.remove(oldTarget);
-                claims.add(f.huntTarget);
+                claims.remove(oldTarget);  // manhuntOne already added the claim for the target it picked
             }
             g_huntArrival[want].retryAt = g_huntNow + kHuntArriveRetryS;
             if (++bad >= 4) return;
