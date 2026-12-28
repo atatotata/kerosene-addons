@@ -56,22 +56,18 @@ int main() {
         CHECK(noteFailure(p, false, 200000.0) == 0.0);
         CHECK(availability(p, 200000.0) == AV_INVALID);
     }
-    // Probe budget per job: one full host timeout (12 s) must still fit in kJobProbeBudgetS (~13 s), so a job
-    // can hold the single worker for about one slow probe, never two 12 s timeouts.
-    CHECK(jobMayProbe(0.0, 9999.0));  // no job start given (tests / standalone call): no budget applied
-    // Constants are checked through behaviour: the last allowed start keeps one full host timeout inside the budget,
-    // and even 0.1 s later it already fails (24 s budget + 12 s timeout would still allow this probe).
-    CHECK(jobMayProbe(100.0, 100.0 + (kJobProbeBudgetS - kHostSpawnTimeoutS)));
-    CHECK(!jobMayProbe(100.0, 100.0 + (kJobProbeBudgetS - kHostSpawnTimeoutS) + 0.1));
-    CHECK(jobMayProbe(100.0, 100.0));  // first probe at once
-    CHECK(jobMayProbe(100.0, 100.9));
-    CHECK(jobMayProbe(100.0, 101.0));   // last start that still leaves a full 12 s timeout within 13 s
-    CHECK(!jobMayProbe(100.0, 101.1));  // less than 12 s left: no new probe
-    CHECK(!jobMayProbe(100.0, 112.0));  // the first probe timed out at 12 s: no second slow probe in this job
-    CHECK(!jobMayProbe(100.0, 130.0));
-    CHECK(!jobMayProbe(100.0, 99.0));   // clock went backwards: do not start a probe
-    // A re-posted batch gets a new job start (after yielding to other queued jobs) and may probe again.
-    CHECK(jobMayProbe(113.0, 113.0));
+    // Probe budget counts only failed-probe time: a 30 s old job with no failed probes may still probe (healthy
+    // spawns/placement/arming never count), one 12 s failure stops further probes, two 0.3 s failures do not, and
+    // three 0.4 s failures do (1.2 s + 12 s timeout no longer fits in the 13 s budget).
+    CHECK(jobMayProbe(0.0));  // fresh job or 30 s old with no failed probes: still allowed
+    CHECK(jobMayProbe(0.3 + 0.3));  // two 0.3 s failures: 0.6 + 12 <= 13, another probe may start
+    CHECK(!jobMayProbe(0.4 + 0.4 + 0.4));  // three 0.4 s failures: 1.2 + 12 > 13, no further probe
+    CHECK(jobMayProbe(kJobProbeBudgetS - kHostSpawnTimeoutS));  // exactly one full 12 s timeout still fits
+    CHECK(!jobMayProbe(kJobProbeBudgetS - kHostSpawnTimeoutS + 0.1));
+    CHECK(!jobMayProbe(kHostSpawnTimeoutS));  // one full timeout already exceeds what remains
+    CHECK(!jobMayProbe(13.0));
+    CHECK(!jobMayProbe(-1.0));  // invalid negative failure time: do not probe
+    // A re-posted batch gets a fresh job-local failure time (0.0) after yielding to other queued jobs.
     // Wave pick: fewest alive first; a cooling or blocked faction is skipped; the natural pick ignores blocked.
     {
         const int alive[3] = {5, 9, 2};
@@ -105,6 +101,32 @@ int main() {
         const bool cool0block2[3] = {true, false, true};
         const bool blocked2b[3] = {false, false, true};
         CHECK(pickWaveFaction(3, alive, cool0block2, blocked2b) == 1);
+    }
+    // Rival pair: choose between non-paused crews if one exists, rather than giving up because the fewest-alive
+    // side is paused; -1/false only when every rival pair has a paused end.
+    {
+        const int cand[4] = {0, 1, 2, 3};
+        const int alive[8] = {5, 9, 2, 7, 0, 0, 0, 0};
+        bool enemy[8][8] = {};
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) enemy[i][j] = i != j;
+        bool paused[8] = {};
+        int a = -1, b = -1;
+        CHECK(pickRivalPair(4, cand, alive, enemy, paused, 0, -1, -1, &a, &b));
+        CHECK(a == 0 && b == 2);  // lowest total alive (5 + 2)
+        paused[2] = true;         // fewest-alive side paused: next best pair 0+3 (5 + 7) chosen
+        CHECK(pickRivalPair(4, cand, alive, enemy, paused, 0, -1, -1, &a, &b));
+        CHECK(a == 0 && b == 3);
+        paused[0] = true;  // now only 1+3 remains among non-paused
+        CHECK(pickRivalPair(4, cand, alive, enemy, paused, 0, -1, -1, &a, &b));
+        CHECK(a == 1 && b == 3);
+        paused[1] = true;
+        paused[3] = true;  // all four paused: no pair
+        CHECK(!pickRivalPair(4, cand, alive, enemy, paused, 0, -1, -1, &a, &b));
+        // The last pair is avoided when another eligible pair exists.
+        bool nonePaused[8] = {};
+        CHECK(pickRivalPair(4, cand, alive, enemy, nonePaused, 0, 0, 2, &a, &b));
+        CHECK(!(a == 0 && b == 2));
     }
     // Last standing: a waiting side keeps the war alive only up to the bound.
     CHECK(kPausedSideWaitS == 180.0);
@@ -187,13 +209,16 @@ int main() {
     CHECK(crewOutcome(0, true, 2, 0) == CO_NONE_ASKED);
     // Crew model choice: a gendered gang whose own models are all paused skips the spawn; category fallback only
     // for plans that never had a specific model or the existing explicit-failed cache.
-    CHECK(crewPick(true, false, 1, 3, 0) == CP_PAUSED_SKIP);     // female-only gang, every model paused
-    CHECK(crewPick(true, false, 2, 3, 0) == CP_PAUSED_SKIP);     // male-only gang, every model paused
-    CHECK(crewPick(true, false, 1, 3, 1) == CP_EXPLICIT);        // one model ready
-    CHECK(crewPick(true, false, 1, 0, 0) == CP_CATEGORY);        // never had a specific crew model
-    CHECK(crewPick(true, false, 0, 3, 3) == CP_CATEGORY);        // Mixed plan
-    CHECK(crewPick(true, true, 1, 3, 0) == CP_CATEGORY);         // explicit-call-failed cache still falls back
-    CHECK(crewPick(false, false, 1, 3, 3) == CP_CATEGORY);       // no gender crew API
+    CHECK(crewPick(true, false, 1, 3, 3, 0) == CP_PAUSED_SKIP);  // female-only gang, every model paused
+    CHECK(crewPick(true, false, 2, 3, 3, 0) == CP_PAUSED_SKIP);  // male-only gang, every model paused
+    CHECK(crewPick(true, false, 1, 3, 3, 1) == CP_EXPLICIT);     // one model ready
+    CHECK(crewPick(true, false, 1, 3, 3, 0) == CP_PAUSED_SKIP);  // paused, none ready: skip not category
+    CHECK(crewPick(true, false, 1, 3, 0, 0) == CP_CATEGORY);     // every gendered model excluded for session
+    CHECK(crewPick(true, false, 1, 3, 2, 0) == CP_PAUSED_SKIP);  // one excluded, two remain but paused: still skip
+    CHECK(crewPick(true, false, 1, 0, 0, 0) == CP_CATEGORY);     // never had a specific crew model
+    CHECK(crewPick(true, false, 0, 3, 3, 3) == CP_CATEGORY);     // Mixed plan
+    CHECK(crewPick(true, true, 1, 3, 3, 3) == CP_CATEGORY);      // session fallback cache still applies
+    CHECK(crewPick(false, false, 1, 3, 3, 3) == CP_CATEGORY);    // no gender crew API
     CHECK(crewModelInvalidByBadArg(true, true));                  // BAD_ARG + category worked: exclude
     CHECK(!crewModelInvalidByBadArg(true, false));                // not proven: pause only
     CHECK(!crewModelInvalidByBadArg(false, true));

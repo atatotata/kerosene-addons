@@ -7027,6 +7027,13 @@ bool modelPausedNow(const char* name, double now) {
     const int i = modelFindLocked(name);
     return i >= 0 && spawnbackoff::availability(g_modelFails[i].pause, now) == spawnbackoff::AV_PAUSED;
 }
+// Excluded for the session (definitely invalid, e.g. BAD_ARG): unlike a pause it will not become ready later.
+bool modelExcluded(const char* name) {
+    if (!name || !name[0]) return false;
+    std::lock_guard<std::mutex> lock(g_modelFailMutex);
+    const int i = modelFindLocked(name);
+    return i >= 0 && g_modelFails[i].pause.invalid;
+}
 // A plan cannot spawn right now when every model in it is blocked. *anyPaused (optional) tells whether at least
 // one of them is only paused (transient), as opposed to permanently invalid. A plan with no models is not
 // judged here: the spawn path reports its BAD_ARG as before.
@@ -7137,14 +7144,15 @@ SpawnSide spawnSideFor(int faction) {
 // 0.5.13-dev reinforcements fix: a failed model is only paused (growing 20..120 s backoff, spawn_backoff.h) and
 // one success clears it; only KEROSENE_BAD_ARG (null model key / malformed query: definitely invalid) is excluded
 // for the session. A paused model is not probed: the next model in the pool is tried instead while a full 12 s
-// host timeout still fits in the job's probe budget (spawnbackoff::kJobProbeBudgetS = 13 s), so one job can hold
-// the single worker for about one slow probe, never two 12 s timeouts; a re-posted batch gets a new job budget.
+// host timeout still fits in the job's failed-probe budget (spawnbackoff::kJobProbeBudgetS = 13 s). Only failed
+// probes of this job accumulate failedProbeS; healthy spawns, placement waits and arming do not count, so a long
+// healthy wave is never cut. A 12 s failure stops further probes in this job; a re-posted batch starts at 0.
 // Returns kRcModelPaused when nothing could be tried (all models paused/invalid, or the budget is spent): that is
 // neither KEROSENE_NOT_FOUND (no safe point) nor KEROSENE_ERROR (another real failure). *modelFailed (optional)
-// is set when a probe really failed in this call. jobStartAt is the steadyNowSeconds() of the job invocation.
+// is set when a probe really failed in this call. *failedProbeS is the job-local failed-probe time so far.
 int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& anchor, float minRadius,
                  float maxRadius, const KeroVec3 anchors[kMaxFactions], unsigned epoch, bool allowCover,
-                 const SpawnSide& ss, std::vector<Fighter>& out, double jobStartAt = 0.0,
+                 const SpawnSide& ss, std::vector<Fighter>& out, double* failedProbeS = nullptr,
                  bool* modelFailed = nullptr) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
     const int count = plan.modelCount;
@@ -7155,7 +7163,8 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         {
             const double now = steadyNowSeconds();
             if (modelBlocked(name, now)) continue;  // paused or excluded: no probe, no wait
-            if (!spawnbackoff::jobMayProbe(jobStartAt, now)) break;  // job probe budget spent: stop trying in this job
+            // Job failed-probe budget spent: stop trying in this job (healthy elapsed time does not count).
+            if (!spawnbackoff::jobMayProbe(failedProbeS ? *failedProbeS : 0.0)) break;
         }
         // A war cancelled while an earlier probe waited: do not ask the game for another ped (ally calls have
         // their own generation check after the batch).
@@ -7191,7 +7200,9 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
         if (allyTrace)
             logf(KEROSENE_LOG_INFO, "ally spawn: gen %u idx %d: spawn %s at %.1f %.1f %.1f", ss.allyGen, ss.allyIndex, name,
                  double(q.centre.x), double(q.centre.y), double(q.centre.z));
+        const double probeStarted = steadyNowSeconds();
         const int32_t rc = g_api->spawn_ped_placed(g_api->context, modelKey(name), &q, rndAngle(), &h);
+        const double probeTook = std::max(0.0, steadyNowSeconds() - probeStarted);
         if (rc == KEROSENE_LIMIT) return rc;  // the cap is not a model problem: stop the wave, do not retry
         if (rc == KEROSENE_NOT_FOUND) {       // no safe place here: not a model problem, do not try other models
             if (allyTrace)
@@ -7225,9 +7236,10 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
             // transient, the model is paused with a growing delay. Any other code is not a model problem: report
             // it unchanged, pause nothing.
             if (rc != KEROSENE_OK && rc != KEROSENE_ERROR) return rc;
+            if (failedProbeS) *failedProbeS += probeTook;  // only failed probes count toward this job's budget
             noteModelFailure(name, rc == KEROSENE_OK ? int32_t(KEROSENE_ERROR) : rc, false, steadyNowSeconds());
             if (modelFailed) *modelFailed = true;
-            continue;  // the next attempt checks the pause and the job probe budget first
+            continue;  // the next attempt checks the pause and the job failed-probe budget first
         }
         noteModelSuccess(name);  // one success clears the model's failure streak and pause
         // Read the real position: the query is a request, placement decides where the ped actually stands.
@@ -7633,7 +7645,7 @@ void startJob(void* user) {
     const unsigned epoch = ctx->epoch;
     std::vector<Fighter> batch;
     const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
-    const double jobStartAt = steadyNowSeconds();
+    double failedProbeS = 0.0;  // job-local time in failed probes only; healthy spawn/placement time never counts
     if (ctx->fromPending) {
         // 0.5.13-dev reinforcements review 3: a stale retry job (the war stopped or restarted since it was posted)
         // must touch nothing: the pending counts belong to the new war. Check that before taking anything.
@@ -7712,7 +7724,7 @@ void startJob(void* user) {
             const int step = clampInt(ctx->anchorStep[fi], 0, kAnchorSteps - 1);
             bool probeFailed = false;
             const int32_t rc = spawnOne(p, ctx->k[fi], fi, ctx->altAnchors[fi][step], ctx->minRadius,
-                                        ctx->maxRadius, ctx->anchors, epoch, true, ctx->sides[fi], batch, jobStartAt,
+                                        ctx->maxRadius, ctx->anchors, epoch, true, ctx->sides[fi], batch, &failedProbeS,
                                         &probeFailed);
             ++ctx->k[fi];
             if (rc == KEROSENE_LIMIT) {
@@ -7791,7 +7803,7 @@ void startJob(void* user) {
             bool probeFailed = false;
             const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
                                         ctx->minRadius, ctx->maxRadius, ctx->anchors, epoch, false, SpawnSide{},
-                                        batch, jobStartAt, &probeFailed);
+                                        batch, &failedProbeS, &probeFailed);
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -8039,7 +8051,7 @@ void waveJob(void* user) {
     if (!ctx) return;
     const unsigned epoch = ctx->epoch;
     std::vector<Fighter> batch;
-    const double jobStartAt = steadyNowSeconds();
+    double failedProbeS = 0.0;  // job-local time in failed probes only; healthy spawn/placement time never counts
     bool stopped = false;
     bool stoppedByNoSafe = false;
     bool stoppedByPaused = false;
@@ -8049,7 +8061,7 @@ void waveJob(void* user) {
         bool probeFailed = false;
         const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor,
                                     float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, false, ctx->side,
-                                    batch, jobStartAt, &probeFailed);
+                                    batch, &failedProbeS, &probeFailed);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
@@ -8654,6 +8666,7 @@ uint64_t crewModelKey(int faction, const char** nameOut = nullptr, bool* pausedO
     const char* pick[kGenderPoolMax];
     int ready = 0;
     int gendered = 0;
+    int session = 0;
     if (api && slot >= 0 && slot < g_planCount && slot < kMaxFactions) {
         const FactionPlan& plan = g_plans[slot];
         gender = plan.gender;  // per-war snapshot: 0 mixed, 1 female only, 2 male only
@@ -8663,6 +8676,7 @@ uint64_t crewModelKey(int faction, const char** nameOut = nullptr, bool* pausedO
                 const char* name = plan.models[i];
                 if (!name || isFemaleModelName(name) != (gender == 1)) continue;
                 ++gendered;
+                if (!modelExcluded(name)) ++session;
                 // 0.5.13-dev reinforcements fix: a paused/excluded ped model is not picked for a crew either (this is
                 // the only path that reached the model without the memo: the air wave timeout at 06:36:50).
                 if (modelBlocked(name, now)) continue;
@@ -8670,7 +8684,7 @@ uint64_t crewModelKey(int faction, const char** nameOut = nullptr, bool* pausedO
             }
     }
     const bool failed = g_crewModelFailed[crewFactionSlot(faction)].load();
-    const int choice = spawnbackoff::crewPick(api, failed, gender, gendered, ready);
+    const int choice = spawnbackoff::crewPick(api, failed, gender, gendered, session, ready);
     if (choice == spawnbackoff::CP_PAUSED_SKIP) {
         // Follow-up 2: never substitute another gender's/category look just because every allowed model is paused;
         // the caller skips this vehicle/air spawn and a later wave tries again.
@@ -8683,10 +8697,11 @@ uint64_t crewModelKey(int faction, const char** nameOut = nullptr, bool* pausedO
         return 0;
     }
     if (choice != spawnbackoff::CP_EXPLICIT) {
-        if (api && !failed && slot >= 0 && (gender == 1 || gender == 2) && gendered <= 0 && crewWarnDue(faction))
+        if (api && !failed && slot >= 0 && (gender == 1 || gender == 2) && (gendered <= 0 || session <= 0) &&
+            crewWarnDue(faction))
             logf(KEROSENE_LOG_WARNING,
-                 "crew: faction %d is %s but its model pool has no crew model of that sex; the crew keeps the "
-                 "category model",
+                 "crew: faction %d is %s but its model pool has no crew model of that sex usable for the session; "
+                 "the crew keeps the category model",
                  faction, genderName(gender));
         return 0;
     }
@@ -8703,24 +8718,34 @@ bool crewModelPaused(int faction) {
     return paused;
 }
 
-// 0.5.12 review: is an explicit crew-model failure safe to retry once with the category call? Kerosene's
-// spawn_*_crew_model resolves and loads the crew model before it creates the vehicle: BAD_ARG (unknown vehicle
-// or crew model key, bad arguments) and ERROR (the crew model did not load in 5 s, the vehicle model did not
-// load, or the game made no vehicle) all come back before a vehicle exists and leave out_vehicle at none. Only
-// those two codes, and only when no vehicle handle came back, are retried; a negative crew count after the
-// vehicle was made keeps its vehicle (never spawn a second one), KEROSENE_LIMIT and every other code are
-// returned unchanged.
+// Follow-up 3: only BAD_ARG (and only with no vehicle handle) is retried once with the category call. An ERROR
+// with no vehicle can be a crew model that did not finish loading (transient) or the vehicle model: it is returned
+// straight to the caller so the job abandons/releases once and a later wave tries the same explicit crew again.
+// Without a category retry we cannot tell whether the vehicle model was to blame, so no memo is written for
+// either model (a good vehicle model is not blacklisted; a bad one is only tried again next wave).
 bool crewModelFailureRetryable(int32_t rc, const KeroHandle* outVeh) {
-    if (rc != KEROSENE_BAD_ARG && rc != KEROSENE_ERROR) return false;
+    if (rc != KEROSENE_BAD_ARG) return false;
     return !outVeh || !handleValid(*outVeh);
 }
-// Worker: the explicit-model call failed and the category retry ran. The failure is cached for the rest of the
-// war when the category call produced a vehicle or crew (rc >= 0): the crew model was the problem, not the
-// vehicle model. When the category call failed too nothing is cached (a vehicle-model or cap problem must not
-// disable the explicit crew model). One rate-limited warning per faction per 10 s; the caller returns the
-// category call's code, so its own failure / cap logs still fire.
+// True while at least one model of the side's configured gender is still usable for the session (not excluded).
+bool crewHasSessionModel(int faction) {
+    const int slot = crewPlanSlot(faction);
+    if (slot < 0 || slot >= g_planCount || slot >= kMaxFactions) return false;
+    const FactionPlan& plan = g_plans[slot];
+    if (plan.gender != 1 && plan.gender != 2) return false;
+    if (!plan.models) return false;
+    for (int i = 0; i < plan.modelCount; ++i) {
+        const char* name = plan.models[i];
+        if (name && isFemaleModelName(name) == (plan.gender == 1) && !modelExcluded(name)) return true;
+    }
+    return false;
+}
+// Worker: an explicit BAD_ARG was retried once with the category call. Cache category use for the rest of the war
+// only when no model of the configured gender remains usable for the session (after any exclusion proven by
+// noteCrewModelRefused); if another model of that gender remains, the next wave keeps using it. One rate-limited
+// warning per faction per 10 s; the caller returns the category call's code so its own failure/cap logs still fire.
 void noteCrewModelFallback(int faction, int32_t rcExplicit, int32_t rcCategory) {
-    if (rcCategory >= 0) g_crewModelFailed[crewFactionSlot(faction)].store(true);
+    if (rcCategory >= 0 && !crewHasSessionModel(faction)) g_crewModelFailed[crewFactionSlot(faction)].store(true);
     if (crewWarnDue(faction))
         logf(KEROSENE_LOG_WARNING, "crew: faction %d crew model could not be used (rc %d); using the category model",
              faction, int(rcExplicit));
@@ -8766,8 +8791,8 @@ void noteCrewModelRefused(const char* crewName, int32_t rcExplicit, const KeroHa
 }
 
 // Worker: spawn a car with crew - the explicit crew model when the owning faction's per-war plan is Female only
-// or Male only (0.5.12), else the category call; one category retry when the explicit crew model could not be
-// used (see crewModelFailureRetryable). Same arguments and return code as spawn_vehicle_crew.
+// or Male only (0.5.12), else the category call; one category retry only for a BAD_ARG explicit failure (see
+// crewModelFailureRetryable); a transient ERROR is returned so a later wave retries the same gendered crew.
 int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at, float heading, int crew,
                              KeroHandle* outVeh, KeroHandle* outPeds, int pedsCap) {
     const char* crewName = nullptr;
@@ -8786,8 +8811,8 @@ int32_t spawnGenderedCarCrew(int faction, int type, uint64_t model, KeroVec3 at,
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type),
                                                        outVeh, outPeds, uint32_t(pedsCap));
-        noteCrewModelFallback(faction, rc, cat);
         noteCrewModelRefused(crewName, rc, outVeh);
+        noteCrewModelFallback(faction, rc, cat);
         return cat;
     }
     return g_api->spawn_vehicle_crew(g_api->context, model, at, heading, crew, crewCategory(type), outVeh, outPeds,
@@ -8812,8 +8837,8 @@ int32_t spawnGenderedAirCrew(int faction, int type, uint64_t model, KeroVec3 at,
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_air_crew(g_api->context, model, at, heading, crew,
                                                    int32_t(crewCategory(type)), outVeh, outPeds, int32_t(pedsCap));
-        noteCrewModelFallback(faction, rc, cat);
         noteCrewModelRefused(crewName, rc, outVeh);
+        noteCrewModelFallback(faction, rc, cat);
         return cat;
     }
     return g_api->spawn_air_crew(g_api->context, model, at, heading, crew, int32_t(crewCategory(type)), outVeh,
@@ -8838,8 +8863,8 @@ int32_t spawnGenderedBoatCrew(int faction, int type, uint64_t model, KeroVec3 at
         if (outVeh) *outVeh = KEROSENE_HANDLE_NONE;
         const int32_t cat = g_api->spawn_boat_crew(g_api->context, model, at, heading, crew,
                                                     uint32_t(crewCategory(type)), outVeh, outPeds, pedsCap);
-        noteCrewModelFallback(faction, rc, cat);
         noteCrewModelRefused(crewName, rc, outVeh);
+        noteCrewModelFallback(faction, rc, cat);
         return cat;
     }
     return g_api->spawn_boat_crew(g_api->context, model, at, heading, crew, uint32_t(crewCategory(type)), outVeh,
@@ -12740,38 +12765,28 @@ bool pickMovingPair(int* outA, int* outB) {
     for (int i = 0; i < g_planCount && i < kMaxFactions; ++i)
         if (g_plans[i].type != FT_ANIMAL) cand[n++] = i;
     if (n < 2) return false;
-    const int start = n > 0 ? g_movingPairCursor % n : 0;
-    int anyPair[2] = {-1, -1}, altPair[2] = {-1, -1};
-    long anyScore = 0, altScore = 0;
-    for (int ii = 0; ii < n; ++ii) {
-        for (int jj = ii + 1; jj < n; ++jj) {
-            const int a = cand[(start + ii) % n];
-            const int b = cand[(start + jj) % n];
-            if (!areEnemies(a, b)) continue;
-            const long score = long(factionAlive(a)) + long(factionAlive(b));
-            if (anyPair[0] < 0 || score < anyScore) {
-                anyPair[0] = a;
-                anyPair[1] = b;
-                anyScore = score;
-            }
-            const bool last = (a == g_movingLastPair[0] && b == g_movingLastPair[1]) ||
-                              (a == g_movingLastPair[1] && b == g_movingLastPair[0]);
-            if (!last && (altPair[0] < 0 || score < altScore)) {
-                altPair[0] = a;
-                altPair[1] = b;
-                altScore = score;
-            }
-        }
+    // Follow-up 2: pick among rival pairs whose gendered crews are not paused, so one paused side does not starve
+    // the skirmish; if every rival pair contains a paused side, no pair is returned for now. The probe is
+    // rate-limited per side by crewWarnDue; the pure rule keeps the lowest-total/rotate/avoid-last preference.
+    int alive[spawnbackoff::kPickRivalMax] = {};
+    bool enemy[spawnbackoff::kPickRivalMax][spawnbackoff::kPickRivalMax] = {};
+    bool paused[spawnbackoff::kPickRivalMax] = {};
+    const int lim = std::min(g_planCount, spawnbackoff::kPickRivalMax);
+    for (int i = 0; i < lim; ++i) {
+        alive[i] = factionAlive(i);
+        paused[i] = crewModelPaused(i);
     }
-    if (anyPair[0] < 0) return false;
-    const int* pick = altPair[0] >= 0 ? altPair : anyPair;
-    *outA = pick[0];
-    *outB = pick[1];
-    g_movingLastPair[0] = pick[0];
-    g_movingLastPair[1] = pick[1];
+    for (int i = 0; i < lim; ++i)
+        for (int j = 0; j < lim; ++j) enemy[i][j] = i != j && areEnemies(i, j);
+    int a = -1, b = -1;
+    if (!spawnbackoff::pickRivalPair(n, cand, alive, enemy, paused, g_movingPairCursor, g_movingLastPair[0],
+                                     g_movingLastPair[1], &a, &b))
+        return false;
+    *outA = a;
+    *outB = b;
+    g_movingLastPair[0] = a;
+    g_movingLastPair[1] = b;
     ++g_movingPairCursor;
-    (void)anyScore;
-    (void)altScore;
     return true;
 }
 
@@ -13040,9 +13055,6 @@ void updateMoving(double dt) {
             } else if (!pickMovingPair(&fa, &fb)) {
                 if (movingWarnDue(g_movingNoPairAt))
                     logLine(KEROSENE_LOG_INFO, "moving: skirmish skipped, no rival faction pair");
-            } else if (crewModelPaused(fa) || crewModelPaused(fb)) {
-                // Follow-up 2: choose before posting; a paused gendered crew skips the skirmish for now (the
-                // rate-limited crew line is the only log) and the next due tick tries again.
             } else {
                 MovingSpawnCtx* ctx = new MovingSpawnCtx;
                 ctx->epoch = g_warEpoch.load();
@@ -13093,15 +13105,18 @@ void updateCarWaves(double dt) {
     if (g_carTimer < double(g_carInterval)) return;
     g_carTimer = 0.0;
 
-    int faction = 0;
-    int fewest = factionAlive(0);
-    for (int i = 1; i < g_planCount; ++i) {
-        const int n = factionAlive(i);
-        if (n < fewest) {
-            fewest = n;
-            faction = i;
-        }
+    // Follow-up 2: choose the fewest-alive faction among sides whose gendered crew is not paused, before any
+    // cover car is retired or a transport is picked, so a skipped wave consumes nothing. Probing each side uses
+    // crewWarnDue's per-side 10 s rate limit (the paused side logs at most once per window); only when every side
+    // is paused is the wave skipped. The natural pick ignores the pause, like pickWaveNatural for waves.
+    int alive[kMaxFactions] = {};
+    bool paused[kMaxFactions] = {};
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
+        alive[i] = factionAlive(i);
+        paused[i] = crewModelPaused(i);
     }
+    const int faction = spawnbackoff::pickWaveNatural(g_planCount, alive, paused);
+    if (faction < 0) return;  // every side's crew models paused: later wave tries again
 
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
     const int maxCars = std::min(g_maxCarsAlive, kCarHardLimit);
@@ -13144,7 +13159,6 @@ void updateCarWaves(double dt) {
         return;
     }
 
-    if (crewModelPaused(faction)) return;  // Follow-up 2: skip the whole wave now, no counters/posts consumed
     ++g_carWavesSent;
     char trText[48] = {};
     if (trType != TR_CAR) std::snprintf(trText, sizeof trText, " + 1 %s", transportName(trType));
@@ -13279,23 +13293,24 @@ void updateAirWaves(double dt) {
         logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
         return;
     }
+    // Follow-up 2: choose the fewest-alive faction among sides whose gendered crew is not paused, before a cover
+    // aircraft is retired so a skipped wave consumes nothing. Per-side probe logs stay under crewWarnDue's 10 s
+    // rate limit; only when every side is paused is the wave skipped for now.
+    int alive[kMaxFactions] = {};
+    bool paused[kMaxFactions] = {};
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i) {
+        alive[i] = factionAlive(i);
+        paused[i] = crewModelPaused(i);
+    }
+    const int faction = spawnbackoff::pickWaveNatural(g_planCount, alive, paused);
+    if (faction < 0) return;  // every side's crew models paused: later air wave tries again
+
     int totalVeh = totalWorldVehicles();
     if (totalVeh >= kVehicleHardCap && !retireOldestCover("vehicle limit 12/12")) {
         logf(KEROSENE_LOG_INFO, "air wave skipped: vehicle limit (%d/%d)", totalVeh, kVehicleHardCap);
         return;
     }
 
-    // The aircraft reinforces the faction with the fewest fighters alive, like the car waves do.
-    int faction = 0;
-    int fewest = factionAlive(0);
-    for (int i = 1; i < g_planCount; ++i) {
-        const int n = factionAlive(i);
-        if (n < fewest) {
-            fewest = n;
-            faction = i;
-        }
-    }
-    if (crewModelPaused(faction)) return;  // Follow-up 2: skip this air wave now, no counter/job/reserve consumed
     const int airType = g_plans[faction].type;
     const bool law = airType == FT_LAW;
     const char* name = nullptr;
@@ -21053,13 +21068,13 @@ void allySpawnJob(void* user) {
     bool noSafe = false;
     bool paused = false;     // 0.5.13-dev reinforcements fix: ally spawn models paused (or job budget spent)
     bool notActive = false;  // addon deactivated mid-spawn: drop this batch without queueing or counting it
-    const double jobStartAt = steadyNowSeconds();
+    double failedProbeS = 0.0;  // job-local time in failed probes only; healthy spawn/placement time never counts
     if (plan.modelCount > 0) {
         for (int i = 0; i < ctx->count; ++i) {
             SpawnSide ss = ctx->ss;
             ss.allyIndex = i;  // breadcrumb tag; playerPos was snapshotted on the UI side
             const int32_t rc = spawnOne(plan, i, ctx->planIdx, ctx->anchor, 1.f, 5.f, ctx->anchors, ctx->epoch,
-                                        false, ss, out, jobStartAt);
+                                        false, ss, out, &failedProbeS);
             if (rc == KEROSENE_NOT_FOUND) {
                 noSafe = true;
                 break;

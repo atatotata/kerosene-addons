@@ -54,17 +54,15 @@ inline int noteSuccess(Pause& p) {
     return had;
 }
 
-// Probe budget for one spawn job: the job may start a probe only while a full host slow-probe wait still fits in
-// kJobProbeBudgetS since the job started. One timeout is the host's 12 s wait, so a job can hold the worker for
-// at most about 13 s of probing (one full slow probe) and fast failures can still try another model while ~1 s of
-// headroom is left. After a timeout no second probe starts in the same job; a re-posted batch gets a fresh job
-// start only after it queues behind other jobs.
+// Probe budget for one spawn job: only time spent in FAILED probes of this job counts (a probe that returned ERROR
+// or no handle). Healthy spawns, placement waits and arming do not count, so a long successful wave is never cut.
+// A probe may start while failedProbeS + one full host timeout (12 s) still fits in kJobProbeBudgetS (13 s): one
+// 12 s failure stops further probes in this job, while a few short failures (two 0.3 s) still leave room for
+// another try. A re-posted batch gets a fresh job-local failure time only after it queues behind other jobs.
 constexpr double kHostSpawnTimeoutS = 12.0;
 constexpr double kJobProbeBudgetS = 13.0;
-inline bool jobMayProbe(double jobStartS, double nowS) {
-    if (jobStartS <= 0.0) return true;
-    const double elapsed = nowS - jobStartS;
-    return elapsed >= 0.0 && elapsed + kHostSpawnTimeoutS <= kJobProbeBudgetS;
+inline bool jobMayProbe(double failedProbeS) {
+    return failedProbeS >= 0.0 && failedProbeS + kHostSpawnTimeoutS <= kJobProbeBudgetS;
 }
 
 // Wave selection: the cooling-down-free, spawnable faction with the fewest alive goes first (-1 if none).
@@ -85,6 +83,44 @@ inline int pickWaveNatural(int planCount, const int alive[], const bool cooling[
         if (best < 0 || alive[i] < alive[best]) best = i;
     }
     return best;
+}
+
+// Moving-war rival pair: candidates are faction indices; choose a pair of enemies where NEITHER crew is paused
+// (paused crews wait for a later tick rather than skipping every pair because the fewest-alive side is paused).
+// Lowest total alive first, rotated on ties by cursor, avoiding the last pair when another eligible pair exists.
+constexpr int kPickRivalMax = 8;
+inline bool pickRivalPair(int n, const int cand[], const int alive[], const bool enemy[][kPickRivalMax],
+                          const bool paused[], int cursor, int lastA, int lastB, int* outA, int* outB) {
+    if (n < 2) return false;
+    const int start = cursor % n;
+    int anyPair[2] = {-1, -1}, altPair[2] = {-1, -1};
+    long anyScore = 0, altScore = 0;
+    for (int ii = 0; ii < n; ++ii) {
+        for (int jj = ii + 1; jj < n; ++jj) {
+            const int a = cand[(start + ii) % n];
+            const int b = cand[(start + jj) % n];
+            if (a < 0 || a >= kPickRivalMax || b < 0 || b >= kPickRivalMax) continue;
+            if (!enemy[a][b]) continue;
+            if (paused[a] || paused[b]) continue;
+            const long score = long(alive[a]) + long(alive[b]);
+            if (anyPair[0] < 0 || score < anyScore) {
+                anyPair[0] = a;
+                anyPair[1] = b;
+                anyScore = score;
+            }
+            const bool last = (a == lastA && b == lastB) || (a == lastB && b == lastA);
+            if (!last && (altPair[0] < 0 || score < altScore)) {
+                altPair[0] = a;
+                altPair[1] = b;
+                altScore = score;
+            }
+        }
+    }
+    if (anyPair[0] < 0) return false;
+    const int* pick = altPair[0] >= 0 ? altPair : anyPair;
+    *outA = pick[0];
+    *outB = pick[1];
+    return true;
 }
 
 // Last standing (0.5.13-dev reinforcements review): a side with nobody alive is waiting only while it still has
@@ -149,14 +185,17 @@ inline int crewOutcome(int rc, bool vehicleValid, int crewRequested, int pedsCap
 
 // Gendered crew choice: never substitute another gender's or gang's model because a pause blocked the gang's own
 // crew models. A gang whose per-war plan is Female or Male only and has models of that sex skips the vehicle/air
-// spawn while every one of them is paused or excluded. Category fallback stays for plans without a specific crew
-// model (Mixed, no plan, empty gendered pool) and for the existing explicit-call-failed fallback cache.
+// spawn while every one of them still usable for the session is paused (readyModels == 0 while sessionModels > 0).
+// Category fallback stays for plans without a specific crew model (Mixed, no plan, empty gendered pool) and for
+// the session fallback cache once every gendered model has been excluded for the session (sessionModels == 0).
 enum CrewPick { CP_CATEGORY = 0, CP_EXPLICIT = 1, CP_PAUSED_SKIP = 2 };
-inline int crewPick(bool crewModelApi, bool crewModelFailed, int gender, int genderedModels, int readyModels) {
+inline int crewPick(bool crewModelApi, bool crewModelFailed, int gender, int genderedModels, int sessionModels,
+                    int readyModels) {
     if (!crewModelApi || crewModelFailed) return CP_CATEGORY;
     if (gender != 1 && gender != 2) return CP_CATEGORY;
     if (genderedModels <= 0) return CP_CATEGORY;  // never had a specific crew model
-    if (readyModels <= 0) return CP_PAUSED_SKIP;
+    if (sessionModels <= 0) return CP_CATEGORY;   // every gendered model excluded for the session: category
+    if (readyModels <= 0) return CP_PAUSED_SKIP;  // some remain usable later, all paused now: skip for now
     return CP_EXPLICIT;
 }
 // An explicit-call BAD_ARG is proven to be about the crew model only when the category retry with the same
