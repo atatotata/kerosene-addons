@@ -782,7 +782,11 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 
 ## Truce ceasefire (0.5.13-dev, unverified in game)
 
-A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce it clears again only fighters who look like they are fighting a rival gang, and leaves alone any hunting fighter with live police on his floor within about 55 m; it also refuses new orders to attack a rival gang. Accidental crossfire and the return fire it causes cannot be prevented; war totals log what was cleared, corrected and refused, with an estimated death split near police.
+A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce a fighter is cleared again only by the two-distance rule: a living rival gang fighter within 30 m, no live police within 25 m, and the nearest live police (measured in 3D) at least 12 m farther away than that rival; there is no 55 m police shield and no own-hunt-target shield any more, and the old order gate still refuses new orders to attack a rival gang. After a correction the cleared fighter is held quiet for 2 s before his next order; accidental crossfire and the return fire it causes cannot be prevented, and war totals log what was cleared, corrected and refused, with an estimated death split near police.
+
+## Indoor hunt exits (0.5.13-dev, unverified in game)
+
+On a host whose World API has `ped_indoors` (fork ABI 1.21), a gang fighter inside a building whose target (a hunted cop or a wanted cop) is outside walks to that target's real position instead of getting a fight task, so the exit uses normal door and stair pathing. While he is inside and the target is outside he gets no fight, search, stuck or close-in order; indoor reads are cached for 1.5 s and capped at 4 host probes per tick. An older host, an unknown state or an exhausted probe budget keeps the previous behaviour.
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 

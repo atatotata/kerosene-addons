@@ -5,6 +5,8 @@
 #include "indoor_switch.h"  // 0.5.13-dev indoor launcher stow: pure hysteresis / pending guard rules
 #include "truce_arrivals.h"  // 0.5.13-dev truce arrivals: pure donor-choice rules for moving hunters to new arrivals
 #include "spawn_backoff.h"  // 0.5.13-dev reinforcements fix: pure model pause ladder, job probe budget, wave pick
+#include "truce_ceasefire.h"  // 0.5.13-dev truce crossfire ceasefire v2: pure two-distance rule for the in-truce detector
+#include "indoor_exit.h"      // 0.5.13-dev indoor hunt exits: pure inside-fighter/outside-target rule
 
 #include <algorithm>
 #include <atomic>
@@ -619,6 +621,9 @@ int ammoMeleeTries = 0;
     double huntHoldUntil = 0.0;    // 0.5.13-dev arrivals: moved to an arrival; not moved again before this time
     const char* lastOrderKind = "none";
     double lastOrderAt = -1e9;
+    // 0.5.13-dev indoor hunt exits: last order was an indoor-exit go-to (inside fighter, outside target); cleared
+    // when a normal order replaces it, so the old combat task is cleared only once per exit episode.
+    bool exitMove = false;
     // 0.5.13 wanted alliance: orderedPlayer = the last fight order retargetAll gave this fighter was the player,
     // so a hold order is due once the player stops being a valid target; playerFixUntil = cooldown before the
     // hostile-to-player probe corrects this fighter again.
@@ -1023,6 +1028,10 @@ constexpr float kTruceFixPlayerNear = 15.f;   // player this close (no probe ava
 // already spared: 4 mode 0 of which 1 spared, 14 mode 2 of which 5 spared).
 constexpr float kTruceFixPoliceMargin = 12.f;
 constexpr double kTruceSuspectConfirmS = 0.9; // suspicion must hold on a second check at least this much later
+// 0.5.13-dev truce ceasefire v2: after an in-truce correction the cleared fighter is held quiet this long before
+// processPlayerReissues hands him out again (pendingReissue skips retargetStep, truceClearStep, truceFightPass,
+// manhuntExcluded and backupOrderPass in the meantime).
+constexpr double kTruceQuietS = 2.0;
 // Ambient (unadopted) law positions in g_huntAmbientPos are copied at TR_FINISH from a scan that starts every
 // 1 s (up to kTruceScanCap handles at kTruceBudgetPerTick reads per tick, ~2 s worst case), so they can be up to
 // about 2 s old. A walking officer covers ~2-3 m in that time; 12 m is subtracted as slack in every distance test.
@@ -16621,6 +16630,86 @@ bool targetPositionFor(const KeroHandle& target, KeroVec3& at) {
     return false;
 }
 
+// ---- 0.5.13-dev indoor hunt exits (unverified in game) ---------------------------------------------------------
+// When a partner gang fighter is INSIDE (host ped_indoors, World API fork minor 21, read-only any fiber) and his law
+// target (a wanted cop for backup orders, or a hunt target) is OUTSIDE, TASK_COMBAT_PED can leave him fighting a
+// wall. Instead he gets a ped_go_to at the target's real position (TASK_GO_TO_COORD_ANY_MEANS paths through doors
+// and stairs) and the old combat task is cleared once before the first exit move. Until the probe says he is out
+// (or the target is in), the exit move is refreshed like a hunt move instead of a fight or close-in order.
+// Cost: every read goes through a 64-entry cache with a 1.5 s TTL on g_huntNow and a per-tick probe budget of
+// kExitProbesPerTick (reset by indoorExitProbeReset in the outer tick, so standalone ally hunts are covered too).
+// Old host without ped_indoors, unknown state, or exhausted budget: no exit move, legacy behaviour unchanged.
+extern double g_huntNow;  // defined with the manhunt state below (monotonic clock for all hunt timers)
+constexpr int kExitCacheSize = 64;
+constexpr double kExitCacheS = 1.5;
+constexpr int kExitProbesPerTick = 4;
+struct IndoorExitCacheEntry {
+    KeroHandle h{};
+    int state = 0;
+    double at = -1e9;
+    bool used = false;
+};
+IndoorExitCacheEntry g_exitCache[kExitCacheSize];
+int g_exitCacheNext = 0;
+int g_exitProbeBudget = kExitProbesPerTick;
+void indoorExitProbeReset() { g_exitProbeBudget = kExitProbesPerTick; }
+bool hasIndoorProbe() { return g_api && KEROSENE_API_HAS(g_api, ped_indoors); }
+// 0 unknown / 1 inside / 2 outside (same values as indoorexit::k*). One host read at most per handle per TTL.
+int indoorProbeState(const KeroHandle& h) {
+    if (!handleValid(h) || !hasIndoorProbe()) return 0;
+    int slot = -1;
+    for (int i = 0; i < kExitCacheSize; ++i) {
+        const IndoorExitCacheEntry& e = g_exitCache[i];
+        if (!e.used || !sameHandle(e.h, h)) continue;
+        const double age = g_huntNow - e.at;
+        if (age >= 0.0 && age < kExitCacheS) return e.state;
+        slot = i;
+        break;
+    }
+    if (g_exitProbeBudget <= 0) return 0;
+    --g_exitProbeBudget;
+    KeroPedIndoorsV1 r{};
+    r.size = sizeof r;
+    int st = 0;
+    if (g_api->ped_indoors(g_api->context, h, &r) == KEROSENE_OK) {
+        if (r.state == KEROSENE_INDOOR_INSIDE) st = indoorexit::kInside;
+        else if (r.state == KEROSENE_INDOOR_OUTSIDE) st = indoorexit::kOutside;
+    }
+    if (slot < 0)
+        for (int i = 0; i < kExitCacheSize; ++i)
+            if (!g_exitCache[i].used) { slot = i; break; }
+    if (slot < 0) {
+        slot = g_exitCacheNext;
+        g_exitCacheNext = (g_exitCacheNext + 1) % kExitCacheSize;
+    }
+    g_exitCache[slot].h = h;
+    g_exitCache[slot].state = st;
+    g_exitCache[slot].at = g_huntNow;
+    g_exitCache[slot].used = true;
+    return st;
+}
+// True only for a partner gang fighter (never truce cops, wanted cops, law factions, allies, animals or AA gunners)
+// on foot whose cached probe says inside, with a valid target whose probe says outside.
+bool indoorExitNeeded(const Fighter& f, const KeroHandle& target) {
+    if (!hasIndoorProbe()) return false;
+    if (!f.alive || f.despawned || f.inVehicle || f.allyAssist || f.animal || f.aaRole) return false;
+    if (!isPartnerFaction(f.faction) || f.truceCop || f.wantedCop) return false;
+    if (!handleValid(f.h) || !handleValid(target)) return false;
+    if (indoorProbeState(f.h) != indoorexit::kInside) return false;
+    return indoorexit::mismatchExit(indoorexit::kInside, indoorProbeState(target));
+}
+// Issues the exit move at the target's real position. False = no exit needed (normal orders decide). True = exit
+// owns this pass even when ped_go_to failed this time (never falls through to a fight order in the same pass).
+bool issueIndoorExit(Fighter& f, const KeroHandle& target, const KeroVec3& tpos, const char* kind) {
+    if (!indoorExitNeeded(f, target)) return false;
+    if (!f.exitMove) clearFighterTasks(f, g_havePlayer);  // drop the old combat task once per exit episode
+    if (g_api->ped_go_to(g_api->context, f.h, tpos, 4.0f) == KEROSENE_OK) {
+        f.exitMove = true;
+        f.lastOrderKind = kind;
+        f.lastOrderAt = g_elapsed;
+    }
+    return true;
+}
 // 0.5.13-dev perf spread: retargetAll() keeps its signature and entry semantics (preamble: player lookup,
 // player-relation refresh, dirty combat style, vehicle-target list) but the per-fighter order loop is now
 // retargetStep(): a handle snapshot is taken once and kRetargetOrdersPerTick fighters are processed per tick
@@ -16662,6 +16751,7 @@ void retargetStep() {
         if (!(g_havePlayer && wantsPlayer(f.faction)) && launcherVehicleOrderPass(f, j.vehTargets)) continue;
         const KeroHandle target = chooseTarget(f, g_havePlayer);
         if (!handleValid(target)) {
+            f.exitMove = false;  // 0.5.13-dev indoor hunt exits: no target, no exit move
             // 0.5.13 precaution (it is not proven to be the cause of gang deaths during truces): a partner fighter on
             // foot with no target gets one walk-to-its-own-position order per truce, which drops any combat task
             // still aimed at another gang after the relations flipped. Never repeated each tick, and not for
@@ -16704,6 +16794,17 @@ void retargetStep() {
         f.orderedPlayer = sameHandle(target, g_player);  // 0.5.13: remember an order placed on the player
         // 0.5.13 ABI 1.15: was fighting the player and now has a normal target: clear the old task first.
         if (wasOnPlayer && !f.orderedPlayer && !f.inVehicle) clearFighterTasks(f, g_havePlayer);
+        // 0.5.13-dev indoor hunt exits: a partner gang fighter inside whose target is outside walks to the target's
+        // real position instead of getting a fight order (legacy behaviour when the host has no ped_indoors).
+        {
+            KeroVec3 tgtPos{};
+            if (targetPositionFor(target, tgtPos) && !sameHandle(target, g_player) &&
+                issueIndoorExit(f, target, tgtPos, "indoor exit")) {
+                f.orderedPlayer = false;
+                continue;
+            }
+            f.exitMove = false;
+        }
         if (f.unarmed) {
             // 0.5.12: positive "nothing in hand" and even the bat give failed (flag-only "not armed" reads never
             // set this). A weaponless ped is not driven by TASK_COMBAT_PED in this build, so walk it to its target
@@ -19810,12 +19911,26 @@ void backupOrderPass() {
         // 0.5.13: a confirmed launcher fighter is ordered by retargetAll's vehicle pass (wanted cops in vehicles are
         // in its vehicle list), a dry one running back to the anchor is not interrupted.
         if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop ||
-            f.launcherHash || ammoWalkingBack(f))
+            f.launcherHash || ammoWalkingBack(f) || f.pendingReissue)  // 0.5.13-dev truce v2: quiet after a clear
             continue;
         if (f.allyAssist || f.huntMode != 0 || !wantedAssistFaction(f.faction)) continue;  // 0.5.13 manhunt
         if (dist3(f.pos, playerAt) > radius) continue;
         const KeroHandle target = chooseWantedCopInRadius(f, playerAt, radius);
         if (!handleValid(target)) continue;
+        // 0.5.13-dev indoor hunt exits: inside partner fighter, wanted cop outside -> walk to the cop's real position
+        // (door/stairs path) instead of a fight task through the wall; fall through to the fight once both agree.
+        {
+            Fighter* tf = findFighterByHandle(target);
+            if (tf && tf->alive && issueIndoorExit(f, target, tf->pos, "backup exit")) {
+                f.orderedPlayer = false;
+                ++orders;
+                ++g_backupOrders;
+                lastIdx = idx;
+                if (f.buster && tf->inVehicle) ++g_backupBusterOrders;
+                continue;
+            }
+            f.exitMove = false;
+        }
         partnerSafePedFight(g_api->context, f.h, target, ORD_BACKUP);
         f.orderedPlayer = false;  // 0.5.13 wanted alliance: ordered at a wanted cop, not the player
         ++orders;
@@ -22213,6 +22328,7 @@ bool manhuntExcluded(const Fighter& f) {
 // or no longer on a hunting side. The per-ped idle budget (huntIdleActs) and the back-off (huntIdleCoolUntil) are
 // kept on purpose, so a brief exclusion cannot refill the budget and bypass the idle cap.
 void huntResetOrders(Fighter& f) {
+    f.exitMove = false;  // 0.5.13-dev indoor hunt exits
     f.huntMode = 0;
     f.huntClose = false;
     f.huntCloseUp = false;
@@ -22450,6 +22566,7 @@ void huntArrivalLogPass(bool warSrv, const HuntClaims& claims) {
     g_arrivalPendNearest = -1.f;
 }
 void huntOrderMove(Fighter& f, const KeroVec3& to, bool close, bool up = false) {
+    f.exitMove = false;  // 0.5.13-dev indoor hunt exits: a plain hunt move replaces any exit-move marker
     if (g_api->ped_go_to(g_api->context, f.h, to, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntMoves; }
     f.lastOrderKind = close ? "hunt close-in" : "hunt move";  // 0.5.13-dev truce ceasefire log only
     f.lastOrderAt = g_huntNow;
@@ -22489,6 +22606,7 @@ void huntSearch(Fighter& f, int idx, HuntSide side, const KeroVec3& pp) {
         goal.x = mid.x + std::cos(ang) * r;
         goal.y = mid.y + std::sin(ang) * r;
     }
+    f.exitMove = false;  // 0.5.13-dev indoor hunt exits: a search order replaces any exit-move marker
     if (g_api->ped_go_to(g_api->context, f.h, goal, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntSearches; }
     f.lastOrderKind = "hunt search";  // 0.5.13-dev truce ceasefire log only
     f.lastOrderAt = g_huntNow;
@@ -22748,6 +22866,7 @@ bool huntSwitchToNearPolice(Fighter& f, HuntClaims& claims, int perLimit, const 
     f.lastOrderAt = g_huntNow;
     huntIdleForgetTarget(f);
     f.huntTarget = best;
+    f.exitMove = false;  // 0.5.13-dev indoor hunt exits: a new target starts without an exit move
     f.huntMode = 1;
     f.huntClose = false;
     f.huntCloseUp = false;
@@ -22842,6 +22961,7 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
                 }
             }
             f.huntTarget = best;
+            f.exitMove = false;  // 0.5.13-dev indoor hunt exits: a new target starts without an exit move
             tpos = bpos;
             have = true;
             claims.add(best);
@@ -22867,6 +22987,24 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
     if (!have) { huntSearch(f, int(idx), side, pp); f.huntDist = -1.f; return; }
     const float d = dist3(f.pos, tpos);
     f.huntDist = d;
+    // 0.5.13-dev indoor hunt exits: an inside partner fighter whose hunt target is outside gets a go-to at the
+    // target's real position (door/stairs route) and never a fight task, stuck fallback or close-in standoff until
+    // the probe says he is out or the target is in. Refreshed like a hunt move, not every tick.
+    if (indoorExitNeeded(f, f.huntTarget)) {
+        const double since = g_huntNow - f.huntOrderAt;
+        const bool fresh = !f.exitMove || f.huntMode != 2 || f.huntClose;
+        if (fresh) { f.huntBestAt = g_huntNow; f.huntBestDist = d; f.huntLastPos = f.pos; f.huntTargetLast = tpos; f.huntStuck = 0; }
+        const bool need = fresh || since >= kHuntMoveRefreshS || (since >= kHuntMoveMinS && dist3(f.huntGoal, tpos) >= kHuntMoveMoved);
+        if (need) {
+            if (!f.exitMove) clearFighterTasks(f, g_havePlayer);
+            huntOrderMove(f, tpos, false);  // sets exitMove=false; the marker is restored right below
+            f.exitMove = true;
+            f.lastOrderKind = "hunt exit";
+            f.lastOrderAt = g_huntNow;
+        }
+        return;
+    }
+    if (f.exitMove) f.exitMove = false;
     bool near = (f.huntMode == 1) ? (d <= kHuntFightOut) : (d <= kHuntFightIn);  // hysteresis 35 / 55 m
     // arrival: same floor within 6 m of the goal; another floor (stairs route) on the goal's floor within 6 m flat
     if (f.huntMode == 2 && f.huntClose &&
@@ -23193,6 +23331,7 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
         // hand-over: the same target-change reset as manhuntOne's assignment block
         huntIdleForgetTarget(f);
         f.huntTarget = ah;
+        f.exitMove = false;  // 0.5.13-dev indoor hunt exits: same target-change reset as the assignment block
         f.huntClose = false;
         f.huntCloseUp = false;
         f.huntMode = 0;
@@ -23390,12 +23529,17 @@ void manhuntPass(double dt) {
 //    therefore circumstantial: "in combat, a rival gang fighter within kTruceFixRivalDist, nearest live police
 //    (truce/wanted cops, law plan fighters AND unadopted ambient law hunted via g_huntAmbient, their scan
 //    positions allowed kTruceAmbientPosSlack) farther than kTruceFixPoliceClear AND at least kTruceFixPoliceMargin
-//    farther than the rival, no animal near, not fighting the player". Mode 1 (a hunt fight order is out) is
-//    further protected (0.5.13-dev review 2): any live police within kHuntFightOut (55 m) on a plausible floor
-//    means he is probably shooting that officer and he is left alone, even with a rival beside him. The
-//    suspicion must hold on a second check kTruceSuspectConfirmS later. A hunter also has his own live hunt
-//    target checked: within kHuntFightOut on the same floor (or inside an idle-in-combat window, which owns the
-//    decision) he is plausibly still shooting at it and is left alone; the correction line logs its distance.
+//    farther than the rival, no animal near, not fighting the player".
+//    0.5.13-dev truce crossfire ceasefire v2: the ONLY shield is that two-distance rule (truce_ceasefire.h,
+//    trucefire::rivalFightSuspect: rival <= kTruceFixRivalDist, police > kTruceFixPoliceClear and police - rival >=
+//    kTruceFixPoliceMargin). The old blanket protection of every hunter (mode 1/2/3) with a same-floor officer
+//    within kHuntFightOut (55 m) and the old own-live-hunt-target shield (own target within 55 m on the same floor)
+//    are gone: both hid rival crossfire in dense cop fights (25+ fighters in combat, 0 corrections in a whole truce).
+//    A hunter inside an idle-in-combat window (f.huntIdle) is still left to huntIdleCheck; his own live hunt target
+//    distance is still computed for the log line only. The suspicion must hold on a second check
+//    kTruceSuspectConfirmS later. After a correction the cleared fighter is held quiet kTruceQuietS (2 s) before
+//    processPlayerReissues hands him out again (pendingReissueAt = now + kTruceQuietS), so he does not drop back
+//    into the same fight on the very next tick.
 //  * A fighter hit by a stray round (crossfire from a holdout, a neighbour, a cop or the player) can still shoot
 //    back: this code does not and cannot prevent accidental crossfire hits or the return fire they cause.
 // Shape:
@@ -23419,9 +23563,10 @@ void manhuntPass(double dt) {
 //    of waiting for kAirOrderRefreshS. With no enemy at all the stale task is left as is (no valid new target).
 //  * During the truce (truceFightPass): round-robin, kTruceCheckPerTick fighters evaluated per tick, using the
 //    cached IN_COMBAT flag (no ped_info); a suspected stale rival fight (confirmed on a second check about a
-//    second later) is cleared and re-issued the same way
+//    second later) is cleared and held quiet kTruceQuietS before it is re-issued the same way
 //    (hunters get a fresh hunt order from truceManhuntHand; the per-ped idle budget huntIdleActs is not
-//    refilled). Each fighter holds kTruceFixBudgetMax corrections and gains one more every kTruceFixRefillS, so
+//    refilled; backupOrderPass also skips a pendingReissue fighter). Each fighter holds kTruceFixBudgetMax
+//    corrections and gains one more every kTruceFixRefillS, so
 //    a long truce keeps correcting; corrections are kTruceFixCooldownS apart. Never for holdouts, aaRole,
 //    busy / resupplying / pendingReissue fighters, one whose last order named the player, one fighting the player
 //    (ped_targets_player when the host has it, else the player within kTruceFixPlayerNear is left alone), a
@@ -23440,6 +23585,8 @@ void manhuntPass(double dt) {
 // kTruceAmbientPosSlack margin) to `at`; nearestDz gets the height difference of that same officer.
 // 0.5.13-dev review 3 (a): also returns the nearest live officer ON A PLAUSIBLE FLOOR (sameFloor: |dz| <=
 // kTruceFixFloorDz from the fighter's own height), not the height of whichever officer is nearest overall.
+// 0.5.13-dev truce ceasefire v2: truceFightPass calls it with nullptr/nullptr and uses the 3D nearest police in
+// the two-distance rule (truce_ceasefire.h); the same-floor output is kept for other callers only.
 // Distances: fighter officers are exact; ambient (unadopted) officers use the g_huntAmbientPos stored at the
 // last completed truce scan minus kTruceAmbientPosSlack (12 m; positions can be about 2 s old). So "within
 // kHuntFightOut (55 m)" means: up to 55 m to an adopted/wanted/law fighter, or an ambient officer whose stored
@@ -23660,9 +23807,9 @@ void truceClearStep() {
     if (g_truceClearCursor >= g_truceClearCount) g_truceClearActive = false;
 }
 // In-truce detector: circumstantial stale-fight evidence (see the header comment above). Covers Manhunt hunters
-// too (0.5.13-dev review): a hunter is suspect only when his own live hunt target is not plausible as the one he
-// is fighting (invalid, farther than kHuntFightOut, or another floor) and no other police is within
-// kTruceFixPoliceClear; a hunter inside an idle-in-combat window (f.huntIdle) is left to huntIdleCheck.
+// too: every fighter (any hunt mode) is judged by the same two-distance rule only (trucefire::rivalFightSuspect,
+// nearest police 3D) - no 55 m police shield and no own-hunt-target shield; a hunter inside an idle-in-combat
+// window (f.huntIdle) is left to huntIdleCheck, and his own hunt target distance is logged only.
 void truceFightPass() {
     if (!g_api || g_fighters.empty()) return;
     const size_t total = g_fighters.size();
@@ -23695,35 +23842,27 @@ void truceFightPass() {
         if (f.truceFixBudget <= 0) { f.truceSuspectAt = -1.0; continue; }
         const float rival = truceNearestRivalDist(f);
         if (rival > kTruceFixRivalDist) { f.truceSuspectAt = -1.0; continue; }
-        float pdz = 1e9f, psame = 1e9f;
-        const float police = truceNearestPolice(f.pos, &pdz, &psame);
-        // 0.5.13-dev review 3: EVERY hunter with an order out (mode 1 fighting, mode 2 running to his target, mode 3
-        // searching) who has live police within kHuntFightOut (55 m, ambient slack already applied) on a plausible
-        // floor is probably fighting or meeting that officer (a rival beside him or not: both gangs shooting at the
-        // same police is normal, and a runner who meets police on his way is the officer's problem now): left
-        // alone. psame is the nearest same-floor officer, not the height of the nearest officer overall. Mode 0
-        // (no hunt order yet) has nothing to do with the police and stays under the two-distance rule alone.
-        if (trucearrivals::policeProtects(f.huntMode, psame)) { f.truceSuspectAt = -1.0; continue; }
-        // Otherwise the two-distance rule: the rival must be clearly closer than the nearest live police
-        // (kTruceFixPoliceMargin) and no police within kTruceFixPoliceClear. Mode 0 uses only this; a hunter with
-        // no police on his floor within 55 m does too.
-        if (police <= kTruceFixPoliceClear || police - rival < kTruceFixPoliceMargin) { f.truceSuspectAt = -1.0; continue; }
+        // 0.5.13-dev truce crossfire ceasefire v2: 3D nearest live police and the two-distance rule only
+        // (truce_ceasefire.h). No blanket 55 m police shield for hunters and no own-hunt-target shield: a rival
+        // clearly closer than the nearest officer is suspect whatever the fighter's hunt mode or own target is doing.
+        const float police = truceNearestPolice(f.pos, nullptr, nullptr);
+        if (!trucefire::rivalFightSuspect(rival, police, kTruceFixRivalDist, kTruceFixPoliceClear, kTruceFixPoliceMargin)) {
+            f.truceSuspectAt = -1.0;
+            continue;
+        }
         if (truceNearestAnimalDist(f.pos) <= kTruceFixAnimalClear) { f.truceSuspectAt = -1.0; continue; }  // never interrupt an animal fight
-        float own = -1.f;  // own live hunt target distance, -1 = none (log line)
+        float own = -1.f;  // own live hunt target distance, -1 = none (log line only in v2)
         if (f.huntMode != 0) {
-            // His own live hunt target close on the same floor (kHuntFightOut, 55 m) = he may be shooting at it:
-            // never interrupted (a hunter 25 m from a rival with his own target at 40 m stays). An idle-in-combat
-            // window already owns his case.
-            if (f.huntIdle) continue;
+            // An idle-in-combat window owns a hunter standing in combat without shooting (huntIdleCheck); clear any
+            // earlier suspicion so a later visit starts fresh.
+            if (f.huntIdle) { f.truceSuspectAt = -1.0; continue; }
+            // v2: the own live hunt target is no longer a shield (a hunter 25 m from a rival with his own target at
+            // 40 m used to be hidden while rivals shot each other); its distance is kept for the log line only.
             KeroVec3 tp{};
-            if (handleValid(f.huntTarget) && huntTargetPos(f, false, f.huntTarget, tp, false)) {
-                own = dist3(f.pos, tp);
-                if (own <= kHuntFightOut && std::fabs(tp.z - f.pos.z) <= kHuntIdleFloorDz) { f.truceSuspectAt = -1.0; continue; }
-            }
+            if (handleValid(f.huntTarget) && huntTargetPos(f, false, f.huntTarget, tp, false)) own = dist3(f.pos, tp);
         }
         // Suspicion must hold on a second check about a second apart: one IN_COMBAT sample across a single
-        // stray moment is not enough. A moving hunter in combat next to a rival stays suspect here (mode 2 has
-        // no effective-fight protection unless his target is within 55 m on the same floor).
+        // stray moment is not enough. A moving hunter in combat next to a rival stays suspect here too.
         // (A first check older than kTruceSuspectConfirmS + 5 s is stale - the fighter was skipped in between - and
         // is marked again instead of confirming.)
         if (f.truceSuspectAt < 0.0 || g_elapsed - f.truceSuspectAt > kTruceSuspectConfirmS + 5.0) { f.truceSuspectAt = g_elapsed; continue; }  // first check: look again later
@@ -23766,16 +23905,16 @@ void truceFightPass() {
         f.truceSuspectAt = -1.0;
         f.orderedPlayer = false;
         f.pendingReissue = true;
-        f.pendingReissueAt = g_elapsed;
+        f.pendingReissueAt = g_elapsed + kTruceQuietS;  // quiet pause before the re-order (see kTruceQuietS)
         f.pendingAirReissue = false;
         if (g_elapsed - g_truceFixLogAt >= kTruceFixLineS) {
             g_truceFixLogAt = g_elapsed;
             logf(KEROSENE_LOG_INFO,
                  "truce ceasefire: corrected faction %d fighter #%d (in combat, last order %s, hunt mode %d; nearest "
                  "rival %.0f m, nearest police %.0f m, own hunt target %.0f m (-1 = none); suspect held %.1f s; "
-                 "fix #%d, budget %d left): tasks cleared, re-order next tick",
+                 "fix #%d, budget %d left): tasks cleared, re-order after %.1f s quiet",
                  f.faction, f.recruitNo, f.lastOrderKind, f.huntMode, double(rival), double(police),
-                 own >= 0.f ? double(own) : -1.0, held, f.truceFixes, f.truceFixBudget);
+                 own >= 0.f ? double(own) : -1.0, held, f.truceFixes, f.truceFixBudget, kTruceQuietS);
         }
     }
 }
@@ -24433,6 +24572,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
             // 0.5.13-dev perf spread: one shared ped_info budget per UI tick, and the UI fiber's ped_info calls
             // are counted for the 10 s war summary (worker-fiber calls stay out via tlPedInfoCounting).
             pedInfoBudgetReset();
+            indoorExitProbeReset();  // 0.5.13-dev indoor hunt exits: fresh ped_indoors probe budget each tick
             tlPedInfoCounting = true;
             {
                 MsAcc a(&ms.pending);
