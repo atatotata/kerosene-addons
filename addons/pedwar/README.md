@@ -475,6 +475,8 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
 
 ## How it fights
 
+**Launchers indoors (0.5.13-dev, unverified in game).** On a World API 1.21 host, ground fighters who carry a launcher (anti-air gunners, vehicle busters and random tier-4 launcher carriers) put the launcher away indoors and use an ordinary gun instead, then get the launcher back with the rounds they had left once they are outdoors again. Two agreeing reads a few seconds apart and a minimum gap between switches keep doorways from causing constant switching, and an unknown read changes nothing. A launcher that is removed cannot be seen by the addon, so the switch relies on the host's `ped_indoors` read and weapon removal confirming it is gone; spawns and arms indoors withhold the launcher instead. With Finite Ammo off rounds are not tracked, and an older host keeps the previous behaviour.
+
 - All spawning happens on Kerosene's worker fiber through `post_job`; the tick never waits. Each job spawns at
   most 3 fighters and posts itself again for the rest, so no single job deploys a whole war.
 - Spawns use `spawn_ped_placed` with `AVOID_ROAD | AVOID_ROOF | USE_PLACEMENT`. Each faction owns one angular

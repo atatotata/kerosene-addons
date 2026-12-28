@@ -11,7 +11,7 @@
  * and services, functions one addon offers and others call (publish, call, publish_interface, get_interface).
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.20, minor 20) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
+/* This fork (ABI 1.21, minor 21) keeps all upstream 1.2 and 1.3 fields first, then appends the World API after
  * addon_info: everything from player_pos down (ABI 1.7 appends Body Shape and Remembered Takeover after
  * world_timers_reset; 1.8 appends body_shape_copy_* after takeover_resume_now; 1.9 appends world_ped_limit after
  * body_shape_copy_clear; 1.10 appends the model-catalog body copy calls body_shape_model_count,
@@ -23,7 +23,8 @@
  * ped_vehicle_combat after freecam_pos; 1.18 appends heat_area_get after ped_vehicle_combat; 1.19 appends
  * ped_remove_weapon_wait after heat_area_get; 1.20 adds no field or table entry: it is the indoor floor placement
  * behaviour behind KEROSENE_SPAWN_AVOID_ROOF and the new KEROSENE_SPAWN_NO_STREET_FALLBACK flag bit, which older
- * hosts ignore). Check KEROSENE_API_HAS(api, field)
+ * hosts ignore; 1.21 appends ped_indoors after ped_remove_weapon_wait, a read-only any-fiber indoor read for any
+ * ped). Check KEROSENE_API_HAS(api, field)
  * before using it; an upstream
  * 0.14.2-alpha host has the shorter official table (minor 3) and the check is false there. */
 #ifndef KEROSENE_ADDON_H
@@ -38,7 +39,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 20u
+#define KEROSENE_ADDON_ABI_MINOR 21u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -821,6 +822,29 @@ typedef struct KeroHeatAreaV1 {
     float player_distance;    /* 2D metres from the player to the centre; 0 when no area is known */
     uint32_t flags;           /* KEROSENE_HEAT_AREA_LOOKING / KEROSENE_HEAT_AREA_UNSUPPORTED */
 } KeroHeatAreaV1;
+
+/* ped_indoors state (fork ABI 1.21, minor 21). Three-valued: unknown changes nothing for a caller. */
+enum {
+    KEROSENE_INDOOR_UNKNOWN = 0,  /* no usable evidence (probes faulted, unavailable or disagreed without a roof read) */
+    KEROSENE_INDOOR_INSIDE = 1,
+    KEROSENE_INDOOR_OUTSIDE = 2
+};
+/* Which evidence the verdict used (bit flags). */
+enum {
+    KEROSENE_INDOOR_EV_NATIVES = 1,  /* interior id + valid interior, room key and interior scene natives (2 of 3) */
+    KEROSENE_INDOOR_EV_ROOF = 2,     /* ground probe from z=1000 found a surface more than 2.5 m above the ped (roof overhead) */
+    KEROSENE_INDOOR_EV_FAULT = 4     /* a probe faulted; the state is UNKNOWN */
+};
+/* Read-only indoor state of one ped (fork ABI 1.21, minor 21). Same trough as the player's indoor spawn check, but
+ * for THIS ped and WITHOUT the player-only validation: a non-player read never turns the interior natives off. */
+typedef struct KeroPedIndoorsV1 {
+    uint32_t size;        /* sizeof(KeroPedIndoorsV1); in: 0 or at least the struct size */
+    int32_t state;        /* KEROSENE_INDOOR_UNKNOWN / INSIDE / OUTSIDE */
+    uint32_t evidence;    /* KEROSENE_INDOOR_EV_* bits: which evidence decided the state */
+    int32_t interior_id;  /* diagnostic: GET_INTERIOR_FROM_ENTITY value read (0 = none) */
+    float roof_z;         /* diagnostic: ground z from the z=1000 roof probe (0 when the probe did not answer) */
+    uint32_t reserved;    /* 0 */
+} KeroPedIndoorsV1;
 
 typedef struct KeroseneApiV1 {
     uint32_t size;
@@ -1730,6 +1754,24 @@ typedef struct KeroseneApiV1 {
      * unusable or faulted, a call took nothing away, weapon_hash was still read on the ped when the bound ran out, or
      * the wait stopped because the addon stopped or the ped was no longer taskable/owned); KEROSENE_NOT_ACTIVE. */
     int32_t(KEROSENE_CALL* ped_remove_weapon_wait)(void* ctx, KeroHandle ped, uint32_t weapon_hash);
+    /* ped_indoors (fork ABI 1.21, minor 21): appended after ped_remove_weapon_wait. ANY FIBER; read-only; no writes,
+     * no tracking, no order: tells the addon whether one ped is indoors. Three-valued and honest: INSIDE, OUTSIDE or
+     * UNKNOWN. Evidence, in order: (1) the interior natives for THIS ped (GET_INTERIOR_FROM_ENTITY, IS_VALID_INTERIOR
+     * when id > 0, GET_ROOM_KEY_FROM_ENTITY, IS_INTERIOR_SCENE; guarded per call; 2 of 3 positive votes = natives
+     * say inside, otherwise natives say outside); (2) a roof-overhead test: the ground probe from z=1000 above the ped
+     * (guarded GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, the same wrapper the player check uses, no shape test): a
+     * surface more than 2.5 m above the ped = roof overhead. A native vote of inside = INSIDE; otherwise roof
+     * overhead = INSIDE (this also catches buildings reporting no interior id, but an awning, bridge, tunnel or tree
+     * canopy also counts as a roof: a false "inside", never a false "outdoors"); otherwise a native vote of outside
+     * = OUTSIDE; otherwise roof clear = OUTSIDE; otherwise UNKNOWN. Cost per call: at most 3 interior natives (the
+     * valid-interior call only when the id is above 0) plus 1 ground probe; no shape test, no ped_info. A fault in
+     * a non-player read is caught and reads as UNKNOWN (evidence KEROSENE_INDOOR_EV_FAULT), never outdoors,
+     * and never faults an interior native for the session; the player-only indoor validation state is untouched,
+     * so a non-player read cannot switch the interior natives off for the player or anyone else. UNSUPPORTED when
+     * none of those probes is usable. *out is zeroed (size filled) first. Returns KEROSENE_OK with a state (maybe
+     * UNKNOWN); KEROSENE_BAD_ARG (null out, or non-zero size smaller than the struct; nothing written);
+     * KEROSENE_BAD_HANDLE (not a ped, or gone); KEROSENE_NOT_ACTIVE; KEROSENE_UNSUPPORTED (no probe usable). */
+    int32_t(KEROSENE_CALL* ped_indoors)(void* ctx, KeroHandle ped, KeroPedIndoorsV1* out);
 } KeroseneApiV1;
 
 /* Flags for ped_ammo_set. */
