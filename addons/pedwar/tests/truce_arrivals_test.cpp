@@ -33,13 +33,13 @@ int main() {
         fight.effectiveFight = true;
         CHECK(donorClass(fight, 0, 3) == DC_NONE);
     }
-    // Stale arrival: only served when the live check passed and it is inside the leash; a failed check marks it
-    // stale until the next completed scan notes it again.
+    // Live check and leash: a failed check or a position beyond the leash only skips the arrival for the short
+    // retry delay (retryAt); the pull is counted only when the order really landed on the arrival.
     CHECK(arrivalUsable(true, true));
     CHECK(!arrivalUsable(true, false));   // outside the leash: never pulled to
     CHECK(!arrivalUsable(false, true));   // dead or gone
-    CHECK(arrivalWentStale(true, false)); // validated and failed -> mark stale
-    CHECK(!arrivalWentStale(true, true)); // still live: not stale
+    CHECK(arrivalWentStale(true, false)); // validated and failed -> skip for the retry delay
+    CHECK(!arrivalWentStale(true, true)); // still live: not skipped
     // The pull is counted only when the order really landed on the arrival.
     CHECK(arrivalOrderLanded(2, true));
     CHECK(arrivalOrderLanded(1, true));
@@ -124,6 +124,79 @@ int main() {
     CHECK(betterDonor({DC_MOVING, 3, 10.f}, {DC_MOVING, 3, 12.f}));
     CHECK(!betterDonor({DC_MOVING, 3, 12.f}, {DC_MOVING, 3, 10.f}));
     CHECK(!betterDonor({DC_EFFECTIVE_FIGHT, 9, 1.f}, {DC_IDLE_FIGHT, 2, 99.f}));
+
+    // Review 3: extras (have >= 1) come only from a free fighter or a genuinely nearby mover.
+    {
+        DonorView freev;  // no live target: class 0 donates as an extra
+        freev.mode = 3;
+        CHECK(donorClass(freev, 1, 3) == DC_FREE);
+        DonorView near;  // moving, target 90 m, arrival 30 m away: 60 m nearer -> nearby
+        near.mode = 2;
+        near.liveTarget = true;
+        near.src = 3;
+        near.dist = 30.f;
+        near.distToOwnTarget = 90.f;
+        CHECK(donorClass(near, 1, 3) == DC_MOVING);
+        CHECK(donorClass(near, 0, 3) == DC_MOVING);
+        near.distToOwnTarget = 42.f;  // only 12 m nearer: not worth turning around
+        CHECK(donorClass(near, 1, 3) == DC_NONE);
+        near.distToOwnTarget = 30.f + 15.f;  // exactly kExtraNearerMargin nearer: allowed
+        CHECK(moverNearArrival(near));
+        near.distToOwnTarget = 30.f + 14.9f;
+        CHECK(!moverNearArrival(near));
+        near.dist = 41.f;  // beyond kExtraMaxDist
+        near.distToOwnTarget = 200.f;
+        CHECK(!moverNearArrival(near));
+        CHECK(donorClass(near, 1, 3) == DC_NONE);
+        near.dist = 40.f;  // at the maximum distance
+        CHECK(moverNearArrival(near));
+    }
+    // Extras window: an arrival is served as an extra only while young and never topped up; after the window or
+    // once it reached its share it is an ordinary target.
+    {
+        CHECK(extrasOpen(false, 0.0));
+        CHECK(extrasOpen(false, kExtraWindowS));
+        CHECK(!extrasOpen(false, kExtraWindowS + 0.1));  // window expired: normal picking from now on
+        CHECK(!extrasOpen(true, 1.0));                   // topped up once: never an extra again
+        CHECK(serveKind(false, 0, 3, false, 1.0, 0.0) == SK_FIRST);
+        CHECK(serveKind(true, 1, 3, false, 1.0, 0.0) == SK_EXTRA);
+        CHECK(serveKind(true, 2, 3, false, 1.0, 0.0) == SK_EXTRA);
+        CHECK(serveKind(true, 1, 3, true, 1.0, 0.0) == SK_NONE);
+        CHECK(serveKind(true, 1, 3, false, kExtraWindowS + 1.0, 0.0) == SK_NONE);
+        CHECK(serveKind(true, 3, 3, false, 1.0, 0.0) == SK_NONE);  // at share
+        CHECK(serveKind(false, 3, 3, false, 1.0, 0.0) == SK_NONE);
+    }
+    // Zero-hunter re-serve with a growing delay.
+    {
+        CHECK(serveKind(true, 0, 3, false, 5.0, 0.0) == SK_RESERVE);   // waited long enough: serve again
+        CHECK(serveKind(true, 0, 3, false, 5.0, 3.0) == SK_NONE);      // still waiting
+        CHECK(serveKind(false, 0, 3, false, 5.0, 100.0) == SK_FIRST);  // never served: the delay does not apply
+        CHECK(zeroReserveDelayS(0) == kZeroReserveBaseS);
+        CHECK(zeroReserveDelayS(1) == 2.0 * kZeroReserveBaseS);
+        CHECK(zeroReserveDelayS(2) == 4.0 * kZeroReserveBaseS);
+        CHECK(zeroReserveDelayS(20) == kZeroReserveCapS);  // bounded: an unreachable officer cannot drain hunters
+    }
+    // Nearer-police switch with hysteresis: runner with own target at 90 m meets an officer at 30 m.
+    {
+        CHECK(nearerPoliceSwitch(90.f, 30.f, kSwitchHoldS));       // 60 m nearer -> switch
+        CHECK(!nearerPoliceSwitch(90.f, 30.f, kSwitchHoldS - 0.1)); // too soon after the last switch
+        CHECK(!nearerPoliceSwitch(90.f, 75.f, 100.0));             // only 15 m nearer (< 20): no switch
+        CHECK(nearerPoliceSwitch(90.f, 70.f, 100.0));              // exactly 20 m nearer: switch
+        CHECK(nearerPoliceSwitch(30.f, 5.f, 9.0));                 // rival at 5 m, officer at 30 m: switch
+        // Two officers at a similar distance: after switching to one at 30 m, the other at 28 m is only 2 m
+        // nearer and never pulls him off; an officer at 8 m (beside him) is 22 m nearer and does.
+        CHECK(!nearerPoliceSwitch(30.f, 28.f, 20.0));
+        CHECK(nearerPoliceSwitch(30.f, 8.f, 20.0));
+        CHECK(!nearerPoliceSwitch(30.f, 8.f, 4.0));  // and not within the 8 s hold
+    }
+    // Detector protection by a same-floor officer: any hunt mode is left alone, mode 0 is not.
+    {
+        CHECK(policeProtects(1, 40.f));
+        CHECK(policeProtects(2, 40.f));
+        CHECK(policeProtects(3, 55.f));
+        CHECK(!policeProtects(1, 55.1f));
+        CHECK(!policeProtects(0, 10.f));  // mode 0: nothing to do with police, two-distance rule only
+    }
     std::printf("truce_arrivals_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -777,11 +777,11 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 - **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
   avg dist D m, orders N, idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
-- **New arrivals (0.5.13-dev, unverified in game)**: with a police truce and Manhunt on, hunters are sent to a police arrival in the truce area when some can be spared, mostly taken from fighters who are only moving, so no officer is left alone. An arrival may still wait when nobody can be spared. Arrivals that died, left or were never assigned are counted in the war totals, and one rate-limited log line reports each batch.
+- **New arrivals (0.5.13-dev, unverified in game)**: with a police truce and Manhunt on, a police arrival in the truce area gets a first hunter quickly when one can be spared, and further hunters only from a free fighter or one the officer is much nearer than his own target. After a short while the arrival is treated like any other target, and a hunter who meets an officer nearer than his target fights that officer. War totals count first-hunter moves, extras and re-serves separately, and one rate-limited log line reports each batch.
 
 ## Truce ceasefire (0.5.13-dev, unverified in game)
 
-A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce it clears again only fighters who look like they are fighting a rival gang with no police near, and it refuses new orders to attack a rival gang. Accidental crossfire and the return fire it causes cannot be prevented; war totals log what was cleared, corrected and refused, with an estimated death split near police.
+A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce it clears again only fighters who look like they are fighting a rival gang, and leaves alone any hunting fighter with live police on his floor within about 55 m; it also refuses new orders to attack a rival gang. Accidental crossfire and the return fire it causes cannot be prevented; war totals log what was cleared, corrected and refused, with an estimated death split near police.
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
