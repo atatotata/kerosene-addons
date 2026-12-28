@@ -16709,13 +16709,20 @@ int indoorProbeState(const KeroHandle& h) {
     return st;
 }
 // Tri-state decision for a partner gang fighter only (never truce cops, wanted cops, law factions, allies, animals or
-// AA gunners). Target probed first: a target not OUTSIDE (inside or unknown) decides without reading the fighter
-// (review 1 H1). Unknown on either probe = kExitVerdictUnknown, never a silent NO.
+// AA gunners) whose target is LAW only (re-review 2 N1: truce cop, wanted cop, law-type faction, or an ambient law
+// handle from manhunt; never a rival gang fighter, holdout, animal, partner or the player), checked before any probe
+// or cache read so non-law targets cost no probes and keep the normal fight orders. Target probed first: a target
+// not OUTSIDE (inside or unknown) decides without reading the fighter (review 1 H1). Unknown on either probe =
+// kExitVerdictUnknown, never a silent NO.
 int indoorExitVerdict(const Fighter& f, const KeroHandle& target) {
     if (!hasIndoorProbe()) return kExitVerdictNo;
     if (!f.alive || f.despawned || f.inVehicle || f.allyAssist || f.animal || f.aaRole) return kExitVerdictNo;
     if (!isPartnerFaction(f.faction) || f.truceCop || f.wantedCop) return kExitVerdictNo;
     if (!handleValid(f.h) || !handleValid(target)) return kExitVerdictNo;
+    if (sameHandle(target, g_player) || isPartnerHandle(target)) return kExitVerdictNo;  // N1: never the player or partner
+    const Fighter* tf = findFighterByHandle(target);
+    const bool lawFighter = tf && (tf->truceCop || tf->wantedCop || isLawTypeFaction(tf->faction));
+    if (!indoorexit::targetAllowed(tf != nullptr, lawFighter)) return kExitVerdictNo;  // N1: law targets only
     const int ts = indoorProbeState(target);
     if (ts == indoorexit::kUnknown) return kExitVerdictUnknown;
     if (ts != indoorexit::kOutside) return kExitVerdictNo;
