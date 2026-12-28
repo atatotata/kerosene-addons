@@ -447,7 +447,7 @@ Addons > Ped War
                                      the area to trigger (default 4; takes effect next war)
     Truce holdouts                   0% | 10% | 25% | 40% of each gang keeps fighting during a truce (default
                                      25%; takes effect next war)
-    Manhunt                          fighters run at their enemies during a truce and in Ally assist (default off)
+    Manhunt                          fighters run at their enemies during a truce and in Ally assist; new police in the truce area are hunted too (default off)
     Truce area                       Warzone only | 100 m | 200 m | 300 m around the zone centre where police
                                      count for the truce and truce police are kept; never smaller than the
                                      war zone (default 200 m; takes effect next war; needs World API 1.13 for
@@ -777,6 +777,11 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 - **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
   avg dist D m, orders N, idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
+- **New arrivals (0.5.13-dev, unverified in game)**: while a police truce runs with Manhunt on, law candidates that newly enter the truce area (adopted or unadopted, on foot or in a vehicle) are hunted automatically by every eligible partner fighter that has no live target, within the truce area plus 50 m. Hunters already shooting at a live police target are not pulled off it; hunters whose target dies or leaves move on, and once every target has its share extra hunters join the nearest one instead of idling. Candidates that leave the area, die or are released drop out, and the war summary adds arrivals seen, hunters assigned, the average seconds from arrival to first hunt order and gang hunters left without a target (one rate-limited `manhunt: ... new law candidate(s)` line per arrival batch).
+
+## Truce ceasefire (0.5.13-dev, unverified in game)
+
+A truce start flips sides and relations but did not stop a fight already running. On truce start the addon now clears the combat tasks of on-foot partner fighters in steps (in-combat ones first, 4 per tick) and hands each to Manhunt or his normal new order at once; during the truce it re-clears fighters that look like they still fight a rival gang (in combat, a rival fighter within 30 m, no live police within 25 m, not a holdout, at most 3 times each, 3 s apart), and every fight order naming a rival gang main is refused at one common gate and counted by source. Holdouts, police, animals, allies, the story partner, seated, dropping, anti-air and launcher-role fighters are left to their own passes, and aircraft gunners re-order onto the police at their next seat read. Accidental crossfire hits and the return fire they cause cannot be prevented. War totals log cleared, corrected, refused by source and an estimated gang-death split by distance to live police (the addon cannot read who fired).
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 

@@ -595,6 +595,14 @@ int ammoMeleeTries = 0;
     uint32_t upgradeEquipHash = 0;
     double upgradeEquipDeadline = 0.0;
     bool truceGoTo = false;  // 0.5.13: one own-position ped_go_to already issued this truce (old-target precaution)
+    // 0.5.13-dev truce ceasefire (unverified in game): truceClearTry = host refusals of the truce-start task clear
+    // for this fighter this truce; truceFixAt = next allowed in-truce correction pass; truceFixes = in-truce
+    // corrections spent this truce; lastOrderKind/lastOrderAt = last order kind given (log only).
+    int truceClearTry = 0;
+    double truceFixAt = 0.0;
+    int truceFixes = 0;
+    const char* lastOrderKind = "none";
+    double lastOrderAt = -1e9;
     // 0.5.13 wanted alliance: orderedPlayer = the last fight order retargetAll gave this fighter was the player,
     // so a hold order is due once the player stops being a valid target; playerFixUntil = cooldown before the
     // hostile-to-player probe corrects this fighter again.
@@ -947,6 +955,57 @@ bool g_truceNoWideLogged = false;
 double g_truceWideReclaimUntil = 0.0; // 0.5.13 M3: wider reclaim line kept 15 s after a truce ends
 int g_truceStarts = 0, g_trucePoliceKilled = 0, g_trucePoliceReleased = 0;
 double g_truceSeconds = 0.0;
+// 0.5.13-dev truce ceasefire (unverified in game): a truce flips sides and the relation matrix, but a running
+// TASK_COMBAT_PED on a rival gang main is not cancelled by that flip, and ped_fight/ped_go_to never check sides
+// themselves. These limits and counters belong to truceCeasefireStep(), the one common order gate
+// truceBlocksOrder() and the estimated death split in recordDeath(). The addon cannot read WHO a ped is fighting
+// (ped_info only says IS_PED_IN_COMBAT(ped, 0); ped_targets_player only answers for the player), so every
+// in-truce judgement here is circumstantial and labelled as such in the log.
+enum OrderSource {
+    ORD_OTHER = 0, ORD_RETARGET, ORD_ISSUE, ORD_REISSUE, ORD_MANHUNT, ORD_PURSUIT, ORD_PUSH, ORD_BACKUP, ORD_RECRUIT,
+    ORD_ALLY, ORD_ANTIAIR, ORD_LAUNCHER, ORD_AIR, ORD_TRANSPORT, ORD_ANIMAL, ORD_CEASEFIRE, ORD_SOURCE_COUNT
+};
+const char* const kOrderSourceNames[ORD_SOURCE_COUNT] = {
+    "other",   "retarget", "issue",   "reissue", "manhunt",  "pursuit", "push",   "backup",
+    "recruit", "ally",     "antiair", "launcher", "air",     "transport", "animal", "ceasefire"};
+constexpr int kTruceClearPerTick = 4;         // fighters whose combat tasks are cleared per tick at truce start
+constexpr int kTruceClearMax = 128;           // clear queue size (handles; the world ped cap is far lower)
+constexpr int kTruceClearMaxTries = 3;        // host refusals (busy moment) before the in-truce detector takes over
+constexpr int kTruceCheckPerTick = 2;         // fighters examined per tick by the in-truce detector
+constexpr double kTruceFixCooldownS = 3.0;    // minimum seconds between in-truce corrections of one fighter
+constexpr int kTruceFixMax = 3;               // in-truce corrections per fighter per truce
+constexpr float kTruceFixRivalDist = 30.f;    // a rival partner fighter this close counts as "fighting a rival"
+constexpr float kTruceFixPoliceClear = 25.f;  // no live police this close = probably not fighting the police
+constexpr float kTruceFixAnimalClear = 25.f;  // no live animal this close (animals are never interrupted)
+constexpr float kTruceFixPlayerNear = 15.f;   // player this close (no probe available): leave the fighter alone
+constexpr float kTrucePoliceEstRange = 40.f;  // death-split estimate: live officer within this range = likely police fire
+constexpr double kTruceFixLineS = 1.0;        // at most one ceasefire correction line per second
+constexpr int kHuntArrivalMax = 64;           // arrival table size (same as kHuntAmbientMax)
+double g_truceFixLogAt = -1e9, g_truceRefusedLogAtD = -1e9;
+int g_truceCleared = 0, g_truceClearRefused = 0, g_truceClearFailed = 0;
+int g_truceCorrected = 0, g_truceCorrectRefused = 0, g_truceCorrectFailed = 0;
+int g_truceGangDeathsPolice = 0, g_truceGangDeathsOther = 0;
+int g_truceRefusedOrders = 0;
+int g_truceRefusedBySource[ORD_SOURCE_COUNT] = {0};
+KeroHandle g_truceClearList[kTruceClearMax];
+int g_truceClearCount = 0, g_truceClearCursor = 0;
+bool g_truceClearActive = false;
+unsigned g_truceClearEpoch = 0;
+size_t g_truceCheckCursor = 0;
+// 0.5.13-dev truce arrivals (new law candidates entering the truce area while a truce runs with Manhunt on):
+// arrivals seen in a scan or adopted mid-truce, timed from arrival to the first gang hunt order on them.
+struct HuntArrival {
+    KeroHandle h;
+    double at;
+    bool done;
+};
+HuntArrival g_huntArrival[kHuntArrivalMax];
+int g_huntArrivalCount = 0;
+int g_huntArrivalsSeen = 0, g_huntHuntersAssigned = 0, g_huntArriveFirstN = 0, g_huntNoTargetLast = 0;
+double g_huntArriveFirstSum = 0.0;
+int g_arrivalPendCount = 0, g_arrivalPendFoot = 0, g_arrivalPendVeh = 0;
+float g_arrivalPendNearest = -1.f;
+double g_arrivalPendAt = -1e9, g_arrivalLogAt = -1e9;
 // total active truce time this war
 bool g_truceRelFailLogged = false;   // non-OK side_relation result logged once per war
 // One 10 s rate limiter per repetitive truce message (ped_release fail, ped_adopt fail, world-ped cap, start
@@ -2137,7 +2196,7 @@ void allyOnShutdown();
 void manhuntPass(double dt);
 void manhuntClearAll(bool restoreOrders);
 constexpr float kAllyManhuntRadius = 150.f;
-constexpr int kHuntAmbientMax = 32;  // unadopted ambient law handles kept from the truce scan for hunting
+constexpr int kHuntAmbientMax = 64;  // unadopted ambient law handles kept from the truce scan for hunting (0.5.13-dev: was 32)
 extern int g_manhunt, g_huntAmbientCount, g_huntOrders, g_huntMoves, g_huntFights, g_huntSearches, g_huntStuckTotal;
 extern int g_huntIdlePeds, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches;  // 0.5.13 idle-in-combat
 extern int g_huntWarStarts, g_huntDeathsActive, g_huntAllyBase[9];
@@ -2146,6 +2205,16 @@ extern bool g_huntWarOn, g_huntAllyOn;
 extern KeroHandle g_huntAmbient[];
 extern KeroVec3 g_huntAmbientPos[], g_huntAllyCentre;
 void manhuntResetFighter(Fighter& f);
+// 0.5.13-dev truce ceasefire (defined after the manhunt module): truce-start clear job, in-truce detector, the
+// common order gate for rival gang mains and the Manhunt hand-off after a clear.
+bool truceBlocksOrder(const KeroHandle& ped, const KeroHandle& target, int src);
+void truceCeasefireBegin();
+void truceCeasefireEnd();
+void truceCeasefireStep();
+bool truceManhuntHand(Fighter& f);
+// 0.5.13-dev truce arrivals (defined with the manhunt module): record a new law candidate in the truce area and
+// log the arrival batch (rate-limited) after the hunters had a moment to be assigned.
+bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone);
 
 // ---- small helpers ------------------------------------------------------------------------------
 int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -2431,8 +2500,10 @@ bool partnerBlocked(const KeroHandle& h, const KeroPedInfoV1& info) {
     if (info.flags & KEROSENE_PEDFLAG_PLAYER) return false;
     return info.alive != 0 && isLeadModel(info.model);
 }
-// Every fight order goes through here: an order that would name the cached partner is refused and counted.
-int32_t partnerSafePedFight(void* ctx, const KeroHandle& ped, const KeroHandle& target) {
+// Every fight order goes through here: an order that would name the cached partner is refused and counted, and
+// (0.5.13-dev truce ceasefire, unverified in game) during a police truce an order that would name a rival partner's
+// main body is refused here too, at this one common point, and counted by source (truceBlocksOrder).
+int32_t partnerSafePedFight(void* ctx, const KeroHandle& ped, const KeroHandle& target, int src = ORD_OTHER) {
     if (!g_api) return KEROSENE_NOT_ACTIVE;
     if (isPartnerHandle(target)) {
         ++g_partnerBlockedOrders;
@@ -2443,6 +2514,7 @@ int32_t partnerSafePedFight(void* ctx, const KeroHandle& ped, const KeroHandle& 
         }
         return KEROSENE_BAD_ARG;
     }
+    if (truceBlocksOrder(ped, target, src)) return KEROSENE_BAD_ARG;
     (void)ctx;  // (the callers pass g_api->context, the same value)
     return g_api->ped_fight(g_api->context, ped, target);
 }
@@ -3732,6 +3804,8 @@ void launcherNoteRounds(Fighter& f, uint32_t hash, int32_t trackedRounds) {
 }
 // Last order given to a launcher-role fighter (AA aircraft order, vehicle order, foot fight, hold, pursuit).
 void launcherNoteOrder(Fighter& f, const char* kind, float dist) {
+    f.lastOrderKind = kind;  // 0.5.13-dev truce ceasefire: last order kind of every fighter (log only)
+    f.lastOrderAt = g_elapsed;
     if (!f.launcherHash) return;
     f.launcherOrder = kind;
     f.launcherOrderAt = g_elapsed;
@@ -4701,7 +4775,7 @@ void ammoEmptyPass() {
             // 0.5.13 review 1: a melee order on the player is remembered so retargetAll releases him (clear + new
             // order) when the player stops being a valid target; the melee state and weapon are untouched.
             f.orderedPlayer = handleValid(target) && sameHandle(target, g_player);
-            if (handleValid(target)) partnerSafePedFight(g_api->context, f.h, target);
+            if (handleValid(target)) partnerSafePedFight(g_api->context, f.h, target, ORD_RETARGET);  // 0.5.13-dev ammo-melee re-order
             continue;
         }
         // Retreat and resupply both walk back to the faction's anchor.
@@ -4811,7 +4885,7 @@ void clearFighterDropping(Fighter& f) {
     const KeroHandle target = chooseTarget(f, g_havePlayer);
     if (!handleValid(target)) return;
     f.orderedPlayer = sameHandle(target, g_player);
-    partnerSafePedFight(g_api->context, f.h, target);
+    partnerSafePedFight(g_api->context, f.h, target, ORD_OTHER);  // 0.5.13-dev: first order of a dropped fighter
 }
 void droppingExpiryPass() {
     for (Fighter& f : g_fighters) {
@@ -8957,7 +9031,7 @@ void airSpawnJob(void* user) {
 // 0.5.13 air combat: one place where a seated passenger's attack order is issued (ped_fight, TASK_COMBAT_PED at
 // the target ped). Seat firing is enabled separately through ped_vehicle_combat (ABI 1.17, airSetSeatCombat).
 bool airOrderPassenger(AircraftRun& a, int c, const KeroHandle& target) {
-    const int32_t rc = partnerSafePedFight(g_api->context, a.crew[c], target);
+    const int32_t rc = partnerSafePedFight(g_api->context, a.crew[c], target, ORD_AIR);
     if (rc == KEROSENE_OK) {
         ++a.attackOrders;
         ++g_airAttackOrders;
@@ -10856,7 +10930,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
         ++g_spawnedTotal;
         g_api->ped_go_to(g_api->context, f.h, where, 1.5f);
         const KeroHandle enemy = nearestEnemyPed(t.faction, f.holdout, info.pos);
-        if (handleValid(enemy)) partnerSafePedFight(g_api->context, f.h, enemy);
+        if (handleValid(enemy)) partnerSafePedFight(g_api->context, f.h, enemy, ORD_OTHER);  // transport crew unloaded
     }
     t.crewConverted = true;
     if (added > 0) ++g_trUnloaded[t.type];
@@ -13681,7 +13755,7 @@ void updateAntiAir() {
                          f->faction, unsigned(f->launcherHash));
             }
             launcherNoteOrder(*f, "aircraft", airDist);
-            if (partnerSafePedFight(g_api->context, f->h, pilot) == KEROSENE_OK) ++g_launcherAirOrders;
+            if (partnerSafePedFight(g_api->context, f->h, pilot, ORD_ANTIAIR) == KEROSENE_OK) ++g_launcherAirOrders;
         }
     }
     if (needRetask) retargetAll();  // 0.5.13 review M3 + follow-up: role change -> replace the ex-gunners' old orders now
@@ -13786,7 +13860,7 @@ bool launcherVehicleOrderPass(Fighter& f, const std::vector<VehicleTarget>& targ
     // at least kLauncherEmptyReadGapS apart, and the foot order resumes with his ordinary gun.
     if (!launcherInHandNow(f)) return false;  // no launcher in hand: normal foot order below
     launcherNoteOrder(f, "vehicle", dist);
-    if (partnerSafePedFight(g_api->context, f.h, vt) == KEROSENE_OK) {
+    if (partnerSafePedFight(g_api->context, f.h, vt, ORD_LAUNCHER) == KEROSENE_OK) {
         if (!f.launcherInHand) {
             f.launcherInHand = true;
             if (ammoWarnDue(AMMO_WARN_LAUNCHER))
@@ -13875,6 +13949,7 @@ struct TruceJob {
     float ambientDist[kTruceScanCap];
     KeroVec3 ambientPos[kTruceScanCap];
     KeroHandle ambient[kTruceScanCap];
+    bool ambientInVeh[kTruceScanCap];  // 0.5.13-dev: per-ambient vehicle flag for the arrival line
     int onFoot = 0, inVeh = 0;
     int copCount = 0, copCursor = 0;
     KeroHandle copList[kTruceScanCap];
@@ -14225,6 +14300,22 @@ void startWar() {
     g_trucePoliceKilled = 0;
     g_trucePoliceReleased = 0;
     g_truceSeconds = 0.0;
+    // 0.5.13-dev truce ceasefire counters (fresh per war) and the truce-arrival bookkeeping
+    g_truceCleared = g_truceClearRefused = g_truceClearFailed = 0;
+    g_truceCorrected = g_truceCorrectRefused = g_truceCorrectFailed = 0;
+    g_truceGangDeathsPolice = g_truceGangDeathsOther = 0;
+    g_truceRefusedOrders = 0;
+    for (int i = 0; i < ORD_SOURCE_COUNT; ++i) g_truceRefusedBySource[i] = 0;
+    g_truceClearActive = false;
+    g_truceClearCount = g_truceClearCursor = 0;
+    g_truceCheckCursor = 0;
+    g_truceFixLogAt = g_truceRefusedLogAtD = -1e9;
+    g_huntArrivalsSeen = g_huntHuntersAssigned = g_huntArriveFirstN = g_huntNoTargetLast = 0;
+    g_huntArriveFirstSum = 0.0;
+    g_huntArrivalCount = 0;
+    g_arrivalPendCount = g_arrivalPendFoot = g_arrivalPendVeh = 0;
+    g_arrivalPendNearest = -1.f;
+    g_arrivalPendAt = g_arrivalLogAt = -1e9;
     g_truceRelFailLogged = false;
     g_truceReleaseWarnAt = g_truceAdoptWarnAt = g_truceCapWarnAt = g_truceStartWarnAt = -1e9;
     g_truceScanWarnAt = -1e9;
@@ -14340,6 +14431,8 @@ void startWar() {
     g_huntWarStarts = g_huntDeathsActive = 0;
     g_huntWarTime = 0.0;
     g_huntAmbientCount = 0;
+    g_huntArrivalCount = 0;  // 0.5.13-dev: arrival table is per war
+    g_huntArriveFirstSum = 0.0;
     g_airAttackOrders = g_airAttackFailed = 0;  // 0.5.13 air combat counters
     g_seatGunUnknown = g_seatGunFallback = g_seatGunSkipped = 0;  // 0.5.13 seat guns: per war
     for (int i = 0; i < kSeatGunCandidateCount; ++i) g_seatGunHeld[i] = g_seatGunRefused[i] = 0;
@@ -15345,6 +15438,39 @@ void stopWar(const char* reason) {
              "fights %d, searches %d), stuck %d; idle-in-combat detected %d (other-floor %d), close-ins %d, switches %d",
              g_huntWarStarts, g_huntWarTime, g_huntDeathsActive, g_huntOrders, g_huntMoves, g_huntFights,
              g_huntSearches, g_huntStuckTotal, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches);
+    // 0.5.13-dev truce ceasefire war totals: old-task clear, in-truce corrections, refused orders by source and
+    // the ESTIMATED gang-death split (the addon cannot read who fired the fatal shot; "within range of live
+    // police" only makes police fire plausible).
+    logf(KEROSENE_LOG_INFO,
+         "truce ceasefire: cleared old combat tasks at truce start %d (%d host refusals, %d failed), in-truce "
+         "corrections %d (%d refused retries, %d failed)",
+         g_truceCleared, g_truceClearRefused, g_truceClearFailed, g_truceCorrected, g_truceCorrectRefused,
+         g_truceCorrectFailed);
+    {
+        char bySrc[320];
+        bySrc[0] = 0;
+        for (int i = 0; i < ORD_SOURCE_COUNT; ++i) {
+            if (!g_truceRefusedBySource[i]) continue;
+            char one[48];
+            snprintf(one, sizeof one, "%s%s %d", bySrc[0] ? ", " : "", kOrderSourceNames[i], g_truceRefusedBySource[i]);
+            strncat(bySrc, one, sizeof bySrc - strlen(bySrc) - 1);
+        }
+        logf(KEROSENE_LOG_INFO, "truce ceasefire: refused %d fight order(s) naming a rival gang main during a truce%s%s",
+             g_truceRefusedOrders, g_truceRefusedOrders ? "; by source: " : "", g_truceRefusedOrders ? bySrc : "");
+    }
+    logf(KEROSENE_LOG_INFO,
+         "truce deaths (estimate, not a kill log): %d gang fighter death(s) while a truce ran; %d within %.0f m of "
+         "live police (estimate: probably police fire), %d farther away (estimate: holdouts or crossfire); the "
+         "addon cannot read who fired",
+         g_truceGangDeathsPolice + g_truceGangDeathsOther, g_truceGangDeathsPolice, double(kTrucePoliceEstRange),
+         g_truceGangDeathsOther);
+    logf(KEROSENE_LOG_INFO,
+         "manhunt arrivals: arrivals seen %d, gang hunter assignments to a new target %d, average %.1f s from "
+         "arrival to first hunt order (%d arrival(s) timed), gang hunters left without a target at the last 10 s "
+         "sample %d",
+         g_huntArrivalsSeen, g_huntHuntersAssigned,
+         g_huntArriveFirstN ? g_huntArriveFirstSum / double(g_huntArriveFirstN) : -1.0, g_huntArriveFirstN,
+         g_huntNoTargetLast);
     logf(KEROSENE_LOG_INFO, "aircraft seat combat: %d passenger(s) with ped_vehicle_combat on at end, %d call(s) failed (firing from the seat unverified in game)",
          airSeatOn, airSeatFail);
     // 0.5.13 seat guns: held = the delayed in-hand read confirmed the candidate gun in the seat; refused = the
@@ -15737,7 +15863,7 @@ void retargetStep() {
             if (targetPositionFor(target, at) && dist3(f.pos, at) > 6.f) {
                 g_api->ped_go_to(g_api->context, f.h, at, 2.0f);
             } else {
-                partnerSafePedFight(g_api->context, f.h, target);
+                partnerSafePedFight(g_api->context, f.h, target, ORD_RETARGET);
             }
             ++j.noGunOrders;
             ++j.noGunUnarmed;
@@ -15751,7 +15877,7 @@ void retargetStep() {
             ++j.noGunMelee;
         }
         launcherNoteOrder(f, f.meleeFallback ? "bat fight" : "foot fight", -1.f);
-        partnerSafePedFight(g_api->context, f.h, target);
+        partnerSafePedFight(g_api->context, f.h, target, ORD_RETARGET);
     }
     if (j.cursor >= j.handles.size()) {
         if (!j.deferred.empty()) {
@@ -15845,7 +15971,7 @@ void animalPass() {
             if (!found) continue;
         }
         g_api->ped_go_to(g_api->context, f.h, at, 2.0f);
-        if (dist3(f.pos, at) <= 6.f) partnerSafePedFight(g_api->context, f.h, target);
+        if (dist3(f.pos, at) <= 6.f) partnerSafePedFight(g_api->context, f.h, target, ORD_ANIMAL);
     }
 }
 
@@ -15937,7 +16063,7 @@ int clearFighterTasks(Fighter& f, bool playerAlive) {
 const char* issueFighterOrder(Fighter& f) {
     const KeroHandle target = chooseTarget(f, g_havePlayer);
     if (handleValid(target)) {
-        partnerSafePedFight(g_api->context, f.h, target);
+        partnerSafePedFight(g_api->context, f.h, target, ORD_ISSUE);
         launcherNoteOrder(f, "foot fight", -1.f);
         f.orderedPlayer = sameHandle(target, g_player);
         return "normal target";
@@ -15946,6 +16072,9 @@ const char* issueFighterOrder(Fighter& f) {
     pedCurrentPos(f, here);
     g_api->ped_go_to(g_api->context, f.h, here, 1.0f);
     launcherNoteOrder(f, "hold", -1.f);
+    // 0.5.13-dev truce ceasefire: this is the one hold order of the truce for a main-body fighter (retargetStep
+    // checks truceGoTo), so the truce-start hand-off and the 3 s retarget pass do not stack two holds.
+    if (g_truceActive && g_warPoliceTruce && isPartnerFaction(f.faction) && !f.holdout) f.truceGoTo = true;
     f.orderedPlayer = false;
     ++g_hostileHold;
     return "hold order";
@@ -15975,7 +16104,7 @@ void processPlayerReissues() {
                         if (a.exists && a.index == wantIdx) { air = &a; break; }
                 }
                 const KeroHandle pilot = air ? aircraftPilot(*air) : KeroHandle{};
-                if (air && handleValid(pilot) && partnerSafePedFight(g_api->context, f.h, pilot) == KEROSENE_OK) {
+                if (air && handleValid(pilot) && partnerSafePedFight(g_api->context, f.h, pilot, ORD_REISSUE) == KEROSENE_OK) {
                     ++g_reissued;
                     launcherNoteOrder(f, "aircraft", dist3(f.pos, air->pos));
                     if (done++ < 4 && ammoWarnDue(AMMO_WARN_FIGHTS))
@@ -15992,6 +16121,12 @@ void processPlayerReissues() {
         }
         if (f.aaRole || ammoWalkingBack(f)) continue;
         if (!wantsPlayer(f.faction) && f.ammoMeleePending) continue;
+        // 0.5.13-dev truce ceasefire: a fighter whose tasks the truce job (or the in-truce detector) cleared goes
+        // straight into Manhunt when it is on; otherwise issueFighterOrder picks the police target or a hold.
+        if (truceManhuntHand(f)) {
+            ++g_reissued;
+            continue;
+        }
         const char* how = issueFighterOrder(f);
         ++g_reissued;
         if (done++ < 4 && ammoWarnDue(AMMO_WARN_FIGHTS))
@@ -16280,13 +16415,28 @@ void hostilePlayerPass() {
     (void)g_fighters;
 #endif
 }
-void recordDeath(int faction) {
+// at (optional, the dead fighter's last known position): 0.5.13-dev truce ceasefire death split. A gang death
+// during a truce is counted into "police within kTrucePoliceEstRange" or "farther away". This is an ESTIMATE:
+// the addon cannot read who fired the fatal shot; a nearby live truce/wanted cop or law plan fighter (or an
+// adopted truce cop) only makes police fire plausible.
+void recordDeath(int faction, const KeroVec3* at = nullptr) {
     ++g_deaths;
     if (faction >= 0 && faction < kSideCount) ++g_deathsByFaction[faction];
     if (g_firstDeathTime < 0.0) g_firstDeathTime = g_elapsed;
     g_lastDeathTime = g_elapsed;
     if (g_truceActive) g_truceLastDeathAt = g_elapsed;  // 0.5.13 C: diagnostic only (no behaviour change)
     if (g_huntWarOn) ++g_huntDeathsActive;
+    if (g_truceActive && at && isPartnerFaction(faction)) {
+        float best = 1e9f;
+        for (const Fighter& o : g_fighters) {
+            if (!o.alive || o.despawned || o.allyAssist) continue;
+            if (!(o.truceCop || o.wantedCop || o.faction == kPoliceFaction || isLawTypeFaction(o.faction))) continue;
+            const float d = dist3(o.pos, *at);
+            if (d < best) best = d;
+        }
+        if (best <= kTrucePoliceEstRange) ++g_truceGangDeathsPolice;
+        else ++g_truceGangDeathsOther;
+    }
 }
 
 // A death this close means these fighters were in the fight: reset their idle clock so pursuit does not
@@ -16358,7 +16508,7 @@ void pollFighter(Fighter& f) {
             f.hp = 0.f;
             f.deadSince = f.allyAssist ? g_allyNow : g_elapsed;
             f.despawned = true;  // Kerosene prunes the gone handle; no later despawn of a possibly reused handle
-            if (!f.allyAssist) recordDeath(f.faction);  // 0.5.13: ally assist deaths are not war deaths
+            if (!f.allyAssist) recordDeath(f.faction, &f.pos);  // 0.5.13: ally assist deaths are not war deaths
             markCombatActivityNear(f.pos);
             removeBlip(f);
             freeSpawnSlot(f);
@@ -16391,7 +16541,7 @@ void pollFighter(Fighter& f) {
             // not also as a release (0.5.2).
             releaseRecruit(f, "died", true);
         }
-        if (!f.allyAssist) recordDeath(f.faction);  // 0.5.13: ally assist deaths are not war deaths
+        if (!f.allyAssist) recordDeath(f.faction, &f.pos);  // 0.5.13: ally assist deaths are not war deaths
         markCombatActivityNear(f.pos);
         removeBlip(f);
         freeSpawnSlot(f);
@@ -16574,7 +16724,7 @@ void pushFaction(int faction) {
             point.z = f.pos.z + (target.z - f.pos.z) * 0.6f;
             g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
             const KeroHandle enemy = chooseTarget(f, false);
-            if (handleValid(enemy)) partnerSafePedFight(g_api->context, f.h, enemy);
+            if (handleValid(enemy)) partnerSafePedFight(g_api->context, f.h, enemy, ORD_PUSH);
         }
     }
 }
@@ -16826,7 +16976,7 @@ void pursuitPass(double dt) {
                 if (d <= engage) {
                     ++g_engagedCount;  // engaged fighters accrue no pursuit failures
                     if (orders < kPursuitBudget) {
-                        partnerSafePedFight(g_api->context, f.h, tPed);
+                        partnerSafePedFight(g_api->context, f.h, tPed, ORD_PURSUIT);
                         launcherNoteOrder(f, "pursuit fight", d);
                         ++orders;
                         ++g_pursuitOrders;
@@ -17592,6 +17742,9 @@ void truceAdoptStep(TruceJob& j, int& budget) {
         configureFighter(f);
         g_fighters.push_back(f);
         ++j.adopted;
+        // 0.5.13-dev truce arrivals: a cop adopted while a truce is already running is a new candidate too
+        // (adopted truce police never reach g_huntAmbient, so without this they would miss the arrival line).
+        if (j.activeAtStart && g_truceActive) huntNoteArrival(h, info.in_vehicle != 0, dist3(info.pos, g_zoneCentre));
     }
 }
 
@@ -17644,6 +17797,7 @@ void truceBeginAfterAdopt(int ambientCount, int adopted) {
     g_retargetTimer = 3.0;  // fresh fight orders on the next tick
     g_pursueTimer = 1.0;
     // and a pursuit pass right away
+    truceCeasefireBegin();  // 0.5.13-dev: step the clear of old combat tasks (rival gang fights) from this tick on
     logf(KEROSENE_LOG_INFO,
          "truce: %d ambient police in the area (need %d, truce area %.0f m, warzone %.0f m): %d gangs pause, %d holdouts keep fighting",
          ambientCount, g_warTruceNeed, double(truceAreaRadius()), double(g_radius), gangs, holdouts);
@@ -17676,6 +17830,7 @@ void endTruce(const char* why) {
     applyRelations();
     applyPlayerRelations();  // 0.5.13 review f: player relations stay current across truce changes
     resetPursuitState();
+    truceCeasefireEnd();  // 0.5.13-dev: stop the clear job and the detector, drop the ambient hunt names
     g_retargetTimer = 3.0;
     g_pursueTimer = 1.0;
     logf(KEROSENE_LOG_INFO,
@@ -17690,6 +17845,7 @@ void endTruce(const char* why) {
 void stopTruce(const char* why) {
     if (g_truceActive) g_truceSeconds += g_elapsed - g_truceStartAt;
     g_truceActive = false;
+    truceCeasefireEnd();  // 0.5.13-dev: war stop also cancels the clear job and the in-truce detector
     g_truceNoPoliceSec = 0.0;
     g_truceWideReclaimUntil = 0.0;  // 0.5.13 M3: war over, no grace line
     clearCrewHoldoutFlags();
@@ -17790,16 +17946,19 @@ void truceJobStep() {
                     const KeroHandle h = j.ambient[a];
                     const float d = j.ambientDist[a];
                     const KeroVec3 p = j.ambientPos[a];
+                    const bool veh = j.ambientInVeh[a];
                     int b = a - 1;
                     while (b >= 0 && j.ambientDist[b] > d) {
                         j.ambient[b + 1] = j.ambient[b];
                         j.ambientDist[b + 1] = j.ambientDist[b];
                         j.ambientPos[b + 1] = j.ambientPos[b];
+                        j.ambientInVeh[b + 1] = j.ambientInVeh[b];
                         --b;
                     }
                     j.ambient[b + 1] = h;
                     j.ambientDist[b + 1] = d;
                     j.ambientPos[b + 1] = p;
+                    j.ambientInVeh[b + 1] = veh;
                 }
                 // 0.5.13 truce area keep/release hysteresis: snapshot the owned truce cops for TR_CHECK. Handles,
                 // not indices: the Fighter is looked up again for every check (entries may be erased meanwhile).
@@ -17835,6 +17994,7 @@ void truceJobStep() {
                 j.ambient[j.ambientCount] = h;
                 j.ambientDist[j.ambientCount] = d;
                 j.ambientPos[j.ambientCount] = info.pos;
+                j.ambientInVeh[j.ambientCount] = info.in_vehicle != 0;
                 ++j.ambientCount;
             }
             continue;
@@ -17918,6 +18078,21 @@ void truceJobStep() {
             continue;
         }
         // TR_FINISH: complete scan reached. Ambient counters, hunt list, diagnostics, then the decisions.
+        // 0.5.13-dev truce arrivals: while a truce is already running, every law candidate that was not in the
+        // previous complete scan is an arrival (noted with its distance so the Manhunt arrival line and the
+        // arrival-to-first-hunt-order average can name it). Newly adopted mid-truce cops were already noted at
+        // adoption (truceAdoptStep). huntNoteArrival ignores handles it already holds.
+        if (j.activeAtStart) {
+            for (int i = 0; i < j.ambientCount; ++i) {
+                bool known = false;
+                for (int k = 0; k < g_huntAmbientCount; ++k)
+                    if (sameHandle(g_huntAmbient[k], j.ambient[i])) {
+                        known = true;
+                        break;
+                    }
+                if (!known) huntNoteArrival(j.ambient[i], j.ambientInVeh[i], j.ambientDist[i]);
+            }
+        }
         // 0.5.13 manhunt: keep the scan's unadopted ambient law handles (no extra scan) as hunt targets.
         g_huntAmbientCount = 0;
         for (int i = 0; i < j.ambientCount && g_huntAmbientCount < kHuntAmbientMax; ++i) {
@@ -18691,7 +18866,7 @@ void backupOrderPass() {
         if (dist3(f.pos, playerAt) > radius) continue;
         const KeroHandle target = chooseWantedCopInRadius(f, playerAt, radius);
         if (!handleValid(target)) continue;
-        partnerSafePedFight(g_api->context, f.h, target);
+        partnerSafePedFight(g_api->context, f.h, target, ORD_BACKUP);
         f.orderedPlayer = false;  // 0.5.13 wanted alliance: ordered at a wanted cop, not the player
         ++orders;
         ++g_backupOrders;
@@ -18961,7 +19136,7 @@ void recruitJobStep() {
             }
             g_api->ped_set_side(g_api->context, h, side);
             const KeroHandle target = nearestEnemyPed(faction, hold, info.pos);
-            if (handleValid(target)) partnerSafePedFight(g_api->context, h, target);
+            if (handleValid(target)) partnerSafePedFight(g_api->context, h, target, ORD_RECRUIT);
         }
 
         Fighter f{};
@@ -19242,6 +19417,7 @@ void tickWar(double dt) {
             const long long t0 = qpcNow();
             hostilePlayerPass();
             partnerFightPass();  // 0.5.13-dev partner safety: one budgeted fighter per tick
+        truceCeasefireStep();  // 0.5.13-dev truce ceasefire: stepped old-task clear after truce start + in-truce fix
             tms.hostile = qpcMs(t0, qpcNow());
         }
     }
@@ -20429,7 +20605,7 @@ void allyRetargetAll() {
         if (f.huntMode != 0) continue;  // 0.5.13 manhunt: ally hunters are ordered by manhuntPass
         const KeroHandle t = allyNearestTarget(f);
         if (handleValid(t)) {
-            partnerSafePedFight(g_api->context, f.h, t);
+            partnerSafePedFight(g_api->context, f.h, t, ORD_ALLY);
             ++engaged;
         }
     }
@@ -21150,8 +21326,63 @@ bool huntIsEnemyProc(const Fighter& o, const Fighter& f, bool ally) {
     if (ally) return false;  // allies only take g_allyTargets
     return areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout);
 }
+// 0.5.13-dev truce arrivals (unverified in game): called from the truce job (truceAdoptStep, TR_FINISH) when a
+// law candidate enters the truce area while a truce already runs, and from manhuntOne when a gang hunter is
+// assigned to a target. The bookkeeping globals are defined with the truce globals near the top.
+bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
+    if (!handleValid(h)) return false;
+    for (int i = 0; i < g_huntArrivalCount; ++i)
+        if (sameHandle(g_huntArrival[i].h, h)) return false;
+    if (g_huntArrivalCount < kHuntArrivalMax) {
+        g_huntArrival[g_huntArrivalCount].h = h;
+        g_huntArrival[g_huntArrivalCount].at = g_huntNow;
+        g_huntArrival[g_huntArrivalCount].done = false;
+        ++g_huntArrivalCount;
+    }
+    ++g_huntArrivalsSeen;
+    ++g_arrivalPendCount;
+    if (inVehicle) ++g_arrivalPendVeh;
+    else ++g_arrivalPendFoot;
+    if (distToZone >= 0.f && (g_arrivalPendNearest < 0.f || distToZone < g_arrivalPendNearest))
+        g_arrivalPendNearest = distToZone;
+    g_arrivalPendAt = g_huntNow;
+    return true;
+}
+// A gang hunter was assigned this handle: if it is an arrival, time the first hunt order on it.
+void huntArrivalAssigned(const KeroHandle& h, int side) {
+    if (side != HS_GANG || !handleValid(h)) return;
+    for (int i = 0; i < g_huntArrivalCount; ++i) {
+        if (!sameHandle(g_huntArrival[i].h, h)) continue;
+        if (!g_huntArrival[i].done) {
+            g_huntArrival[i].done = true;
+            ++g_huntArriveFirstN;
+            g_huntArriveFirstSum += std::max(0.0, g_huntNow - g_huntArrival[i].at);
+        }
+        return;
+    }
+}
+// One rate-limited line per arrival batch once the hunters had a moment (0.6 s) to be assigned, at most one
+// line per 2 s: how many new candidates, on foot or in vehicles, nearest distance to the zone, hunters on them.
+void huntArrivalLogPass(bool warSrv, const HuntClaims& claims) {
+    if (!warSrv || g_arrivalPendCount <= 0) return;
+    if (g_huntNow - g_arrivalPendAt < 0.6) return;
+    if (g_huntNow - g_arrivalLogAt < 2.0) return;
+    g_arrivalLogAt = g_huntNow;
+    int assigned = 0;
+    for (int i = 0; i < g_huntArrivalCount; ++i)
+        if (g_huntArrival[i].done) assigned += claims.get(g_huntArrival[i].h);
+    logf(KEROSENE_LOG_INFO,
+         "manhunt: %d new law candidate(s) in the truce area (%d on foot, %d in vehicles, nearest %.0f m from the "
+         "zone); %d hunter(s) assigned to arrivals so far",
+         g_arrivalPendCount, g_arrivalPendFoot, g_arrivalPendVeh,
+         g_arrivalPendNearest >= 0.f ? double(g_arrivalPendNearest) : -1.0, assigned);
+    g_arrivalPendCount = g_arrivalPendFoot = g_arrivalPendVeh = 0;
+    g_arrivalPendNearest = -1.f;
+}
 void huntOrderMove(Fighter& f, const KeroVec3& to, bool close, bool up = false) {
     if (g_api->ped_go_to(g_api->context, f.h, to, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntMoves; }
+    f.lastOrderKind = close ? "hunt close-in" : "hunt move";  // 0.5.13-dev truce ceasefire log only
+    f.lastOrderAt = g_huntNow;
     f.huntMode = 2;
     f.huntClose = close;
     f.huntCloseUp = close && up;
@@ -21189,6 +21420,8 @@ void huntSearch(Fighter& f, int idx, HuntSide side, const KeroVec3& pp) {
         goal.y = mid.y + std::sin(ang) * r;
     }
     if (g_api->ped_go_to(g_api->context, f.h, goal, 4.0f) == KEROSENE_OK) { ++g_huntOrders; ++g_huntSearches; }
+    f.lastOrderKind = "hunt search";  // 0.5.13-dev truce ceasefire log only
+    f.lastOrderAt = g_huntNow;
     f.huntMode = 3;
     f.huntClose = false;
     f.huntCloseUp = false;
@@ -21456,6 +21689,11 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
             tpos = bpos;
             have = true;
             claims.add(best);
+            // 0.5.13-dev truce arrivals: count gang hunter assignments and time the first hunt order on arrivals
+            if (side == HS_GANG) {
+                ++g_huntHuntersAssigned;
+                huntArrivalAssigned(best, side);
+            }
             const float d0 = dist3(f.pos, tpos);
             f.huntBestDist = d0;
             f.huntBestAt = g_huntNow;
@@ -21491,7 +21729,9 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
         if (f.huntMode == 2 && !f.huntClose && g_huntNow - f.huntBestAt >= kHuntStuckS) {
             ++g_huntStuckTotal;
             ++f.huntStuck;
-            partnerSafePedFight(g_api->context, f.h, f.huntTarget);  // fallback: fight from here
+            partnerSafePedFight(g_api->context, f.h, f.huntTarget, ORD_MANHUNT);  // fallback: fight from here
+            f.lastOrderKind = "hunt fight";  // 0.5.13-dev truce ceasefire log only
+            f.lastOrderAt = g_huntNow;
             ++g_huntOrders; ++g_huntFights;
             f.huntAvoid = f.huntTarget;
             f.huntAvoidUntil = g_huntNow + 16.0;
@@ -21549,7 +21789,9 @@ void manhuntOne(Fighter& f, size_t idx, HuntSide side, HuntClaims& claims, int p
         }
         return;
     }
-    if (partnerSafePedFight(g_api->context, f.h, f.huntTarget) == KEROSENE_OK) { ++g_huntOrders; ++g_huntFights; }
+    if (partnerSafePedFight(g_api->context, f.h, f.huntTarget, ORD_MANHUNT) == KEROSENE_OK) { ++g_huntOrders; ++g_huntFights; }
+    f.lastOrderKind = "hunt fight";  // 0.5.13-dev truce ceasefire log only
+    f.lastOrderAt = g_huntNow;
     f.huntMode = 1;
     f.huntClose = false;
     f.huntCloseUp = false;
@@ -21639,6 +21881,7 @@ void manhuntPass(double dt) {
             manhuntOne(f, idx, gang ? HS_GANG : HS_POLICE, claims, gang ? limGang : limPolice, KeroVec3{});
         }
     }
+    huntArrivalLogPass(warSrv, claims);  // 0.5.13-dev truce arrivals: one rate-limited line per arrival batch
     if (allySrv) {
         int done = 0;
         const size_t start = g_huntCursorAlly % total;
@@ -21677,12 +21920,318 @@ void manhuntPass(double dt) {
             if (handleValid(f.huntTarget) && tset.get(f.huntTarget) == 0) { tset.add(f.huntTarget); ++targets; }
         }
         g_huntIdlePeds = idleInCombat;
+        // 0.5.13-dev truce arrivals: eligible gang hunters with no hunt target right now (war totalling in stopWar)
+        int noTarget = 0;
+        for (const Fighter& f : g_fighters)
+            if (f.alive && !f.despawned && !f.allyAssist && gangSide(f) && !manhuntExcluded(f) &&
+                !(f.huntMode != 0 && handleValid(f.huntTarget)))
+                ++noTarget;
+        g_huntNoTargetLast = noTarget;
         logf(KEROSENE_LOG_INFO,
              "manhunt: moving %d, fighting %d, searching %d, stuck so far %d, hunters %d, targets %d, avg dist %.0f m, "
-             "orders %d, idle-in-combat %d flagged, detected %d (other-floor %d), close-ins %d, target switches %d",
+             "orders %d, idle-in-combat %d flagged, detected %d (other-floor %d), close-ins %d, target switches %d, "
+             "gang hunters without a target %d",
              moving, fighting, searching, g_huntStuckTotal, totalHunt, targets, nD ? double(sumD / float(nD)) : -1.0,
-             g_huntOrders, idleInCombat, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches);
+             g_huntOrders, idleInCombat, g_huntIdleDetects, g_huntIdleUp, g_huntIdleCloseIns, g_huntIdleSwitches,
+             noTarget);
     }
+}
+// ---- 0.5.13-dev truce ceasefire (unverified in game) ------------------------------------------------
+// Facts that shape this code (host ker-next ab6e85a, ABI 1.21):
+//  * Truce start only sets sides and the relation matrix. A ped already in TASK_COMBAT_PED against a rival keeps
+//    that task: the game does not cancel a running combat task because a relation flipped (inference from game
+//    behaviour; the host's ped_fight does no relation check). That is the leading cause of rival fighters still
+//    shooting each other while the addon already reports the truce as active with 0 holdouts.
+//  * ped_fight (host api_ped_fight -> TASK_COMBAT_PED) replaces the ped's combat target with the one named and
+//    checks no relations; ped_clear_tasks is CLEAR_PED_TASKS (not the immediate variant) and ped_forget_player is
+//    CLEAR_PED_TASKS_IMMEDIATELY + _REMOVE_TARGET(player); both refuse a ped sitting in a vehicle (BAD_ARG).
+//  * ped_info only reports IN_COMBAT (IS_PED_IN_COMBAT(ped, 0)); the host has NO call that says which ped a ped
+//    is fighting (ped_targets_player answers only for the player's own ped). Every in-truce judgement below is
+//    therefore circumstantial: "in combat, a rival gang fighter within kTruceFixRivalDist, no live police within
+//    kTruceFixPoliceClear, no animal near, not fighting the player".
+//  * A fighter hit by a stray round (crossfire from a holdout, a neighbour, a cop or the player) can still shoot
+//    back: this code does not and cannot prevent accidental crossfire hits or the return fire they cause.
+// Shape:
+//  * Truce start (truceCeasefireBegin): a stepped clear job (kTruceClearPerTick on-foot partner fighters per
+//    tick, in-combat / hunting ones first) clears tasks through the existing clearFighterTasks (ped_forget_player
+//    with its unsafe-moment REFUSED retry, ped_clear_tasks fallback) and hands the fighter to the existing
+//    next-tick re-issue path (pendingReissue -> processPlayerReissues): Manhunt's manhuntOne when Manhunt is on,
+//    otherwise issueFighterOrder (police target, or the one hold order of the truce at his own position).
+//    Excluded: holdouts, police / wanted cops / law plan fighters, animals, ally-assist, the story partner,
+//    seated fighters (inVehicle; cars' crews are re-targeted by retargetStep), dropping, anti-air gunners,
+//    unarmed / melee / launcher carriers (their own passes own them), fighters the host refuses for good
+//    (kTruceClearMaxTries) and fighters that die first.
+//  * Aircraft gunners: airEnemyDist / nearestEnemyPed use areEnemiesEx, so a rival-main target stops being valid
+//    the moment the truce starts and the passenger pass orders the nearest truce police at its next rotating
+//    ped_info read; truceCeasefireBegin resets the per-seat order timers so that read re-orders at once instead
+//    of waiting for kAirOrderRefreshS. With no enemy at all the stale task is left as is (no valid new target).
+//  * During the truce (truceFightPass): round-robin, kTruceCheckPerTick fighters evaluated per tick, using the
+//    cached IN_COMBAT flag (no ped_info); a suspected stale rival fight is cleared and re-issued the same way,
+//    at most kTruceFixMax times per fighter per truce and kTruceFixCooldownS apart. Never for holdouts, aaRole,
+//    launcher carriers, busy / resupplying / pendingReissue fighters, one whose last order named the player, one
+//    fighting the player (ped_targets_player when the host has it, else the player within kTruceFixPlayerNear is
+//    left alone), or with an animal within kTruceFixAnimalClear.
+//  * One common order gate (truceBlocksOrder, called from partnerSafePedFight like the story-partner check):
+//    during a truce a fight order naming a living rival partner main body is refused and counted by source;
+//    holdout-on-holdout fights stay allowed. It is the second line of defence for every order path.
+//  * Truce end (truceCeasefireEnd): job and detector stop, ambient hunt names are dropped; endTruce/stopTruce
+//    re-apply the normal relations and endTruce starts the usual 3 s retarget, so normal fighting resumes on the
+//    next retargetStep / pursuit pass.
+float truceNearestPoliceDist(const KeroVec3& at) {
+    float best = 1e9f;
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned || o.allyAssist) continue;
+        if (!(o.truceCop || o.wantedCop || o.faction == kPoliceFaction || isLawTypeFaction(o.faction))) continue;
+        const float d = dist3(at, o.pos);
+        if (d < best) best = d;
+    }
+    return best;
+}
+float truceNearestRivalDist(const Fighter& f) {
+    float best = 1e9f;
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned || o.allyAssist || sameHandle(o.h, f.h)) continue;
+        if (!isPartnerFaction(o.faction) || o.faction == f.faction) continue;
+        const float d = dist3(f.pos, o.pos);
+        if (d < best) best = d;
+    }
+    return best;
+}
+float truceNearestAnimalDist(const KeroVec3& at) {
+    float best = 1e9f;
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned) continue;
+        if (!(o.animal || o.faction == kAnimalFaction)) continue;
+        const float d = dist3(at, o.pos);
+        if (d < best) best = d;
+    }
+    return best;
+}
+// One common gate for every fight order: during a police truce an order from a partner fighter at a living rival
+// partner's MAIN BODY is refused (areEnemiesEx is false for that pair); holdout-on-holdout fights stay legal.
+bool truceBlocksOrder(const KeroHandle& ped, const KeroHandle& target, int src) {
+    if (!g_api || !g_truceActive || !g_warPoliceTruce) return false;
+    Fighter* t = findFighterByHandle(target);
+    if (!t || !t->alive || t->despawned) return false;
+    if (t->truceCop || t->wantedCop || !isPartnerFaction(t->faction)) return false;
+    Fighter* iss = findFighterByHandle(ped);
+    if (!iss) return false;  // not a tracked ground fighter (e.g. an aircraft crew seat: relations still hold)
+    if (iss->truceCop || iss->wantedCop || iss->allyAssist || !isPartnerFaction(iss->faction)) return false;
+    if (areEnemiesEx(iss->faction, iss->holdout, t->faction, t->holdout)) return false;
+    ++g_truceRefusedOrders;
+    if (src >= 0 && src < ORD_SOURCE_COUNT) ++g_truceRefusedBySource[src];
+    if (g_elapsed - g_truceRefusedLogAtD >= 10.0) {
+        g_truceRefusedLogAtD = g_elapsed;
+        logf(KEROSENE_LOG_INFO,
+             "truce: refused a fight order naming a rival gang main (source %s, faction %d -> %d; %d refused this war)",
+             (src >= 0 && src < ORD_SOURCE_COUNT) ? kOrderSourceNames[src] : "?", iss->faction, t->faction,
+             g_truceRefusedOrders);
+    }
+    return true;
+}
+void truceCeasefireBegin() {
+    g_truceClearActive = false;
+    g_truceClearCount = 0;
+    g_truceClearCursor = 0;
+    g_truceCheckCursor = 0;
+    g_truceClearEpoch = g_warEpoch;
+    g_huntArrivalCount = 0;  // arrival table: fresh per truce (war totals stay cumulative)
+    g_truceFixLogAt = -1e9;
+    if (!g_truceActive || !g_warPoliceTruce || !g_api) return;
+    int hot = 0;
+    for (int pass = 0; pass < 2 && g_truceClearCount < kTruceClearMax; ++pass) {
+        for (Fighter& f : g_fighters) {
+            if (!f.alive || f.despawned || f.animal || f.allyAssist || f.truceCop || f.wantedCop) continue;
+            if (!isPartnerFaction(f.faction) || f.holdout || f.inVehicle || f.dropping) continue;
+            if (!handleValid(f.h) || isPartnerHandle(f.h) || !f.configured) continue;
+            if (f.aaRole || f.launcherHash || f.unarmed || f.meleeFallback) continue;
+            const bool isHot = f.inCombat || f.huntMode != 0;
+            if ((pass == 0) != isHot) continue;
+            bool dup = false;
+            for (int i = 0; i < g_truceClearCount; ++i)
+                if (sameHandle(g_truceClearList[i], f.h)) {
+                    dup = true;
+                    break;
+                }
+            if (dup) continue;
+            g_truceClearList[g_truceClearCount++] = f.h;
+            f.truceClearTry = 0;
+            f.truceFixAt = 0.0;
+            f.truceFixes = 0;
+            if (isHot) ++hot;
+        }
+    }
+    g_truceClearActive = g_truceClearCount > 0;
+    // Aircraft gunners: the per-seat rotating ped_info read re-orders a seat whose target stopped being an enemy
+    // (areEnemiesEx now false for rival mains); resetting the timers gets that order out at the seat's next turn.
+    for (AircraftRun& a : g_aircraft) {
+        if (a.state != AIR_CIRCLE) continue;
+        for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
+            a.crewOrderAt[c] = 0.0;
+            a.crewLastOrderAt[c] = -1e9;
+        }
+    }
+    logf(KEROSENE_LOG_INFO,
+         "truce ceasefire: clearing old combat tasks of %d on-foot partner fighter(s) (%d in combat or hunting, "
+         "%d per tick), then a police target, a hold order or a Manhunt order; aircraft gunners re-order at "
+         "their next seat read",
+         g_truceClearCount, hot, kTruceClearPerTick);
+}
+void truceCeasefireEnd() {
+    g_truceClearActive = false;
+    g_truceClearCount = 0;
+    g_truceClearCursor = 0;
+    g_truceCheckCursor = 0;
+    g_huntAmbientCount = 0;  // ambient hunt names belong to the truce that just ended
+    g_arrivalPendCount = g_arrivalPendFoot = g_arrivalPendVeh = 0;
+    g_arrivalPendNearest = -1.f;
+    if (g_api && g_warActive)
+        for (Fighter& f : g_fighters) {
+            f.truceClearTry = 0;
+            f.truceFixAt = 0.0;
+            f.truceFixes = 0;
+        }
+}
+// Stepped clear after a truce start: kTruceClearPerTick fighters per tick from g_truceClearList. A host refusal
+// (ped_forget_player BAD_ARG: climbing, downed, ragdoll, ...) re-queues the handle up to kTruceClearMaxTries.
+void truceClearStep() {
+    if (!g_truceClearActive) return;
+    if (!g_truceActive || !g_warPoliceTruce || g_truceClearEpoch != unsigned(g_warEpoch)) {
+        g_truceClearActive = false;
+        return;
+    }
+    int budget = kTruceClearPerTick;
+    int examined = 0;
+    while (budget > 0 && g_truceClearCursor < g_truceClearCount && examined < kTruceClearMax) {
+        const KeroHandle h = g_truceClearList[g_truceClearCursor++];
+        ++examined;
+        Fighter* fp = findFighterByHandle(h);
+        if (!fp || !fp->alive || fp->despawned) continue;
+        Fighter& f = *fp;
+        if (f.holdout || f.inVehicle || f.dropping || f.animal || f.allyAssist || f.truceCop || f.wantedCop) continue;
+        if (!isPartnerFaction(f.faction) || !handleValid(f.h)) continue;
+        if (f.pendingReissue) continue;  // already handed to the next-tick re-order (also skips a double hand-off)
+        --budget;
+        const int rc = clearFighterTasks(f, g_havePlayer);
+        if (rc == CLEAR_RESULT_OK) {
+            ++g_truceCleared;
+            f.truceClearTry = 0;
+            f.truceFixAt = g_elapsed + kTruceFixCooldownS;
+            f.orderedPlayer = false;
+            f.pendingReissue = true;  // next tick: truceManhuntHand / issueFighterOrder (see processPlayerReissues)
+            f.pendingReissueAt = g_elapsed;
+            f.pendingAirReissue = false;
+        } else if (rc == CLEAR_RESULT_REFUSED) {
+            ++g_truceClearRefused;
+            if (++f.truceClearTry < kTruceClearMaxTries) {
+                if (g_truceClearCount < kTruceClearMax) g_truceClearList[g_truceClearCount++] = h;
+            } else {
+                if (g_elapsed - g_truceFixLogAt >= kTruceFixLineS) {
+                    g_truceFixLogAt = g_elapsed;
+                    logf(KEROSENE_LOG_INFO,
+                         "truce ceasefire: host refused the task clear of faction %d fighter #%d %d time(s) (busy "
+                         "moment); left to the in-truce detector",
+                         f.faction, f.recruitNo, f.truceClearTry);
+                }
+                f.truceFixAt = g_elapsed + kTruceFixCooldownS;
+            }
+        } else {
+            ++g_truceClearFailed;
+        }
+    }
+    if (g_truceClearCursor >= g_truceClearCount) g_truceClearActive = false;
+}
+// In-truce detector: circumstantial stale-fight evidence (see the header comment above).
+void truceFightPass() {
+    if (!g_api || g_fighters.empty()) return;
+    const size_t total = g_fighters.size();
+    int evaluated = 0, probes = 0;
+    bool havePlayerPos = false;
+    KeroVec3 playerPos{};
+    if (g_havePlayer) havePlayerPos = g_api->player_pos(g_api->context, &playerPos) == KEROSENE_OK;
+    for (size_t k = 0; k < total && evaluated < kTruceCheckPerTick; ++k) {
+        const size_t idx = (g_truceCheckCursor + k) % total;
+        g_truceCheckCursor = (idx + 1) % total;
+        Fighter& f = g_fighters[idx];
+        if (!f.alive || f.despawned || f.animal || f.allyAssist || f.truceCop || f.wantedCop) continue;
+        if (!isPartnerFaction(f.faction) || f.holdout || f.inVehicle || f.dropping) continue;
+        if (!handleValid(f.h) || isPartnerHandle(f.h) || !f.configured) continue;
+        if (f.aaRole || f.launcherHash || f.unarmed || f.meleeFallback || f.huntMode != 0) continue;
+        if (f.pendingReissue || f.truceFixes >= kTruceFixMax || g_elapsed < f.truceFixAt) continue;
+        if (f.orderedPlayer) continue;  // the last order named the player
+        if (!f.inCombat) continue;      // cached IN_COMBAT from pollStep (at most 0.5 s old for in-combat fighters)
+        if (ammoWalkingBack(f) || f.ammoEmptyAction != -1 || f.ammoMeleePending || f.ammoResupplyPending ||
+            f.ammoResupplyCounting || f.launcherEquipPending)
+            continue;
+        const float rival = truceNearestRivalDist(f);
+        if (rival > kTruceFixRivalDist) continue;
+        const float police = truceNearestPoliceDist(f.pos);
+        if (police <= kTruceFixPoliceClear) continue;  // police close by: probably fighting the truce police
+        if (truceNearestAnimalDist(f.pos) <= kTruceFixAnimalClear) continue;  // never interrupt an animal fight
+        if (hasPedTargetsPlayer()) {
+            if (probes >= 1) continue;  // one target probe per tick
+            ++probes;
+            int32_t out = 0;
+            if (g_api->ped_targets_player(g_api->context, f.h, &out) != KEROSENE_OK) continue;
+            if (out == 1) {
+                f.truceFixAt = g_elapsed + kTruceFixCooldownS;  // fighting the player: never interrupt
+                continue;
+            }
+        } else if (havePlayerPos && dist3(f.pos, playerPos) <= kTruceFixPlayerNear) {
+            continue;  // no probe on this host: leave anyone near the player alone
+        }
+        ++evaluated;
+        const int rc = clearFighterTasks(f, g_havePlayer);
+        if (rc == CLEAR_RESULT_REFUSED) {
+            ++g_truceCorrectRefused;
+            f.truceFixAt = g_elapsed + 1.0;
+            continue;
+        }
+        if (rc != CLEAR_RESULT_OK) {
+            ++g_truceCorrectFailed;
+            ++f.truceFixes;
+            f.truceFixAt = g_elapsed + kTruceFixCooldownS;
+            continue;
+        }
+        ++f.truceFixes;
+        ++g_truceCorrected;
+        f.truceFixAt = g_elapsed + kTruceFixCooldownS;
+        f.orderedPlayer = false;
+        f.pendingReissue = true;
+        f.pendingReissueAt = g_elapsed;
+        f.pendingAirReissue = false;
+        if (g_elapsed - g_truceFixLogAt >= kTruceFixLineS) {
+            g_truceFixLogAt = g_elapsed;
+            logf(KEROSENE_LOG_INFO,
+                 "truce ceasefire: corrected faction %d fighter #%d (in combat, last order %s; nearest rival %.0f m, "
+                 "nearest police %.0f m; fix %d/%d): tasks cleared, re-order next tick",
+                 f.faction, f.recruitNo, f.lastOrderKind, double(rival), double(police), f.truceFixes, kTruceFixMax);
+        }
+    }
+}
+// Called every tick from tickWar after partnerFightPass.
+void truceCeasefireStep() {
+    if (!g_api || !g_warActive) return;
+    if (!g_truceActive || !g_warPoliceTruce) {
+        g_truceClearActive = false;
+        return;
+    }
+    truceClearStep();
+    truceFightPass();
+}
+// Next-tick hand-off after a clear while Manhunt is on: the cleared fighter gets a Manhunt order at once (move /
+// fight / search over the truce police, ambient arrivals, wanted cops or holdouts) instead of the plain retarget
+// order. Called from processPlayerReissues only for fighters whose pendingReissue was set (truce job, detector,
+// player-handle refresh, player-hostile correction) during an active truce; returns false when Manhunt does not
+// apply so the caller falls back to issueFighterOrder.
+bool truceManhuntHand(Fighter& f) {
+    if (!g_manhunt || !g_truceActive || !g_warPoliceTruce || !g_api) return false;
+    if (manhuntExcluded(f)) return false;
+    huntResetOrders(f);  // drop stale hunt state from before the clear
+    f.huntNextAt = 0.0;  // act on this visit, not at the old pacing timer
+    HuntClaims claims;
+    manhuntOne(f, 0, HS_GANG, claims, kHuntPerTargetMin, KeroVec3{});
+    return f.huntMode != 0;  // assigned: moving, fighting or searching
 }
 void buildMenus() {
     void* ctx = g_api->context;
@@ -21994,8 +22543,9 @@ void buildMenus() {
                    "Share of each gang that keeps fighting during a truce. Takes effect next war.",
                    kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr);
         saveItem(g_api->add_toggle(ctx, g_policeMenu, "Manhunt",
-                                   "Truce gangs and truce police run at their enemies instead of waiting, and Ally assist "
-                                   "allies look for police up to 150 m away. Unverified in game.",
+                                   "Truce gangs and truce police run at their enemies instead of waiting, new police "
+                                   "entering the truce area are hunted too, and Ally assist allies look for police up "
+                                   "to 150 m away. Unverified in game.",
                                    g_manhunt, onManhunt, nullptr));
         syncedList(ctx, g_factionsMenu, g_policeMenu, "Truce area",
                    "Area around the zone where police count for the truce, never smaller than the war zone. A "
