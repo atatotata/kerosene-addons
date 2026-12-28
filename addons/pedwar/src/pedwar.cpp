@@ -1822,7 +1822,11 @@ constexpr double kAirFallBonusS = 4.0;         // limit extension granted per wa
 // from the 150-250 m spawn ring and for fast wide turns before a re-order, so zone radius + kAirCircleDriftPad
 // (150 m at the 50 m zone, 450 m at the 300 m zone) is never a normal orbit. A circling aircraft beyond that,
 // not closing in, and with no passenger gunner in range and fighting, for kAirCircleDriftS leaves through the
-// normal leave path and frees its slot (not counted lost); kAirCircleGunRange bounds "in range".
+// normal leave path and frees its slot (not counted lost); kAirCircleGunRange bounds "in range". Fighting holds
+// the timer only up to driftMax + kAirCircleGunRange horizontally (derive: a target the gunner is in range of is
+// at most kAirCircleGunRange from the aircraft, so inside that limit the fight can still be with the zone area,
+// possibly pulled out by one gun range; farther out it is stragglers or a zone that moved away, e.g. a player
+// teleport or a long Follow drive, and the normal timer runs: 500 m at the 50 m zone, 750 m at the 300 m zone).
 constexpr float kAirCircleCentrePad = kAirCircleRadius;
 constexpr float kAirCircleDriftPad = kAirCircleCentrePad + 2.f * kAirCircleRadius;
 constexpr float kAirCircleGunRange = 300.f;  // 3D aircraft-to-target range of a gunner still fighting (log: 173-255 m)
@@ -2005,7 +2009,6 @@ struct AirSpawnResult {
     KeroHandle veh{};
     KeroHandle crew[kAirCrewCap]{};
     int crewCount = 0;
-    int crewWanted = kAirCrewWanted;  // 0.5.13-dev Valkyrie second gunner: crew requested (reserve share to release)
     float spawnDist = 0.f;
     float altitude = 0.f;
     KeroVec3 spawnPos{};  // 0.5.13-dev air approach: real spawn point (ctx->at), not the anchor
@@ -2016,7 +2019,6 @@ struct AirSpawnCtx {
     unsigned epoch = 0;
     int faction = 0;
     int type = FT_GANG;
-    int crewWanted = kAirCrewWanted;  // 0.5.13-dev Valkyrie second gunner: reserve share kept by this job
     uint64_t model = 0;
     char modelName[32] = {};
     // 0.5.13-dev gear lane: previous gang model tried once if `model` fails to load or spawn (0 = no fallback).
@@ -8206,7 +8208,7 @@ void airSpawnJob(void* user) {
     const unsigned epoch = ctx->epoch;
     const auto finish = [ctx] {
         g_airJobs.fetch_sub(1);
-        g_airReserve.fetch_sub(ctx->crewWanted);  // 0.5.13-dev Valkyrie second gunner: exact reserve share for this job
+        g_airReserve.fetch_sub(kAirCrewWanted);
         delete ctx;
     };
     const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
@@ -8216,11 +8218,11 @@ void airSpawnJob(void* user) {
     }
     KeroHandle veh{};
     KeroHandle peds[kAirCrewCap]{};
-    int32_t made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, ctx->crewWanted,
+    int32_t made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, kAirCrewWanted,
                                         &veh, peds, kAirCrewCap);
     // 0.5.13-dev gear lane: a tier 4 gang armed helicopter that failed to load or spawn is remembered in the session
     // model-fail memo and the wave retries once with the previous gang model (maverick). finish() still releases the
-    // job and its crewWanted reserve exactly once on whichever path ends the job.
+    // job and kAirCrewWanted reserve exactly once on whichever path ends the job.
     if ((made < 0 || !handleValid(veh)) && ctx->fallbackModel != 0 && ctx->fallbackModel != ctx->model &&
         crewModelFailureRetryable(made, &veh)) {
         if (stale()) {
@@ -8241,7 +8243,7 @@ void airSpawnJob(void* user) {
         ctx->fallbackName[0] = '\0';
         veh = KeroHandle{};
         for (int i = 0; i < kAirCrewCap; ++i) peds[i] = KeroHandle{};
-        made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, ctx->crewWanted, &veh,
+        made = spawnGenderedAirCrew(ctx->faction, ctx->type, ctx->model, ctx->at, ctx->heading, kAirCrewWanted, &veh,
                                     peds, kAirCrewCap);
     }
     if (made < 0 || !handleValid(veh)) {
@@ -8257,7 +8259,6 @@ void airSpawnJob(void* user) {
     r.veh = veh;
     for (int i = 0; i < kAirCrewCap; ++i) r.crew[i] = peds[i];
     r.crewCount = made > kAirCrewCap ? kAirCrewCap : int(made);
-    r.crewWanted = ctx->crewWanted;
     r.spawnDist = ctx->spawnDist;
     r.altitude = ctx->at.z;
     r.spawnPos = ctx->at;
@@ -8304,7 +8305,8 @@ float horizDist(const KeroVec3& p, const KeroVec3& q) {
 // 0.5.13-dev air stay: true when a living passenger gunner is in combat (IN_COMBAT from the latest passenger
 // read) with his current target within kAirCircleGunRange (3D) of the aircraft. The AIR_CIRCLE drift hold uses
 // this so a helicopter whose gunners are in range and fighting is not removed as drifted; a lost aircraft has no
-// such target and still leaves at the drift bound.
+// such target and still leaves at the drift bound. The caller also bounds it horizontally: beyond driftMax +
+// kAirCircleGunRange from the zone centre fighting does not hold the timer (see the drift rule).
 bool airGunnersFighting(const AircraftRun& a) {
     for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
         if (!a.crewAliveOk[c] || !a.crewAlive[c] || !a.crewInCombat[c]) continue;
@@ -8627,7 +8629,7 @@ int cleanupAircraft(int* blipsOut) {
     }
     for (AirSpawnResult& r : queued) {
         g_airJobs.fetch_sub(1);
-        g_airReserve.fetch_sub(r.crewWanted);  // 0.5.13-dev Valkyrie second gunner: the crew this job reserved
+        g_airReserve.fetch_sub(kAirCrewWanted);
         if (handleValid(r.veh)) {
             g_api->despawn(g_api->context, r.veh);
             ++n;
@@ -9065,7 +9067,7 @@ void drainAircraft() {
     const unsigned epoch = g_warEpoch.load();
     for (AirSpawnResult& r : spawned) {
         g_airJobs.fetch_sub(1);
-        g_airReserve.fetch_sub(r.crewWanted);  // 0.5.13-dev Valkyrie second gunner: the crew this job reserved
+        g_airReserve.fetch_sub(kAirCrewWanted);
         if (!g_warActive || g_cancelSpawn || r.epoch != epoch) {
             if (handleValid(r.veh)) g_api->despawn(g_api->context, r.veh);
             for (int i = 0; i < kAirCrewCap; ++i)
@@ -9114,6 +9116,8 @@ void drainAircraft() {
         {
             // 0.5.13-dev repair: evidence of how many spawned crew are really in the aircraft (one ped_info per
             // crew member, once per drained aircraft; an unseated passenger starts at the spawn altitude).
+            // "seated" is the vehicle only (in_vehicle and the same aircraft), never a seat index, so a passenger
+            // the host seated in a higher seat index (host air crew seat retry) still counts as seated.
             int seated = 0;
             for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
                 if (!handleValid(a.crew[i])) continue;
@@ -9527,11 +9531,15 @@ void updateAircraft(double dt) {
             // zone) leaves through the normal leave path, so its slot frees; not counted as lost, no flapping
             // (the timer resets inside the bound and AIR_FLY / AIR_LAND never accumulate it). Height is never
             // counted here (the old 3D distance made an aircraft orbiting overhead at 200 m "drift" 200 m), and the
-            // timer is held at zero while a passenger gunner is in combat with a target in kAirCircleGunRange: a
-            // helicopter still shooting is not lost, and a really lost one has no such target and still leaves.
+            // timer is held at zero while a passenger gunner is in combat with a target in kAirCircleGunRange and
+            // the aircraft is no farther than driftMax + kAirCircleGunRange horizontally: a helicopter still
+            // shooting near the zone is not lost, a really lost one has no such target and still leaves, and a
+            // helicopter dragged kilometres away (teleport, long Follow drive) still fighting stragglers leaves too
+            // (the fight hold has that absolute horizontal limit, so it can never hold a slot far from the zone).
             if (a.state == AIR_CIRCLE) {
                 const float dz = horizDist(a.pos, g_zoneCentre);
                 const float driftMax = float(g_radius) + kAirCircleDriftPad;
+                const float fightHoldMax = driftMax + kAirCircleGunRange;
                 if (!a.posOk || dz <= driftMax) {
                     a.circleDriftTimer = 0.0;
                     a.circleDriftBest = 1e9f;
@@ -9539,8 +9547,9 @@ void updateAircraft(double dt) {
                     // Still flying in (or coming back): every restart needs 5 m of new progress, so this is bounded.
                     a.circleDriftTimer = 0.0;
                     a.circleDriftBest = dz;
-                } else if (airGunnersFighting(a)) {
-                    // 0.5.13-dev air stay: gunners in range and fighting: not lost, the drift timer does not grow.
+                } else if (dz <= fightHoldMax && airGunnersFighting(a)) {
+                    // 0.5.13-dev air stay: gunners in range and fighting, and still inside the fight-hold limit:
+                    // not lost, the drift timer does not grow. Beyond fightHoldMax the fight does not protect it.
                     a.circleDriftTimer = 0.0;
                 } else {
                     a.circleDriftTimer += dt;
@@ -9612,6 +9621,8 @@ void updateAircraft(double dt) {
                 const int32_t infoRc = hostPedInfo(a.crew[c], &api);
                 const bool readOk = infoRc == KEROSENE_OK;
                 const bool alive = readOk && api.alive != 0;
+                // Vehicle only, not a seat index (confirmed 0.5.13-dev): a passenger the host moved to a higher
+                // seat index reads seated here. The "seat %d" in these lines is the crew slot c, not the game seat.
                 const bool seated = alive && api.in_vehicle && sameHandle(api.vehicle, a.veh);
                 if (alive && !seated && c >= 1) {
                     if (a.seatAuditOutAt[c] > 0.0) {
@@ -11701,17 +11712,6 @@ void updateCarWaves(double dt) {
 
 // 0.4.1: aircraft run on their own timer (the car-wave interval, offset by half an interval), their own slot vs
 // Max aircraft, and the ped budget. They no longer piggyback on a car wave, so a car skip cannot starve them.
-// 0.5.13-dev Valkyrie second gunner: crew the host can actually seat for an aircraft model. The host's seatCrew
-// (ker-perf src\addons.cpp) creates `crew` peds and puts crew i in seat -1 (pilot), 0, 1, ... through
-// putInVehicleGuarded, ignoring whether the seat took. In the log every valkyrie logs "2 of 3 crew seated" and
-// the seat audit removes the seat 2 passenger (host seat index 1: 14 of 14 spawns), while every maverick logs
-// "3 of 3". The addon API has no call to pick or retry a seat, so rather than ask for a crew member who cannot
-// sit, a valkyrie asks for the pilot + one gunner it does seat (host seats -1 and 0).
-int airCrewForModel(const char* name) {
-    if (name && std::strcmp(name, "valkyrie") == 0) return 2;
-    return kAirCrewWanted;
-}
-
 void updateAirWaves(double dt) {
     if (!g_escAircraft || !g_escalation || !hasAircraft()) return;
     // 0.5.13 M1: the whole air-wave timer is gated on the war's Max tier snapshot. Below 3 the ramp can never
@@ -11741,6 +11741,20 @@ void updateAirWaves(double dt) {
              airActive, airLeaving, maxAir + kAirLeavingCap, maxAir);
         return;
     }
+    const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+    const int room = spawnRoom(cap);  // 0.5.13 review M1: shared formula
+    if (room < kAirCrewWanted) {
+        char usage[320];
+        slotUsageText(usage, sizeof usage);
+        logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
+        return;
+    }
+    int totalVeh = totalWorldVehicles();
+    if (totalVeh >= kVehicleHardCap && !retireOldestCover("vehicle limit 12/12")) {
+        logf(KEROSENE_LOG_INFO, "air wave skipped: vehicle limit (%d/%d)", totalVeh, kVehicleHardCap);
+        return;
+    }
+
     // The aircraft reinforces the faction with the fewest fighters alive, like the car waves do.
     int faction = 0;
     int fewest = factionAlive(0);
@@ -11777,31 +11791,10 @@ void updateAirWaves(double dt) {
     }
     if (!name) name = kGangAirModels[0];
 
-    // 0.5.13-dev Valkyrie second gunner: the model's seatable crew decides the ped-budget room check, the reserve
-    // and the crew passed to spawn_air_crew (all three use this one number; reserves and counts stay exact). The
-    // host seats crew i in seat -1 (pilot), 0, 1, ... and ignores the result; the valkyrie's seat index 1 never
-    // seats (ker-perf seatCrew / putInVehicleGuarded), so a valkyrie takes only the crew that fits: pilot + seat 0.
-    // The maverick and the police helicopter keep kAirCrewWanted. Land & rappel stays on the maverick.
-    const int crewWanted = airCrewForModel(name);
-    const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
-    const int room = spawnRoom(cap);  // 0.5.13 review M1: shared formula
-    if (room < crewWanted) {
-        char usage[320];
-        slotUsageText(usage, sizeof usage);
-        logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
-        return;
-    }
-    int totalVeh = totalWorldVehicles();
-    if (totalVeh >= kVehicleHardCap && !retireOldestCover("vehicle limit 12/12")) {
-        logf(KEROSENE_LOG_INFO, "air wave skipped: vehicle limit (%d/%d)", totalVeh, kVehicleHardCap);
-        return;
-    }
-
     AirSpawnCtx* ctx = new AirSpawnCtx;
     ctx->epoch = g_warEpoch.load();
     ctx->faction = faction;
     ctx->type = airType;
-    ctx->crewWanted = crewWanted;
     ctx->model = modelKey(name);
     std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
     if (fallback && std::strcmp(fallback, name) != 0) {
@@ -11817,16 +11810,11 @@ void updateAirWaves(double dt) {
     ctx->spawnDist = dist;
     ++g_airWavesSent;
     logf(KEROSENE_LOG_INFO, "air wave %d: %s for faction %d, tier %d", g_airWavesSent, name, faction, tier);
-    if (crewWanted != kAirCrewWanted)
-        logf(KEROSENE_LOG_INFO,
-             "air wave %d: %s requests %d crew of %d (host seat index 1 does not seat on this model; keeping the crew "
-             "that fits)",
-             g_airWavesSent, name, crewWanted, kAirCrewWanted);
     g_airJobs.fetch_add(1);
-    g_airReserve.fetch_add(crewWanted);
+    g_airReserve.fetch_add(kAirCrewWanted);
     if (g_api->post_job(g_api->context, "Ped War: air wave", airSpawnJob, ctx) != KEROSENE_OK) {
         g_airJobs.fetch_sub(1);
-        g_airReserve.fetch_sub(crewWanted);
+        g_airReserve.fetch_sub(kAirCrewWanted);
         delete ctx;
         logLine(KEROSENE_LOG_WARNING, "air job not queued.");
     }
