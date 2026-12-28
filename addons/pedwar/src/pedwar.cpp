@@ -17525,7 +17525,16 @@ void updateWaves(double dt) {
     }
     const int natural = spawnbackoff::pickWaveNatural(g_planCount, aliveNow, cooling);
     const int faction = spawnbackoff::pickWaveFaction(g_planCount, aliveNow, cooling, blockedNow);
-    if (faction < 0) return;
+    if (faction < 0) {
+        // Every side is cooling down or cannot spawn right now: no wave this interval (rate-limited line).
+        if (anyBlocked && (!g_wavePauseLogged || now - g_wavePauseLogAt >= 30.0)) {
+            g_wavePauseLogged = true;
+            g_wavePauseLogAt = now;
+            logLine(KEROSENE_LOG_INFO,
+                    "wave skipped: every faction is cooling down or its spawn models are paused or excluded");
+        }
+        return;
+    }
     if (faction != natural) {
         ++g_wavesToOtherSide;
         if (!g_wavePauseLogged || now - g_wavePauseLogAt >= 30.0) {
