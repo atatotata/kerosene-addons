@@ -13,8 +13,8 @@ Each addon is its own `.asi` built from the [Kerosene addon API](https://github.
 
   | Addon | Folder | Branch in `main` | Version |
   | --- | --- | --- | --- |
-  | Ped War | `addons/pedwar` | `perf/spread-checks` | 0.5.13-dev |
-  | Bodyguards+ | `addons/bodyguards-plus` | `bodyguards-plus/fix/engage-0121` | 0.1.21 |
+  | Ped War | `addons/pedwar` | `feat/wanted-5star-surge` | 0.5.13-dev |
+  | Bodyguards+ | `addons/bodyguards-plus` | `bodyguards-plus/fix/indoor-pursue-0122` | 0.1.25 |
   | Map ESP | `addons/mapesp` | `mapesp/feat/container-collect-020` | 0.2.0 |
   | Loot ESP | `addons/lootesp` | `update/kerosene-0.14.2` | 0.1.0 |
   | MapContrib | `addons/mapcontrib` | `update/kerosene-0.14.5` | 1.1.0 |
