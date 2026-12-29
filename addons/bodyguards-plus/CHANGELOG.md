@@ -3,6 +3,36 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.25] - 2026-12-28
+
+Compiled only; not yet tested in game in this build (0.1.24 had one short session: no native faulted, 9
+`fear cleared:` lines, but the flee-attribute call was a no-op until 0.1.25 fixed its mask).
+
+### Fixed
+
+- **Guards hired beside gang or hostile peds still ran away and dropped their guns (the game's fear reaction).**
+  0.1.23 showed guards flagged `[fleeing responding-to-threat]` for minutes; clearing their tasks and hardening
+  did not stop it and the flags came back within 0.25 s. 0.1.24 makes `calmFear` clear the ped's flee attributes
+  (`SET_PED_FLEE_ATTRIBUTES`) and set its threat tier to 0 (`_SET_ENTITY_THREAT_TIER`) when the guard is
+  enlisted, inside `harden`, and when the fear watch acts. The watch samples four natives (`IS_PED_FLEEING`,
+  `_IS_PED_COWERING`, `_IS_PED_INTIMIDATED`, `IS_PED_RESPONDING_TO_THREAT`) every 0.25 s and, at most once per
+  second up to 30 times per guard, clears tasks, calms, hardens and re-tasks. Logs: `fear: <name> [flags] held ...
+  clearing tasks, calming, hardening and order again` (throttled 2 s), `fear cleared: <name> is not afraid any
+  more (N clear(s))`, and `watching` once the budget is spent.
+- **0.1.25: the 0.1.24 flee-attribute call did nothing.** `SET_PED_FLEE_ATTRIBUTES(ped, 0, false)` is a no-op:
+  the native works on an 11-bit mask (`[ped+0x1580]`), and with `enable` false it clears only the bits named in
+  the mask. It now passes `0x7FF` (all 11 bits). The clear budget rose from 6 to 30 per guard after one guard
+  stayed flagged for 18 s.
+
+### Added
+
+- **Squad size up to 12 (0.1.24).** The squad cap rose from 7 to 12: Squad Size, Point Guards and Guards Who
+  Patrol accept up to 12, the formation has twelve slots, and spawn, recruit, candidate and menu limits follow
+  it. Kerosene's per-addon ped cap still applies (`KEROSENE_LIMIT` is logged). Kerosene's built-in group may
+  refuse membership past its own limit; following and keep-up do not depend on group membership.
+- **Single version constant (0.1.23).** Addon info and the startup banner both use `kVersion`; the banner used
+  to keep printing 0.1.21.
+
 ## [0.1.22] - 2026-12-28
 
 Compiled only; not yet tested in game.
