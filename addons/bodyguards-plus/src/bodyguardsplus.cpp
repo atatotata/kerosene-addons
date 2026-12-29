@@ -39,6 +39,7 @@ constexpr uint32_t kRequiredAbiMinor = 2u;
 const KeroseneApiV1* g_api = nullptr;
 void* g_ctx = nullptr;
 string g_dir;  // addon data folder, ends with a backslash
+const char* const kVersion = "0.1.25";  // the addon info version and the "ready" line (same string)
 
 // ---------------------------------------------------------------------------------------------------------------
 // strings, logging, files, ini
@@ -257,6 +258,11 @@ enum : uint64_t {
     N_CLEAR_TASKS = 0xE9500D321E10C3EDull,
     N_CLEAR_TASKS_IMM = 0x834CDF67555CB075ull,
     N_FLEEING = 0xC7E07B7D44331FF4ull,
+    N_COWERING = 0x0A8FE2EB4F79373Full,      // _IS_PED_COWERING (0.1.23 fear watch)
+    N_INTIMIDATED = 0x47C1D415A88864AAull,   // _IS_PED_INTIMIDATED
+    N_THREAT_RESPOND = 0xBCC0D32988ADA440ull,  // IS_PED_RESPONDING_TO_THREAT
+    N_FLEE_ATTR = 0x837128368F5D2EECull,      // SET_PED_FLEE_ATTRIBUTES(ped, flags, enable) (0.1.24)
+    N_THREAT_TIER = 0x734164F8B4BC9453ull,    // _SET_ENTITY_THREAT_TIER(entity, tier 0..3, p2) (0.1.24)
     N_SHAPE_START = 0x5CE1AA79C886F927ull,
     N_SHAPE_RESULT = 0xAEF704E212175383ull,
     N_INTERIOR = 0xA89B909E4BE89767ull,
@@ -502,17 +508,88 @@ bool groundZ(const Vector3& at, float& out) {
 
 Entity playerPed() { return ncall<Entity>(N_PLAYER_PED, "PLAYER_PED_ID"); }
 
+// 0.1.22: where a ped is. `interior` is the valid interior id (0 = none, outdoors, or the natives are unusable);
+// `inside` is the natives' 2-of-3 indoor vote (valid interior id, nonzero room key, interior scene) - the same
+// vote Kerosene's World API ped_indoors uses. Each native is fault guarded by ncall: a fault reads as a no vote.
+struct Place {
+    int interior = 0;
+    bool inside = false;
+};
+Place placeOf(const Entity& p) {
+    Place r;
+    const int id = ncall<int>(N_INTERIOR, "GET_INTERIOR_FROM_ENTITY", p);
+    const bool valid = id > 0 && ncall<bool>(N_VALID_INTERIOR, "IS_VALID_INTERIOR", id);
+    const bool room = ncall<uint32_t>(N_ROOM_KEY, "GET_ROOM_KEY_FROM_ENTITY", p) != 0;
+    const bool scene = ncall<bool>(N_INTERIOR_SCENE, "IS_INTERIOR_SCENE", p);
+    r.interior = valid ? id : 0;
+    r.inside = (int(valid) + int(room) + int(scene)) >= 2;
+    return r;
+}
+bool samePlace(const Place& a, const Place& b) { return a.interior == b.interior && a.inside == b.inside; }
+
+// 0.1.22: other-interior state for one role (auto-pursue target, direct foe, or you while following).
+struct SpaceWatch {
+    double otherAt = 0;   // when the current "another interior" reading began
+    double sameAt = 0;    // when the current "same place" reading began
+    double since = 0;     // when the current indoor approach began (0 = none); cleared when it is interrupted
+    int tries = 0;        // moves (breachTo) taken in this episode
+    bool other = false;   // debounced verdict: the ped is in another interior than the guard
+};
+// The verdict flips only after the new reading held for this long: the interior natives are noisy at a
+// doorway, and one stray reading must not alternate tasks or restart an episode.
+constexpr float kSpaceFlipS = 0.75f;
+
+// 0.1.22: feeds one raw same/different reading into `w` and returns the debounced verdict. Flipping back to
+// same place ends the episode: walk clock and move count reset.
+bool spaceOther(SpaceWatch& w, bool same, double now) {
+    if (!same) {
+        w.sameAt = 0;
+        if (w.otherAt == 0) w.otherAt = now;
+        if (!w.other && now - w.otherAt >= kSpaceFlipS) w.other = true;
+    } else {
+        w.otherAt = 0;
+        if (w.sameAt == 0) w.sameAt = now;
+        if (w.other && now - w.sameAt >= kSpaceFlipS) {
+            w.other = false;
+            w.since = 0;
+            w.tries = 0;
+        }
+    }
+    return w.other;
+}
+
+// 0.1.22: a fresh watch for a new engagement. Its first reading is taken as is (no debounce): a new pursuit
+// or direct foe behind a wall must not get one fight task first.
+SpaceWatch spaceStart(const Entity& guard, const Entity& ped, double now) {
+    SpaceWatch w;
+    if (!samePlace(placeOf(guard), placeOf(ped))) {
+        w.other = true;
+        w.otherAt = now;
+    }
+    return w;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // settings
 // ---------------------------------------------------------------------------------------------------------------
 
-constexpr int kMax = 7;
+// 0.1.24: raised from 7 to 12. Every "1..kMax" setting, the formation slots below, the squad menu and the
+// spawn cap follow kMax automatically. Kerosene's own per-addon ped cap still applies (spawn_ped returns
+// KEROSENE_LIMIT and the spawn line says so). The game's group limit may refuse group membership for the
+// extra guards; following, keep-up and the follow task do not depend on group membership.
+constexpr int kMax = 12;
 constexpr float kCatchUp = 30.f, kThreatRadius = 70.f;
 constexpr float kLineClear = 0.9f, kStep = 2.2f;
 constexpr int kTurnsToBanish = 3;
 constexpr int kGangCombatRange = 20;
 constexpr float kPursueTimeout = 30.f, kPursueStall = 6.f, kPursueLogGap = 5.f;
 constexpr float kPursueRetryAfter = 2.f, kPursueNoCombatAfter = 6.f;
+// 0.1.22: other-interior approach (auto-pursue, direct foe, following you indoors). A guard runs to the ped's
+// real position for kIndoorWalkS before it is moved beside it, and may be moved kBreachTries times per episode
+// (a move at the walk timeout or after a stall). Both untested guesses.
+constexpr float kIndoorWalkS = 6.f;
+constexpr int kBreachTries = 2;
+constexpr float kSpaceRetryS = 1.f;  // after a move did not happen (no clear spot), wait this long before testing spots again
 // 0.1.20: a chase that reached its target stays a close fight out to kGangLeaveRange (no flip back to following at
 // 20 m), and one in which nobody fights for kPursueIdleEnd s is given up. Both untested guesses.
 constexpr float kGangLeaveRange = 30.f, kPursueIdleEnd = 15.f, kChaseLogGap = 3.f;
@@ -528,6 +605,14 @@ constexpr double kDirectLogGap = 3.0;      // engagement diagnostics: at most on
 constexpr double kGunDenseWindow = 5.0;
 constexpr double kGunLazyEvery = 2.0;
 constexpr double kGunRefuseWindow = 60.0;
+// 0.1.23: fear watch. Every guard is sampled every kFearSampleS s for the game's fear reactions (fleeing,
+// cowering, intimidated, responding to threat). A guard in one has its tasks cleared, its hardening
+// re-applied and its order given again (think() re-tasks when the clocks are reset), at most once per
+// kFearClearGap s and kFearClears times per guard; logs are throttled per guard per kFearLogGap s.
+constexpr double kFearSampleS = 0.25;
+constexpr double kFearClearGap = 1.0;
+constexpr double kFearLogGap = 2.0;
+constexpr int kFearClears = 30;  // 0.1.25: one guard kept fleeing for 18 s and used up 6 clears
 constexpr int kDefaultWeaponSet = 1;
 constexpr int kWeaponNone = -1;
 constexpr int kWeaponMelee = 100;
@@ -588,8 +673,9 @@ float spacingScale() {
 }
 float spaced(float d) { return d * spacingScale(); }
 
-const float kSlots[kMax][2] = {{-1.4f, -1.2f}, {1.4f, -1.2f}, {-2.4f, -2.6f}, {2.4f, -2.6f},
-                               {0.f, -3.0f},   {-3.4f, -0.2f}, {3.4f, -0.2f}};
+const float kSlots[kMax][2] = {{-1.4f, -1.2f}, {1.4f, -1.2f}, {-2.4f, -2.6f}, {2.4f, -2.6f}, {0.f, -3.0f},
+                               {-3.4f, -0.2f}, {3.4f, -0.2f}, {-4.6f, -1.4f}, {4.6f, -1.4f}, {-3.6f, -3.9f},
+                               {3.6f, -3.9f},  {0.f, -5.2f}};
 Vector3 slotOffset(int slot) {
     const float s = spacingScale();
     float x = kSlots[slot % kMax][0] * s, y = kSlots[slot % kMax][1] * s;
@@ -1185,6 +1271,14 @@ struct Guard {
     double armAt = 0, unarmedLogAt = 0;
     double pursueFoughtAt = 0;     // 0.1.20: last time a shot or damage was seen (or the close phase began)
     double chaseLogAt = 0;         // 0.1.20: chase diagnostics, one line per kChaseLogGap
+    // 0.1.22: the ped this guard is heading for is in another interior than the guard (pursuit, direct foe,
+    // or you while following): debounced verdict, episode clock and moves taken.
+    SpaceWatch pursueSpace, directSpace, followSpace;
+    double breachLogAt = -1e9;     // 0.1.22: last "no clear spot beside" line
+    // 0.1.23: fear watch (fearWatch): when the guard was hired, sample/log/clear clocks and clears so far.
+    double bornAt = -1e9, fearProbeAt = -1e9, fearLogAt = -1e9, fearClearAt = -1e9;
+    int fearClears = 0;
+    bool fearSeen = false;
     int gunMask = 0, gunMaskSet = -1;  // 0.1.20: set guns seen on this guard at the last look, and for which set
     double gunProbeAt = 0;         // 0.1.21: last set-gun sample (dense for kGunDenseWindow s after a give)
     double gunLostAt[3] = {-1e9, -1e9, -1e9};  // 0.1.21: last time set gun i (of the current set) left this guard
@@ -1637,10 +1731,25 @@ void makeOurs(const Entity& p) {
     }
 }
 
+// 0.1.25: SET_PED_FLEE_ATTRIBUTES(ped, flags, enable) is a read-modify-write on an 11-bit mask
+// ([ped+0x1580], bits 0..0x7FF): enable=true sets the listed bits, enable=false clears only the listed
+// bits. flags=0 with enable=false therefore clears nothing. 0x7FF with enable=false clears all 11.
+constexpr int kFleeAttrAll = 0x7FF;
+
+// 0.1.24: the game's threat/fear response. The 0.1.24 log showed guards staying afraid although
+// clearing tasks and re-hardening ran once a second: the combat style (AlwaysFight, DisableFleeFromCombat)
+// does not stop this reaction. _SET_ENTITY_THREAT_TIER(ped, tier, p2) sets the entity's threat tier
+// (the native accepts tiers 0..3; 0 is the lowest) and is fault-guarded like every other native.
+void calmFear(const Entity& p) {
+    ncallv(N_FLEE_ATTR, "SET_PED_FLEE_ATTRIBUTES", p, kFleeAttrAll, 0);  // 0.1.25: really clear all 11 bits
+    ncallv(N_THREAT_TIER, "_SET_ENTITY_THREAT_TIER", p, 0, 0);
+}
+
 void harden(const Entity& p) {
     ignoreEvents(p);
     setAim(p);
     applyStyle(p, kStandStyle);
+    ncallv(N_FLEE_ATTR, "SET_PED_FLEE_ATTRIBUTES", p, kFleeAttrAll, 0);  // 0.1.25: no flee attributes
     ncallv(N_CLEAR_DEFAREA, "REMOVE_PED_DEFENSIVE_AREA", p, 0);
     resistKnockdown(p);
     noteAction(p, "harden");
@@ -1679,6 +1788,7 @@ void enlist(Entity p, bool arm) {
         ncallv(N_GROUP_TELEPORT, "SET_PED_CAN_TELEPORT_TO_GROUP_LEADER", p, me, 0);
     }
     harden(p);
+    calmFear(p);  // 0.1.24: lowest threat tier from the start
     setEntityHealth(p, maxHealth());
     brace(p);
     clearTasks(p, true);
@@ -2218,6 +2328,7 @@ void endPursuit(Guard& g, const char* reason, double now, bool keepTarget = fals
     g.pursueHurtAt = 0;
     g.pursueKind = 0;
     g.pursuePhase = 0;
+    g.pursueSpace = SpaceWatch{};
 }
 
 struct Cand {
@@ -2326,6 +2437,7 @@ bool beginPursuit(Guard& g, const Cand& c, double now) {
     g.pursueLastDist = c.d;
     g.pursueHp = health(c.ped);
     g.pursueHurtAt = 0;
+    g.pursueSpace = spaceStart(g.ped, c.ped, now);
     klog(0, "%s pursues %s (%s, %.0f m)", g.name.c_str(), c.kind == kKindGang ? "gang" : "hostile", "target", c.d);
     return true;
 }
@@ -2390,6 +2502,72 @@ void watchGuns(Guard& g) {
     if (refusedNow && alive(g.ped)) armNow(g.ped);  // equip a gun it still carries (skips refused guns)
 }
 
+// 0.1.23: the game's fear reactions held by ped p, as a mask: 1 fleeing, 2 cowering, 4 intimidated, 8
+// responding to threat. Fault-guarded like every other native (a native that faults is off for the session).
+int fearMask(const Entity& p) {
+    int m = 0;
+    if (ncall<bool>(N_FLEEING, "IS_PED_FLEEING", p)) m |= 1;
+    if (ncall<int>(N_COWERING, "_IS_PED_COWERING", p) != 0) m |= 2;
+    if (ncall<bool>(N_INTIMIDATED, "_IS_PED_INTIMIDATED", p)) m |= 4;
+    if (ncall<bool>(N_THREAT_RESPOND, "IS_PED_RESPONDING_TO_THREAT", p)) m |= 8;
+    return m;
+}
+
+// 0.1.23: field report: guards hired right beside gang or hostile peds show a fear response, drop the guns
+// they were just given and run. The log of that session (12:21 spawn in a Ped War fight, 10-13 m from a
+// hostile) shows all six losing the Vom Feuer VF5C within 0.2-4 s of a give, in combat 0, the fight task
+// never engaging, then "no combat". This samples the fear flags, logs them and reacts: the fear task is
+// dropped (clearTasks immediate), the hardening re-applied (harden: blocked events, AlwaysFight and
+// DisableFleeFromCombat on) and the tasking clocks reset so think() gives the guard its order again on the
+// next tick. Stationed guards and guards in a vehicle are only logged.
+void fearWatch(Guard& g, double now) {
+    if (now - g.fearProbeAt < kFearSampleS) return;
+    g.fearProbeAt = now;
+    const int mask = fearMask(g.ped);
+    if (!mask) {
+        if (g.fearSeen) {  // 0.1.24: say when the flags go away, so the log shows which clear worked
+            g.fearSeen = false;
+            klog(0, "fear cleared: %s is not afraid any more (%d clear(s))", g.name.c_str(), g.fearClears);
+        }
+        return;
+    }
+    g.fearSeen = true;
+    const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
+    const bool canClear = g.station == 0 && !gv.valid() && now - g.fearClearAt >= kFearClearGap && g.fearClears < kFearClears;
+    if (now - g.fearLogAt >= kFearLogGap || canClear) {
+        g.fearLogAt = now;
+        char fl[48] = {};
+        if (mask & 1) strcat(fl, "fleeing ");
+        if (mask & 2) strcat(fl, "cowering ");
+        if (mask & 4) strcat(fl, "intimidated ");
+        if (mask & 8) strcat(fl, "responding-to-threat ");
+        const Entity t = g.pursueActive ? g.pursue : g.target;
+        const float d = t.valid() ? dist(coords(g.ped), coords(t)) : -1.f;
+        const long hired = g.bornAt > -1e8 ? long((now - g.bornAt) * 1000.0) : -1L;
+        klog(1, "fear: %s [%s] held %08X hp %d, %s phase %d target %.0f m combat %d, %ld ms after hire, last %s: %s",
+             g.name.c_str(), fl, unsigned(heldWeapon(g.ped)), health(g.ped),
+             g.pursueActive ? "chasing" : g.target.valid() ? "fighting" : "following", g.pursuePhase, d,
+             t.valid() && inCombatWith(g.ped, t) ? 1 : 0, hired, g.lastAction[0] ? g.lastAction : "-",
+             canClear ? "clearing tasks, calming, hardening and order again" : "watching");
+    }
+    if (!canClear) return;
+    g.fearClearAt = now;
+    ++g.fearClears;
+    calmFear(g.ped);  // 0.1.24: flee attributes off, threat tier 0
+    clearTasks(g.ped, true);
+    harden(g.ped);
+    g.taskedAt = 0;  // think() re-tasks on its next tick: follow/climb, fight, pursuit, direct foe
+    g.pursueFightAt = 0;
+    g.pursueRetried = false;
+    g.pursueProvoked = false;
+    g.directTaskAt = 0;
+    g.directStage = 0;
+}
+
+bool breachTo(Guard& g, int& tries, const Entity& p, const Vector3* preferred, double now, const char* what);
+bool approachOtherSpace(Guard& g, SpaceWatch& w, const Entity& p, const Vector3* preferred, float walkS,
+                        float pace, bool teleportNow, double now, const char* what);
+
 void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, float radius, Entity gv) {
     if (!g.pursueActive) return;
     Entity p = g.pursue;
@@ -2400,8 +2578,15 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
         return;
     }
     const Vector3 pc = coords(p);
-    const float gd = dist(coords(g.ped), pc);
+    const Vector3 gc = coords(g.ped);
+    // 0.1.22: target and guard in different interiors (a building, a complex, another floor): straight-line
+    // distance says nothing across them, so the chase below runs to the target's real position instead.
+    const Place gp = placeOf(g.ped), tp = placeOf(p);
+    const bool otherSpace = spaceOther(g.pursueSpace, samePlace(gp, tp), now);
+    const float gd = dist(gc, pc);
     const float pd = dist(pc, here);
+    // 0.1.22: unchanged for targets in another interior too: an interior far from where you are ends the
+    // pursuit as "out of range" (no cross-map chases); the indoor approach below is for nearby interiors.
     if (pd > radius * 1.5f) {
         endPursuit(g, "out of range", now);
         return;
@@ -2412,6 +2597,7 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
     // progress clock is held while it climbs out so the leave delay is not read as a stall.
     if (gv.valid()) {
         g.pursueProgressAt = now;
+        g.pursueSpace.since = 0;  // 0.1.22: the indoor walk clock restarts on foot
         if (now - g.ridePursueLogAt > kPursueLogGap) {
             klog(0, "%s keeps pursuing from a vehicle: getting out to fight on foot", g.name.c_str());
             g.ridePursueLogAt = now;
@@ -2436,11 +2622,14 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
              isShooting(p) ? 1 : 0, hp, unsigned(held),
              weaponSet() >= 0 && weaponSet() < kSetCount ? (setComplete(g.ped, weaponSet()) ? "complete" : "incomplete") : "-");
     }
-    if (gd <= engageRange || engaged) {
+    // 0.1.22: never a close fight across interiors: a target inside a building 10 m away is in another room,
+    // not within arm's reach (the chase branch below runs in to it first).
+    if (!otherSpace && (gd <= engageRange || engaged)) {
         // Only shots and damage count as fighting: the in-combat flags can stay on while both just stand there.
         const bool blows = guardShooting || isShooting(p) || now - g.pursueHurtAt < 2.0;
         if (g.pursuePhase != 2 || g.pursueFoughtAt == 0 || blows) g.pursueFoughtAt = now;
         g.pursuePhase = 2;
+        g.pursueSpace.since = 0;  // 0.1.22: a close fight; any indoor walk clock is stale
         // 0.1.20: the chase clocks restart from here. They used to keep running through the close phase, so a target
         // stepping back out of range ended the chase ("stalled" / "timed out") on that very tick.
         g.pursueAt = g.pursueProgressAt = now;
@@ -2468,6 +2657,22 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
     }
     // phase 1: chase
     g.pursuePhase = 1;
+    if (otherSpace) {
+        // 0.1.22: run to the target's real position (go-to paths through doors and stairs); after kIndoorWalkS
+        // still in another interior the guard is moved in beside it. The chase clocks are held.
+        if (approachOtherSpace(g, g.pursueSpace, p, nullptr, kIndoorWalkS, 3.f, false, now, "target")) {
+            g.pursueProgressAt = g.pursueAt = now;
+            g.pursueLastDist = gd;
+            g.target = Entity{};
+            return;
+        }
+        if (g.pursueSpace.other) {  // moves used up (or no clear spot), still in another interior
+            endPursuit(g, "stalled", now);
+            return;
+        }
+        // the verdict flipped to same place this tick: the walk chase below runs
+    }
+    g.pursueSpace.since = 0;
     if (gd < g.pursueLastDist - 0.5f) g.pursueProgressAt = now;
     g.pursueLastDist = gd;
     if (now - g.pursueAt > kPursueTimeout) {
@@ -2475,9 +2680,14 @@ void updatePursuit(Guard& g, bool preempting, double now, const Vector3& here, f
         return;
     }
     if (now - g.pursueProgressAt > kPursueStall) {
-        // try a climb, otherwise give up
-        if (g_climb) {
-            // the climb handler gets a chance in think(); if it cannot, end
+        // 0.1.22: a stall can mean the target is out of walking reach (an enclosed complex, a room without a
+        // navmesh link, an interior the natives did not name). A move to beside it (breachTo) comes first; a
+        // target sitting in a vehicle is never moved to. A stall with no moves left (or no clear spot) gives up.
+        const bool targetInCar = ncall<bool>(N_IN_ANY_VEH, "IS_PED_IN_ANY_VEHICLE", p, 0, 0, 0);
+        if (!targetInCar && breachTo(g, g.pursueSpace.tries, p, nullptr, now, "target")) {
+            g.pursueProgressAt = g.pursueAt = now;
+            g.pursueLastDist = gd;
+            return;
         }
         endPursuit(g, "stalled", now);
         return;
@@ -2569,6 +2779,121 @@ bool tryClimb(Guard& g, const Vector3& at, double now, const Vector3& goal, floa
              g.climbTries, obstacle ? 1 : 0, drop);
         g.climbLogAt = now;
     }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0.1.22: heading into another interior than the guard
+// ---------------------------------------------------------------------------------------------------------------
+
+// A point `r` metres from `target` on the side `from` is on.
+Vector3 beside(const Vector3& target, const Vector3& from, float r = 1.4f) {
+    const float dx = from.x - target.x, dy = from.y - target.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.01f) return target;
+    return v3(target.x + dx / len * r, target.y + dy / len * r, target.z);
+}
+
+// One chest-height line test for standSpot. Not throttled (a breach is rare and may need several tries in one
+// tick). True when the test completed and hit something; `answered` is false when the natives are off or the
+// test is still pending.
+bool spotBlocked(const Vector3& from, const Vector3& to, const Entity& ignore, bool& answered) {
+    answered = false;
+    if (gd::off(N_SHAPE_START) || gd::off(N_SHAPE_RESULT)) return false;
+    const int h = ncall<int>(N_SHAPE_START, "START_SHAPE_TEST_LOS_PROBE", from, to, -1, ignore, 7);
+    if (h <= 0) return false;
+    alignas(16) uint64_t hitRaw[2] = {0, 0}, endRaw[2] = {0, 0}, normalRaw[2] = {0, 0}, entityRaw[2] = {0, 0};
+    const int status = ncall<int>(N_SHAPE_RESULT, "GET_SHAPE_TEST_RESULT", h, reinterpret_cast<Any>(hitRaw),
+                                  reinterpret_cast<Any>(endRaw), reinterpret_cast<Any>(normalRaw),
+                                  reinterpret_cast<Any>(entityRaw), 0);
+    answered = status == 2;
+    return status == 2 && (hitRaw[0] & 0xFF) != 0;
+}
+
+// Where a guard moved to ped p stands: `preferred` when a chest-height line from p reaches it, else the first
+// point on a 1.5 m ring around p (45 degree steps, starting toward `from`, the guard's side) the line does
+// not hit; false when no point passes (then there is no move). A line test that does not answer counts as
+// clear for that point. A ground height more than 0.6 m off the ped's own is ignored (another floor or a low
+// roof): the ped's z is kept.
+bool standSpot(const Entity& p, const Vector3& preferred, const Vector3& from, Vector3& out) {
+    const Vector3 pc = coords(p);
+    auto grounded = [&](Vector3 c) {
+        float z = 0;
+        if (groundZ(c, z) && std::fabs(z - pc.z) <= 0.6f) c.z = z;
+        return c;
+    };
+    auto clear = [&](const Vector3& c) {
+        bool answered = false;
+        const bool hit = spotBlocked(v3(pc.x, pc.y, pc.z + 0.6f), v3(c.x, c.y, c.z + 0.6f), p, answered);
+        return !answered || !hit;
+    };
+    const Vector3 pref = grounded(preferred);
+    if (clear(pref)) { out = pref; return true; }
+    const float base = std::atan2(from.y - pc.y, from.x - pc.x);
+    for (int i = 1; i <= 8; ++i) {
+        const float ang = base + float(i) * 0.78539816f;
+        const Vector3 c = grounded(v3(pc.x + std::cos(ang) * 1.5f, pc.y + std::sin(ang) * 1.5f, pc.z));
+        if (clear(c)) { out = c; return true; }
+    }
+    return false;
+}
+
+// Move the guard straight to a clear spot beside ped p (standSpot) and drop its current task. Counted in
+// `tries`; false when the episode already used kBreachTries moves, or when no spot passed the line tests
+// (then the guard is not moved; one log line per kPursueLogGap). `what` names p in the log.
+bool breachTo(Guard& g, int& tries, const Entity& p, const Vector3* preferred, double now, const char* what) {
+    if (tries >= kBreachTries) return false;
+    const Vector3 gc = coords(g.ped), pc = coords(p);
+    const Vector3 pref = preferred ? *preferred : beside(pc, gc);
+    Vector3 to{};
+    if (!standSpot(p, pref, gc, to)) {
+        if (now - g.breachLogAt > kPursueLogGap) {
+            g.breachLogAt = now;
+            klog(0, "bg breach: %s found no clear spot beside %s: not moved", g.name.c_str(), what);
+        }
+        return false;
+    }
+    ++tries;
+    clearTasks(g.ped, true);
+    ncallv(N_SET_COORDS, "SET_ENTITY_COORDS", g.ped, to, 0, 0, 0, 0, 0.f);
+    g.taskedAt = 0;
+    g.stuckSince = 0;
+    klog(0, "bg breach: %s moved beside %s (was %.0f m, now %.0f m, move %d/%d)", g.name.c_str(), what,
+         dist(gc, pc), dist(to, pc), tries, kBreachTries);
+    return true;
+}
+
+// 0.1.22: the debounced verdict in `w` says the ped this guard is heading for (auto-pursue target, direct foe,
+// or you while following) is in another interior than the guard. Runs the guard to the ped's real position -
+// taskGo, which paths through doors and stairs - refreshed every second for walkS; then moves it beside the
+// ped (breachTo). With `teleportNow` (far behind; the walk would not help) the move happens at once. Returns
+// true while it owns the guard's movement this tick; false when the verdict is same place or the move did not
+// happen (moves used up or no clear spot; the walk clock restarts so spot tests are not repeated each tick).
+bool approachOtherSpace(Guard& g, SpaceWatch& w, const Entity& p, const Vector3* preferred, float walkS,
+                        float pace, bool teleportNow, double now, const char* what) {
+    if (!w.other) return false;
+    const Vector3 gc = coords(g.ped), pc = coords(p);
+    if (w.since == 0) {
+        w.since = now;
+        g.taskedAt = 0;
+        const Place gp = placeOf(g.ped), tp = placeOf(p);
+        klog(0, "indoor chase: %s runs in to %s (guard %d/%d, target %d/%d, %.0f m%s)", g.name.c_str(), what,
+             gp.interior, gp.inside ? 1 : 0, tp.interior, tp.inside ? 1 : 0, dist(gc, pc),
+             teleportNow ? ", far behind: moved at once" : ", doors and stairs first");
+    }
+    if (!teleportNow && now - w.since <= walkS) {
+        if (now - g.taskedAt > 1.0) {
+            taskGo(g.ped, pc, pace);
+            g.taskedAt = now;
+        }
+        return true;
+    }
+    if (now - w.since < kSpaceRetryS && w.since != now) return false;  // a move just did not happen: no spot tests yet
+    if (!breachTo(g, w.tries, p, preferred, now, what)) {
+        w.since = now;  // the walk clock restarts (and a far-behind follower waits kSpaceRetryS before the next test)
+        return false;
+    }
+    w.since = now;  // a fresh walk window: still another interior after a move walks again, tries are spent
     return true;
 }
 
@@ -2885,6 +3210,7 @@ void endDirect(Guard& g) {
     g.directChase = false;
     g.directStage = 0;
     g.directTaskAt = 0;
+    g.directSpace = SpaceWatch{};  // 0.1.22
 }
 
 // 0.1.21: this guard gives up fighting foe t (bounded failures: could not reach it, or no combat after
@@ -2931,14 +3257,18 @@ void updateDirect(Guard& g, const Entity& best, const Entity& me, double now, co
         g.directStage = 0;
         g.directTaskAt = 0;
         g.taskedAt = 0;
+        g.directSpace = spaceStart(g.ped, best, now);  // 0.1.22: another-interior approach state, per foe engaged
         applyStyle(g.ped, kChaseStyle);  // 0.1.21: chase style while closing on a foe it must reach
     }
     const Vector3 tp = coords(best);
     const float d = dist(at, tp);
+    // 0.1.22: a foe in another interior (a building, a complex, another floor) is not in reach just because the
+    // straight line to it is short: it is inside, behind walls and a door. Run in to it instead (below).
+    const bool otherSpace = spaceOther(g.directSpace, samePlace(placeOf(g.ped), placeOf(best)), now);
     const bool foeAttacking = isShooting(best) || inCombatWith(best, me) || inCombatWithSquad(best);
     const float closeRange = g.directChase ? float(kGangCombatRange) : kGangLeaveRange;
     const bool hold = g_hold;  // Hold Position: fight from where it stands, never run off to a foe
-    const bool close = hold || d <= closeRange || (foeAttacking && d <= kGangLeaveRange);
+    const bool close = hold || (!otherSpace && (d <= closeRange || (foeAttacking && d <= kGangLeaveRange)));
     if (!close) {
         // Approach: run to the foe (the pursuit's phase 1: follow behind it at pace 3; timelineFollow has
         // its own 1 s throttle, so the movement task is not re-issued every tick). Bounds: kPursueTimeout
@@ -2952,6 +3282,23 @@ void updateDirect(Guard& g, const Entity& best, const Entity& me, double now, co
             applyStyle(g.ped, kChaseStyle);
         }
         g.target = best;
+        if (otherSpace) {
+            // 0.1.22: run to the foe's real position (go-to paths through doors and stairs); after kIndoorWalkS
+            // in another interior the guard is moved in beside it. The straight-line clocks are held.
+            const Vector3 pref = beside(tp, at);
+            if (approachOtherSpace(g, g.directSpace, best, &pref, kIndoorWalkS, 3.f, false, now, "foe")) {
+                g.directProgressAt = g.directAt = now;
+                g.directLastDist = d;
+                logDirect(g, best, now, "closing on foe (another interior)");
+                return;
+            }
+            if (g.directSpace.other) {  // moves used up (or no clear spot), still in another interior
+                giveUpDirect(g, best, now, "could not reach it (stalled)");
+                return;
+            }
+            // the verdict flipped to same place this tick: the walk chase below runs
+        }
+        g.directSpace.since = 0;
         if (d < g.directLastDist - 0.5f) g.directProgressAt = now;
         g.directLastDist = d;
         if (now - g.directAt > kPursueTimeout || now - g.directProgressAt > kPursueStall) {
@@ -2963,6 +3310,7 @@ void updateDirect(Guard& g, const Entity& best, const Entity& me, double now, co
         logDirect(g, best, now, "closing on foe");
         return;
     }
+    g.directSpace.since = 0;  // 0.1.22: a close fight; any indoor walk clock is stale
     const bool fightingNow = inCombatWith(g.ped, best) || isShooting(g.ped);
     if (g.directChase || g.directTaskAt == 0) {
         // close fight begins: attack task with the chase style (melee too); Hold keeps the stand-and-fight style
@@ -3518,6 +3866,7 @@ void think(double now) {
         if (g.standDown) continue;
         guardTimer.go = true;  // past the skips above: this guard's time counts as slowest candidate
         watchGuns(g);
+        fearWatch(g, now);
         const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
         const Vector3 at = coords(g.ped);
 
@@ -3762,6 +4111,7 @@ void think(double now) {
         }
 
         // keep up
+        bool leaped = false;
         if (g_keep && !g_hold && !g_stationed && now >= g_stationClearAt && !riding && !gv.valid() &&
             g_foes.empty() && !g.pursueActive && g.target.valid() == false) {
             const float d = dist(at, here);
@@ -3770,12 +4120,14 @@ void think(double now) {
                 ncallv(N_SET_COORDS, "SET_ENTITY_COORDS", g.ped, to, 0, 0, 0, 0, 0.f);
                 ncallv(N_SET_HEADING, "SET_ENTITY_HEADING", g.ped, heading(me));
                 g.leashAt = now;
+                leaped = true;
                 klog(0, "%s caught up (was %.0f m)", g.name.c_str(), d);
             }
         }
 
-        // follow
-        if (!g.target.valid() && !g.pursueActive && !g.regrouping && !g.stepping && !gv.valid() && !riding) {
+        // follow (Hold Position guards stay put: 0.1.22)
+        if (!g.target.valid() && !g.pursueActive && !g.regrouping && !g.stepping && !gv.valid() && !riding && !g_hold &&
+            !leaped) {
             const Vector3 slotHere = slotPos(me, mySlot);
             const float d = dist(at, slotHere);
             const bool bolting = g.lastDist > 1.f && d > g.lastDist + spaced(1.2f) && speed(g.ped) > 3.f;
@@ -3787,13 +4139,23 @@ void think(double now) {
             } else {
                 g.stuckSince = 0;
             }
-            if (stalled && tryClimb(g, at, now, slotHere, d, pace, gv)) {
+            // 0.1.22: you are in another interior than this guard (you went inside, or it was left inside): run
+            // to your position (go-to paths through doors and stairs); after kIndoorWalkS it is moved to its
+            // slot - at once when Keep Up is on and it is over kCatchUp away. Hold and station skip all this.
+            const bool otherSpace = spaceOther(g.followSpace, samePlace(placeOf(g.ped), placeOf(me)), now);
+            const bool indoors = otherSpace && approachOtherSpace(g, g.followSpace, me, &slotHere, kIndoorWalkS, pace,
+                                                                 g_keep && d > spaced(kCatchUp), now, "you");
+            if (indoors) {
+                // the run in (or the move) was issued this tick; no follow task on top of it
+            } else if (stalled && tryClimb(g, at, now, slotHere, d, pace, gv)) {
                 // a climb or a straight run was issued
             } else if (now - g.taskedAt > 1.0 || bolting) {
                 taskFollow(g.ped, me, slotOffset(mySlot), pace);
                 g.taskedAt = now;
             }
             g.lastDist = d;
+        } else {
+            g.followSpace.since = 0;  // 0.1.22: following is interrupted (fight, pursuit, hold, vehicle): clock off
         }
 
         // in line of fire: step aside (not from a seat: taskFollow would cancel the leave task).
@@ -4092,6 +4454,7 @@ void spawnJob(void* user) {
         Guard g;
         g.ped = ped;
         g.name = fmt("%s %d", pr.label, int(g_guards.size()) + 1);
+        g.bornAt = g_now;  // 0.1.23: fear diagnostics say how long after the hire a guard was seen afraid
         enlist(ped, true);
         // Items through Kerosene's ped_give_weapon (worker fiber here, inside this post_job): the chosen
         // loadout's missing items. For Melee and for a gun set the guard's own firearms are taken off first
@@ -4702,7 +5065,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.21");
+    snprintf(out->version, sizeof out->version, "%s", kVersion);
     return KEROSENE_OK;
 }
 
@@ -4732,7 +5095,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.21",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", kVersion,
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }

@@ -3,6 +3,79 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.25] - 2026-12-28
+
+Compiled only; not yet tested in game in this build (0.1.24 had one short session: no native faulted, 9
+`fear cleared:` lines, but the flee-attribute call was a no-op until 0.1.25 fixed its mask).
+
+### Fixed
+
+- **Guards hired beside gang or hostile peds still ran away and dropped their guns (the game's fear reaction).**
+  0.1.23 showed guards flagged `[fleeing responding-to-threat]` for minutes; clearing their tasks and hardening
+  did not stop it and the flags came back within 0.25 s. 0.1.24 makes `calmFear` clear the ped's flee attributes
+  (`SET_PED_FLEE_ATTRIBUTES`) and set its threat tier to 0 (`_SET_ENTITY_THREAT_TIER`) when the guard is
+  enlisted, inside `harden`, and when the fear watch acts. The watch samples four natives (`IS_PED_FLEEING`,
+  `_IS_PED_COWERING`, `_IS_PED_INTIMIDATED`, `IS_PED_RESPONDING_TO_THREAT`) every 0.25 s and, at most once per
+  second up to 30 times per guard, clears tasks, calms, hardens and re-tasks. Logs: `fear: <name> [flags] held ...
+  clearing tasks, calming, hardening and order again` (throttled 2 s), `fear cleared: <name> is not afraid any
+  more (N clear(s))`, and `watching` once the budget is spent.
+- **0.1.25: the 0.1.24 flee-attribute call did nothing.** `SET_PED_FLEE_ATTRIBUTES(ped, 0, false)` is a no-op:
+  the native works on an 11-bit mask (`[ped+0x1580]`), and with `enable` false it clears only the bits named in
+  the mask. It now passes `0x7FF` (all 11 bits). The clear budget rose from 6 to 30 per guard after one guard
+  stayed flagged for 18 s.
+
+### Added
+
+- **Squad size up to 12 (0.1.24).** The squad cap rose from 7 to 12: Squad Size, Point Guards and Guards Who
+  Patrol accept up to 12, the formation has twelve slots, and spawn, recruit, candidate and menu limits follow
+  it. Kerosene's per-addon ped cap still applies (`KEROSENE_LIMIT` is logged). Kerosene's built-in group may
+  refuse membership past its own limit; following and keep-up do not depend on group membership.
+- **Single version constant (0.1.23).** Addon info and the startup banner both use `kVersion`; the banner used
+  to keep printing 0.1.21.
+
+## [0.1.22] - 2026-12-28
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Guards in auto-pursue did not go into a building or gang complex that had gang NPCs inside; they stood
+  around outside.** A chasing guard was given a follow task aimed straight at its target, which cannot route
+  through a door or to another floor: it stopped at the wall, stalled 6 s later, went on cooldown and tried
+  again. Now, when the target is in a different interior than the guard (a valid interior id, or the natives'
+  2-of-3 indoor vote: interior id, room key, interior scene - the same vote Kerosene's `ped_indoors` uses; the
+  verdict must hold for 0.75 s before it flips, so a noisy reading at a doorway does not alternate tasks),
+  the guard runs to the target's real position with `TASK_GO_TO_COORD_ANY_MEANS` for 6 s (`indoor chase:`
+  log) and, if it is still in another interior, is moved beside the target (`bg breach:` log) and fights from
+  there. A move happens only to a spot whose chest-height line from the target is clear (the preferred spot,
+  else the first clear point on a 1.5 m ring); if no spot passes, the guard is not moved. Two moves per chase;
+  a chase still in another interior after them, or that stalls again after a stall move, ends `stalled` and
+  goes on cooldown as before. The chase timeout and stall clocks are held during the run in. The same goes for
+  a direct foe (0.1.21 `updateDirect`): a foe inside is no longer "close" across interiors, the guard runs in,
+  then is moved beside it. And guards following you when you are inside and they are not run to your position
+  (go-to) and, if still outside after 6 s, are moved to their formation slot (at once when Keep Up is on and
+  they are over the catch-up distance behind; held or stationed guards are never moved).
+- **A chase that stalled in the same interior** (an enclosed complex, a gate, a room the navmesh does not
+  link, an interior the natives did not name) now spends one of its moves on going in beside the target
+  before the 0.1.20 rule of giving up `stalled` applies. A target sitting in a vehicle is not moved to.
+- **Hold Position guards are no longer given the follow task** (the follow block had no hold check, so it
+  overrode their stand task every second).
+- **A close fight is never started across interiors:** a target 10 m away inside a building used to count as
+  within `kGangCombatRange`, so the guard got a fight task at a wall; the chase/in run now comes first.
+
+### Limits
+
+- The breach is a teleport (to a spot beside the target that a chest-height line test finds clear): a guard
+  can appear beside its target inside, out of your sight. `kIndoorWalkS` (6 s), `kBreachTries` (2 per episode)
+  and `kSpaceFlipS` (0.75 s) are untested guesses; the interior natives (`GET_INTERIOR_FROM_ENTITY`,
+  `IS_VALID_INTERIOR`, `GET_ROOM_KEY_FROM_ENTITY`, `IS_INTERIOR_SCENE`) are the ones Kerosene's World API uses
+  for `ped_indoors` (unverified on this build) and each is fault guarded (a fault counts as a no vote for that
+  native; `IS_INTERIOR_SCENE` is only "inferred" in the SDK, so the vote can be wrong if it reflects your view
+  rather than the ped's). Where the vote says same place the old behaviour applies; the same-interior stall
+  move does not depend on the interior test.
+- The out-of-range end is unchanged: a target more than 1.5 x Pursuit Radius from you still ends the pursuit
+  `out of range` even if it is in another interior (no cross-map chases).
+
 ## [0.1.21] - 2026-12-25
 
 - Compiled only, not tested in game: rebuilt for the Kerosene 0.15.0 fork (addon ABI 1.21, ViceHook SDK 0.33.0). It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved. Update Kerosene and all addons together.

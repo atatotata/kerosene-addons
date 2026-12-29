@@ -6,7 +6,7 @@ feature-detected, so no World API is required). Kerosene 0.14.5-alpha+ compatibl
 0.14.5 and the 1.21 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
 the addon API does.
 
-> **Untested pre-release.** This is v0.1.21 and has not been tested in game yet. It may crash, misbehave, or fail to
+> **Untested pre-release.** This is v0.1.25; 0.1.23-0.1.25 have not been tested in game (0.1.22 was). It may crash, misbehave, or fail to
 > spawn guards. Back up your Kerosene and save setup first, keep `mods\ViceHook.log` open, and expect to use the
 > Diagnostics kill switch. Treat it as a preview, not a finished feature.
 
@@ -22,7 +22,7 @@ the addon API does.
 ## Install
 
 1. Make sure stock Kerosene 0.14.5-alpha or later is installed and working.
-2. Unzip `kerosene-bodyguards-plus-v0.1.21.zip` **into the game folder**, so that the files land as:
+2. Unzip `kerosene-bodyguards-plus-v0.1.25.zip` **into the game folder**, so that the files land as:
    - `mods\BodyguardsPlus.asi`
    - (the addon writes its own data under `mods\Kerosene\addons\io.github.atatotata.bodyguardsplus\`)
 3. Start the game. The addon's data folder (`settings.ini`, `state.ini`) is created on first run.
@@ -43,7 +43,7 @@ aimed, follow, hold, bring, dismiss) and links to the detail pages after them.
 
 - **Hire** - eight guard types (Private Security, Elite Coast Guard, Penthouse Security, Bouncers, Guardia, Hitman,
   Valentina's Bodyguard, Female Security), four gun loadouts plus Melee and Own Weapons, four toughness levels,
-  squad size 1-7, spawn a squad, spawn one, or recruit the ped you are aiming at.
+  squad size 1-12, spawn a squad, spawn one, or recruit the ped you are aiming at.
 - **Orders** - attack the aimed ped, follow me, hold position, bring guards to me, dismiss all.
 - **Behaviour** - defend you, back up your shots, ride with you (takes free seats, exits with you when you get out or
   switch cars), keep up after teleports, mirror my stealth (default off), and a formation spacing scale (Tight /
@@ -69,6 +69,21 @@ aimed, follow, hold, bring, dismiss) and links to the detail pages after them.
   scans log `pursuit: candidates hostile=N gang=N (snapshot N, scanned N)` when the count changes or every 10 s
   (0.1.16); the nearby snapshot is sorted by distance before it is capped at 64 peds (0.1.16), and a guard carrying
   a default-inventory firearm counts as armed and gets it equipped (0.1.16).
+- **Indoors: going in after a target (0.1.22)** - a target (auto-pursue or a direct foe) in a different interior
+  than the guard is no longer chased with a follow task that stops at the wall: the guard runs to the target's
+  real position (go-to, which paths through doors and stairs) for 6 s (`indoor chase:` in the log), then is
+  moved beside the target (`bg breach:`, only to a spot whose chest-height line from the target is clear) and
+  fights. The same applies when you are inside and a following guard is not: it runs to your position, then is
+  moved to its formation slot (at once when Keep Up is on and it is far behind; held or stationed guards are
+  not moved). A same-interior stall (an enclosed complex, a gate) spends a move going in before giving up
+  `stalled`; a target in a vehicle is not moved to. Two moves per episode, then the usual cooldown; targets
+  beyond 1.5 x Pursuit Radius still end `out of range`. Untested in game.
+- **Fear near enemies (0.1.23-0.1.25)** - guards hired beside gang or hostile peds used to get the game's fear
+  reaction (flagged fleeing / responding to threat), drop their guns and run. A 0.25 s fear watch logs
+  `fear: <name> [flags] held ...` and, at most once a second up to 30 times per guard, clears the ped's flee
+  attributes (all 11 bits) and threat tier, clears its tasks, hardens it and orders it again; `fear cleared:`
+  is logged when the flags end. The same calm runs when a guard is enlisted and in `harden`. Untested in
+  game (0.1.24's mask was a no-op; 0.1.25 passes `0x7FF`).
 - **When You Go Inside (experimental)** - guards wait at the entrance or patrol a four-point loop while you are
   inside, with hysteresis on interior detection and a teleport guard. Default **off**.
 - **Climb & Vault (experimental)** - a stuck guard probes one aligned chest-height line of sight (250 ms throttle)
@@ -167,6 +182,17 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 - **When You Go Inside (station) is experimental and default off.**
 - **Pursuit** requires at least one weapon check to pass; guards without a usable weapon arm first and skip the chase
   for that tick.
+- **Going in after indoor targets (0.1.22) is unverified in game.** The entrance is a teleport: a guard that cannot
+  walk into the target's interior within 6 s (or that stalls 6 s while chasing) is moved beside the target, so
+  it can appear inside out of your sight. The interior detection uses the same natives as Kerosene's
+  `ped_indoors` (valid interior id, room key, interior scene; 2 of 3), each fault guarded (a fault is a no vote
+  for that native); where the vote says same place, the guard keeps the pre-0.1.22 behaviour. The same-interior
+  stall move does not depend on the interior test. No cross-map chases: a target more than 1.5 x Pursuit Radius
+  from you still ends `out of range`.
+- **The fear fix (0.1.23-0.1.25) is unverified in game.** The four fear reads and the two calm calls
+  (`SET_PED_FLEE_ATTRIBUTES`, `_SET_ENTITY_THREAT_TIER`) are new natives for this addon; each is fault guarded,
+  and a fault logs `native <name> ... faulted` and switches that native off for the session. The flee mask
+  (11 bits, 0x7FF) and the threat tier meaning were read from the game's native code, not confirmed in play.
 - Twelve hostiles are added per scan at most, with a foe list cap of 24.
 - Only one guard set at a time: the built-in Bodyguards or this addon.
 - Hardcoded combat ids are only valid for game build 1794606036; other builds fall back to unarmed/simple behaviour
@@ -174,7 +200,7 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 
 ## Troubleshooting
 
-- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.21 ready (Kerosene <ver>, ABI <host major>.<host
+- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.25 ready (Kerosene <ver>, ABI <host major>.<host
   minor>, game <build>)` (stock 0.14.5 hosts run ABI 1.3; the addon itself declares ABI 1.2). If that line is missing,
   the addon did not load: check the ABI, that Kerosene is 0.14.5-alpha or later, and that the `.asi` is directly in
   `mods\`.
@@ -189,13 +215,13 @@ You need Visual Studio with the C++ desktop workload (x64 tools) and the Windows
 
 - `build.bat` builds `build\BodyguardsPlus.asi` with `/W4 /O2 /MT` (static CRT).
 - It uses the **vendored** addon header at `include\kerosene_addon.h` (World-API fork ABI 1.21 on upstream
-  0.14.5-alpha; stock 1.3 prefix + fork tail) and the **vendored** ViceHook SDK at `third_party\vicehook\` (from
+  Kerosene 0.15.0-alpha: official 1.4 fields first, then the fork World API) and the **vendored** ViceHook SDK at `third_party\vicehook\` (from
   Kerosene v0.15.0-alpha, ViceHook 0.33.0; `ViceHook.lib` is regenerated from `ViceHook.def` into `build\`). No
   external paths are needed.
 - Override with environment variables if you keep your own copies: `KEROSENE_INCLUDE` (a folder containing
   `kerosene_addon.h`) and `VICEHOOK_SDK` (a folder containing `inc\natives.h` and `ViceHook.def` or `ViceHook.lib`).
-- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.21.zip`, prints its SHA-256 and writes
-  `dist\kerosene-bodyguards-plus-v0.1.21.zip.sha256`.
+- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.25.zip`, prints its SHA-256 and writes
+  `dist\kerosene-bodyguards-plus-v0.1.25.zip.sha256`.
 
 The build can run on a clean machine because the SDK headers are vendored. It still needs a real Visual Studio C++
 toolchain; the GitHub-hosted `windows-latest` runner has one, but no CI workflow is shipped with this pre-release.
