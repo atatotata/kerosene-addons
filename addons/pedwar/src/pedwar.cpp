@@ -1805,7 +1805,8 @@ double g_surgeBelowSince = -1.0;  // g_elapsed when wanted first read below 5 st
 double g_surgeFootTimer = 0.0, g_surgeVehTimer = 0.0, g_surgeAirTimer = 0.0, g_surgeScanTimer = 0.0;
 double g_surgeLogAt = -1e9, g_surgeScanLogAt = -1e9;
 double g_surgeOnAt = 0.0, g_surgeSeconds = 0.0;
-bool g_surgeNoPartnerLogged = false, g_surgePausedLogged = false, g_surgeRoomLogged = false;
+bool g_surgeNoPartnerLogged = false, g_surgePausedLogged = false;
+bool g_surgeFootRoomLogged = false, g_surgeCarRoomLogged = false, g_surgeAirSkipLogged = false;
 int g_surgeStarts = 0, g_surgeCars = 0, g_surgeAir = 0, g_surgeRearmQueued = 0;
 int g_surgeWaveSerial = 0;
 std::atomic<int> g_surgeWaves{0};    // wave worker increments when a surge wave finishes
@@ -6602,14 +6603,20 @@ int waveReservePending() {
     std::lock_guard<std::mutex> lock(g_waveReserveMutex);
     return g_waveReserveCount;
 }
+// 5-star gang surge: while it is active, keep a few slots free for its own armored cars and aircraft. Every spawn
+// and adoption path goes through spawnRoom(), so subtracting the reserve here stops foot/normal waves, recruits,
+// allies and wanted-cop adoption from filling the last slots; updateSurgeVehicles adds it back for its own checks.
+int surgeVehicleReserve() {
+    return wanted_surge::vehicleReserveSlots(g_warActive && g_warWantedSurge && g_surgeActive);
+}
 // 0.5.13 review M1: one shared room formula for every spawn / adoption check: cap minus every owned ped (fighters,
 // pending spawns), cleanup in flight, pending car/air/transport/moving crews, in-flight foot-wave/relocate peds
-// (waveReservePending) and the combined truce + wanted-cop slot reserve.
+// (waveReservePending), the combined truce + wanted-cop slot reserve and the surge vehicle reserve.
 int spawnRoom(int cap) {
     // 0.5.13 review 10: shared formula also subtracts peds asked of in-flight ally spawn jobs.
     return cap - ownedPedCount() - g_cleanupPending.load() - carCrewPending() - airCrewPending() -
         transportCrewPending() - movingCrewPending() - waveReservePending() - truceReserveSlots(cap) -
-        g_allyInFlight.load();
+        g_allyInFlight.load() - surgeVehicleReserve();
 }
 const char* intensityName() {
     return g_intensity == 0 ? "Skirmish" : (g_intensity == 1 ? "Brawl" : "Warzone");
@@ -7516,14 +7523,16 @@ void slotUsageText(char* out, size_t cap, bool limitHit = false) {
     reserveSplit(g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit()), reserveTruce, reserveWanted);
     // 0.5.13 review M1: peds a foot-wave / relocate / deploy job still has to spawn are counted too.
     const int waveReserve = waveReservePending();
-    const int accounted = owned + cleanup + car + air + transport + moving + waveReserve + reserveTruce + reserveWanted;
+    const int surgeVehReserve = surgeVehicleReserve();
+    const int accounted = owned + cleanup + car + air + transport + moving + waveReserve + reserveTruce + reserveWanted +
+                          surgeVehReserve;
     std::snprintf(out, cap,
                   "slot usage: accounted %d/%d = fighters %d alive (%d recruited) + %d dead awaiting despawn (%d "
                   "recruited) + %d pending spawns + %d cleanup in flight + %d car crews + %d air crews + %d "
                   "transport crews + %d moving crews + %d wave peds in flight + %d reserved for truce police + %d "
-                  "reserved for wanted cops",
+                  "reserved for wanted cops + %d reserved for surge vehicles",
                   accounted, worldPedLimit(), live, recruits, dead, deadRecruits, pending, cleanup, car, air,
-                  transport, moving, waveReserve, reserveTruce, reserveWanted);
+                  transport, moving, waveReserve, reserveTruce, reserveWanted, surgeVehReserve);
     if (limitHit) {
         char extra[64];
         const int unaccounted = worldPedLimit() - accounted;
@@ -7540,7 +7549,7 @@ void noteSpawnLimit() {
     const bool first = !g_spawnLimitHit.exchange(true);
     if (!first && g_elapsed - g_slotLogTimer < 30.0) return;
     g_slotLogTimer = g_elapsed;
-    char usage[384];
+    char usage[512];
     slotUsageText(usage, sizeof usage, true);
     if (first)
         logf(KEROSENE_LOG_WARNING,
@@ -9193,7 +9202,7 @@ void carSpawnJob(void* user) {
     if (made < 0 || !handleValid(veh)) {
         if (made == KEROSENE_LIMIT) {
             if (!g_carLimitHit.exchange(true)) {
-                char usage[384];
+                char usage[512];
                 slotUsageText(usage, sizeof usage, true);
                 logf(KEROSENE_LOG_WARNING, "car: Kerosene's vehicle or ped limit reached; skipping the wave; %s",
                      usage);
@@ -12799,7 +12808,7 @@ void drainMoving() {
                 } else if (r.failReason == 3) {
                     if (r.limit) {
                         if (!g_movingLimitHit.exchange(true)) {
-                            char usage[384];
+                            char usage[512];
                             slotUsageText(usage, sizeof usage, true);
                             logf(KEROSENE_LOG_WARNING,
                                  "moving: Kerosene's vehicle or ped limit reached; skirmish skipped; %s", usage);
@@ -13218,6 +13227,9 @@ void updateMoving(double dt) {
 
 void updateCarWaves(double dt) {
     if (movingRollingActive()) return;  // 0.5.7: rolling moving war pauses car and transport waves
+    // 5-star gang surge: its own armored car waves replace normal car/transport waves while it is active, so
+    // normal cars neither compete for the vehicle slots nor spend the surge vehicle ped reserve.
+    if (g_warActive && g_warWantedSurge && g_surgeActive) return;
     const bool anyTransport =
         g_trBoatWaves || g_trDropWaves || g_trPlaneWaves || g_trTrainWaves;
     if ((!g_carWaves && !anyTransport) || !hasCars()) return;
@@ -13274,7 +13286,7 @@ void updateCarWaves(double dt) {
         else if (slots <= 0)
             logf(KEROSENE_LOG_INFO, "car wave skipped: max cars alive (%d/%d)", activeCars, maxCars);
         else {
-            char usage[320];
+            char usage[512];
             slotUsageText(usage, sizeof usage);
             logf(KEROSENE_LOG_INFO, "car wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
         }
@@ -13379,6 +13391,8 @@ void updateCarWaves(double dt) {
 // 0.4.1: aircraft run on their own timer (the car-wave interval, offset by half an interval), their own slot vs
 // Max aircraft, and the ped budget. They no longer piggyback on a car wave, so a car skip cannot starve them.
 void updateAirWaves(double dt) {
+    // 5-star gang surge: its own armed Valkyrie waves replace normal air waves while it is active.
+    if (g_warActive && g_warWantedSurge && g_surgeActive) return;
     if (!g_escAircraft || !g_escalation || !hasAircraft()) return;
     // 0.5.13 M1: the whole air-wave timer is gated on the war's Max tier snapshot. Below 3 the ramp can never
     // reach tier 3, so there is nothing to spawn: no timer, no periodic skip log (startWar notes it once).
@@ -13410,7 +13424,7 @@ void updateAirWaves(double dt) {
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
     const int room = spawnRoom(cap);  // 0.5.13 review M1: shared formula
     if (room < kAirCrewWanted) {
-        char usage[320];
+        char usage[512];
         slotUsageText(usage, sizeof usage);
         logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
         return;
@@ -15068,7 +15082,9 @@ void startWar() {
     g_surgeSeconds = 0.0;
     g_surgeNoPartnerLogged = false;
     g_surgePausedLogged = false;
-    g_surgeRoomLogged = false;
+    g_surgeFootRoomLogged = false;
+    g_surgeCarRoomLogged = false;
+    g_surgeAirSkipLogged = false;
     g_surgeStarts = 0;
     g_surgeWaves.store(0);
     g_surgeSpawned.store(0);
@@ -18203,6 +18219,8 @@ void pursuitPass(double dt) {
 void updateWaves(double dt) {
     if (!g_waves) return;
     if (movingRollingActive()) return;  // 0.5.7: rolling moving war pauses foot waves
+    // 5-star gang surge: its own foot waves replace normal foot waves while it is active.
+    if (g_warActive && g_warWantedSurge && g_surgeActive) return;
     // 0.5.3: hitting Kerosene's ped limit only ended that wave; the next interval retries (the old permanent
     // g_spawnLimitHit return here deadlocked Endless wars with one faction at 0 alive).
     g_waveTimer += dt;
@@ -18220,7 +18238,7 @@ void updateWaves(double dt) {
         if (!g_waveSkipLogged || g_elapsed - g_slotLogTimer >= 30.0) {
             g_waveSkipLogged = true;
             g_slotLogTimer = g_elapsed;
-            char usage[320];
+            char usage[512];
             slotUsageText(usage, sizeof usage);
             logf(KEROSENE_LOG_INFO, "wave skipped: alive %d/%d, owned %d/%d; %s", alive, g_effectiveMaxAlive, owned,
                  g_effectiveCap, usage);
@@ -18852,7 +18870,11 @@ int wantedReserveWant() {
     for (int i = 0; i < g_planCount && i < kMaxFactions; ++i)
         if (wantedAssistFaction(i)) { partner = true; break; }
     if (!partner) return 0;
-    return std::max(0, kWantedReserveCops - wantedCopsAlive());
+    // 5-star gang surge: release the wanted-cop reserve while the surge runs. Left held (seen live at cap 48) the
+    // two unused slots blocked both armored-car and aircraft room checks; wanted cops may still be adopted from
+    // free room above the surge vehicle reserve because spawnRoom() subtracts that reserve.
+    const int normal = std::max(0, kWantedReserveCops - wantedCopsAlive());
+    return wanted_surge::wantedReserveWithSurge(normal, g_warActive && g_surgeActive && g_warWantedSurge);
 }
 // 0.5.13 (B): the two reserves share ONE budget, both capped together at half the war cap (so a tiny Max total
 // peds still leaves room to spawn and nothing deadlocks): truce takes what it wants up to cap/2, wanted cops get
@@ -22784,10 +22806,12 @@ void updateSurgeFoot(double dt) {
     const int roomTotal = spawnRoom(g_effectiveCap);
     const int count = std::min(wanted_surge::footBatch(lvl), std::min(roomWave, roomTotal));
     if (count <= 0) {
-        if (!g_surgeRoomLogged) {
-            g_surgeRoomLogged = true;
-            logf(KEROSENE_LOG_INFO, "surge: wave skipped, no room (alive %d/%d, owned %d/%d)", alive,
-                 g_effectiveMaxAlive, ownedPedCount(), g_effectiveCap);
+        if (!g_surgeFootRoomLogged) {
+            g_surgeFootRoomLogged = true;
+            logf(KEROSENE_LOG_INFO,
+                 "surge: foot wave skipped, no room (alive %d/%d, owned %d/%d, room %d after %d kept for surge "
+                 "vehicles)",
+                 alive, g_effectiveMaxAlive, ownedPedCount(), g_effectiveCap, roomTotal, surgeVehicleReserve());
         }
         return;
     }
@@ -22863,7 +22887,9 @@ void surgeStart() {
     g_surgeRearmCursor = 0;
     g_surgeRearmComplete = false;
     g_surgePausedLogged = false;
-    g_surgeRoomLogged = false;
+    g_surgeFootRoomLogged = false;
+    g_surgeCarRoomLogged = false;
+    g_surgeAirSkipLogged = false;
     g_surgeScan = SurgeScanState();
     g_huntAmbientCount = 0;
     // The surge never coexists with a police truce: end an active truce first ("5-star gang surge").
@@ -22949,6 +22975,7 @@ void updateWantedSurge(double dt) {
 // Air: one armed Valkyrie every 24 s (5 stars) / 18 s (6+), active aircraft < 2, leaving cap, total < 12.
 void updateSurgeVehicles(double dt) {
     if (!g_warActive || !g_surgeActive || !g_api) return;
+    const bool surgeOn = g_warActive && g_warWantedSurge && g_surgeActive;
     const int lvl = wanted_surge::level(g_wantedSnap.wanted) >= 2 ? 2 : 1;
     const KeroVec3 centre = surgePlayerOrZoneCentre();
     if (hasCars()) {
@@ -22967,12 +22994,16 @@ void updateSurgeVehicles(double dt) {
                     const char* fallback = nullptr;
                     const char* name = pickCarWaveModel(FT_GANG, wanted_surge::kSurgeTier, faction, &fallback);
                     const int crew = carWaveCrew(FT_GANG, wanted_surge::kSurgeTier, name);
-                    const int room = spawnRoom(g_effectiveCap);
+                    // spawnRoom() subtracts the surge vehicle reserve for foot/other spawns; add it back for the
+                    // surge's own ground and air waves.
+                    const int room = wanted_surge::vehicleRoomFromReported(spawnRoom(g_effectiveCap), surgeOn);
                     if (room < crew + 1) {
-                        if (!g_surgeRoomLogged) {
-                            g_surgeRoomLogged = true;
-                            logf(KEROSENE_LOG_INFO, "surge: car wave skipped, no room (owned %d/%d, crew %d)",
-                                 ownedPedCount(), g_effectiveCap, crew);
+                        if (!g_surgeCarRoomLogged) {
+                            g_surgeCarRoomLogged = true;
+                            logf(KEROSENE_LOG_INFO,
+                                 "surge: car wave skipped, no room (owned %d/%d, crew %d, free room %d, %d kept "
+                                 "for surge vehicles)",
+                                 ownedPedCount(), g_effectiveCap, crew, room, surgeVehicleReserve());
                         }
                         break;
                     }
@@ -23022,7 +23053,7 @@ void updateSurgeVehicles(double dt) {
                 else ++airActive;
             }
             const int totalVeh = totalWorldVehicles();
-            const int room = spawnRoom(g_effectiveCap);
+            const int room = wanted_surge::vehicleRoomFromReported(spawnRoom(g_effectiveCap), surgeOn);
             const int faction =
                 (airActive < 2 && airActive + airLeaving < 2 + kAirLeavingCap && totalVeh < kVehicleHardCap &&
                  room >= kAirCrewWanted)
@@ -23071,6 +23102,12 @@ void updateSurgeVehicles(double dt) {
                 } else {
                     logf(KEROSENE_LOG_INFO, "surge: armed air wave (%s) for faction %d", name, faction);
                 }
+            } else if (!g_surgeAirSkipLogged) {
+                g_surgeAirSkipLogged = true;
+                logf(KEROSENE_LOG_INFO,
+                     "surge: air wave skipped (active %d, leaving %d, vehicles %d/%d, free room %d, crew %d, "
+                     "partner %d)",
+                     airActive, airLeaving, totalVeh, kVehicleHardCap, room, kAirCrewWanted, faction);
             }
         }
     }

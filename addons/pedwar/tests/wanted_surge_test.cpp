@@ -81,6 +81,38 @@ int main() {
     CHECK(launcherFreqForDraw(-1, true) == 2);
     CHECK(launcherFreqForDraw(5, true) == 2);
 
+    // Surge vehicle reserve: 0 when off, 7 slots when on; wanted reserve is released to 0 while the surge runs;
+    // vehicles add the reserve back to spawnRoom()'s reported room (never below 0).
+    CHECK(vehicleReserveSlots(false) == 0);
+    CHECK(vehicleReserveSlots(true) == 9);
+    CHECK(wantedReserveWithSurge(2, false) == 2);
+    CHECK(wantedReserveWithSurge(2, true) == 0);
+    CHECK(wantedReserveWithSurge(0, false) == 0);
+    CHECK(wantedReserveWithSurge(-3, false) == 0);
+    CHECK(vehicleRoomFromReported(0, false) == 0);
+    CHECK(vehicleRoomFromReported(0, true) == 9);
+    CHECK(vehicleRoomFromReported(2, true) == 11);
+    CHECK(vehicleRoomFromReported(-9, true) == 0);
+    CHECK(vehicleRoomFromReported(-11, true) == 0);
+    CHECK(vehicleRoomFromReported(-2, false) == 0);
+    // Worst-case surge plan at the default 48 cap (default crew 3): foot leaves 9 free. Car 1 needs room >= 4 and
+    // reserves 3, car 2 still sees room 6 and reserves 3, then the aircraft sees the remaining 3 and posts.
+    int freeAfterFoot = 9;
+    int reportedWithFoot = freeAfterFoot - 9;
+    int carRoom = vehicleRoomFromReported(reportedWithFoot, true);
+    CHECK(carRoom == 9);
+    CHECK(carRoom >= 3 + 1);
+    int roomAfterCar1 = carRoom - 3;
+    CHECK(roomAfterCar1 >= 3 + 1);
+    int roomAfterCar2 = roomAfterCar1 - 3;
+    CHECK(roomAfterCar2 >= 3);
+    // Crew 4: the first car (needs 5, reserves 4) leaves 5, so a second crew-4 car also passes its check and
+    // reserves 4, leaving 1: the aircraft then waits for a slot to open instead of posting on the same pass.
+    int crew4CarRoom = vehicleRoomFromReported(0, true);
+    CHECK(crew4CarRoom >= 4 + 1);
+    int crew4AfterTwoCars = crew4CarRoom - 4 - 4;
+    CHECK(crew4AfterTwoCars < 3);
+
     // Keep wanted down suppression: armed Wanted backup or armed surge suppresses it; neither keeps it on.
     CHECK(!suppressesKeepWantedDown(false, false));
     CHECK(suppressesKeepWantedDown(true, false));
