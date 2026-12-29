@@ -8,8 +8,9 @@ constexpr double kSurgeGraceS = 5.0;          // grace after wanted drops below 
 constexpr float kScanMinRadius = 200.f;       // law scan radius never smaller than this (wider than the backup radius)
 // Ped slots kept free for the surge's own ground and air waves while it is active. At the default car crew of 3
 // this covers two armored cars (the car post check wants crew+1 = 4; 9 -> 6 -> 3 after their two 3-slot reserves)
-// plus one aircraft crew (its post check asks for crew slots only, room >= 3, no +1). With a crew-4 car setting
-// the two cars can reserve 8 of the 9 and the aircraft waits for a slot to open. Foot, normal waves, recruits,
+// plus one aircraft crew (its post check asks for crew slots only, room >= 3, no +1). With crew-4 cars each needs
+// room >= 5 and reserves 4; two can reserve 8 of the 9, so the aircraft waits until at least 3 free slots exist
+// above the reserve (11 free). Foot, normal waves, recruits,
 // allies and wanted-cop adoption all go through spawnRoom(), so the reserve is subtracted there; surge vehicles
 // add it back.
 constexpr int kSurgeVehicleReserve = 9;
