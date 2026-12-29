@@ -72,11 +72,23 @@ and safety caps are all menu settings and are saved between sessions.
   one war-start log); Police truce reserves ped slots for its police; Wanted backup works in any formation
   with a partner and does not adopt in Target role (unless the wanted alliance is active: then every partner gang
   helps against wanted cops in Target and Join faction A too); tier upgrades swap a fighter to the new tier gun with a fresh finite budget (see [Escalation](#escalation)).
+- **Story partner safety (0.5.13-dev, unverified in game)** - at war start (immediately when she is within 60 m of
+  the player, otherwise within about a second) and about once a second after, the addon finds Jason or Lucia (the
+  lead model the player is not using) by handle and gives every owned side towards her group the same relation it
+  has towards the player (NEUTRAL for a side hostile to the player by role) through the host's `partner_side_relation`;
+  if her group is the player's nothing is written because the player relations already cover her. It never adopts,
+  recruits, orders or targets her or a vehicle she is in, and adopted ambient peds have their side read back and a
+  mismatch logged and counted. As a fallback, fighters of a side friendly to the player that are in combat next to
+  her (or in her car) while she is in combat or just hurt and no enemy fighter is nearby are corrected like a
+  fighter attacking the player; Target role does not correct. Older hosts without `partner_side_relation` get the
+  earlier protections only, with one log line and `API missing` in the summary.
 - **Anti-air (gangs)** - when an enemy aircraft comes within range (and the war's Max tier is 3+), the nearest gang fighters pick up launchers and
   engage it (an Escalation toggle, on by default). Gunners keep their slot while alive and are ordered at the
-  aircraft only while the launcher is in hand (up to 3 re-equip tries, then the role ends and the fighter returns to
-  normal orders). A launcher fighter with no aircraft or vehicle target still fights normal targets and may fire
-  the launcher at people on foot. They follow the truce rule (no shooting partner aircraft during a police truce).
+  aircraft only while the launcher is in hand; re-equips are bounded (3 per role, 8 per war, never reset by
+  confirmation) and a spent budget ends the role after a short grace or two empty-handed reads, restoring the
+  fighter's ordinary gun with a longer cooldown (unverified in game). A launcher fighter with no aircraft or vehicle target still fights normal targets and may fire
+  the launcher at people on foot. During a police truce anti-air crews may target a rival partner gang's aircraft
+  (not their own, same-camp or player-allied factions); ground relations and the truce itself are unchanged.
 - **Finite ammo (0.5.5)** - every armed fighter can be given a limited ammo budget (60, 120, 240 or 480 rounds) and
   switches to melee, retreat or resupply at the anchor when empty. See [Finite ammo](#finite-ammo).
 - **Female-only and male-only factions (0.5.5)** - each faction slot can be restricted to female or male models.
@@ -373,10 +385,13 @@ Addons > Ped War
     Upgrade existing fighters        re-arm living fighters when the tier rises; with Finite Ammo each gets the
                                      new tier gun and a fresh finite budget (details under Escalation in README)
                                      (default on)
+    Launcher frequency               Low (10%) | Normal (20%) | High (30%): share of the tier-4 primary draw that
+                                     is a launcher; ordinary guns keep their proportions. Applies to later draws;
+                                     police and allied factions use the same draw (default Normal)
     ---- Aircraft ----
     Aircraft                         send an air wave once the war reaches tier 3 (needs Escalation and Max
                                      tier 3+; default off; needs the air World API)
-    Max aircraft                     1-2 alive at once (default 1)
+    Max aircraft                     1-2 active at once (default 1); leaving ones take no slot (Max + 2 total)
     Aircraft behaviour               Circle & shoot | Land & rappel (default Circle & shoot)
     Anti-air (gangs)                 gang factions put rocket gunners on incoming aircraft while Escalation
                                      is on and Max tier is 3 or more (default on)
@@ -424,7 +439,7 @@ Addons > Ped War
                                      the area to trigger (default 4; takes effect next war)
     Truce holdouts                   0% | 10% | 25% | 40% of each gang keeps fighting during a truce (default
                                      25%; takes effect next war)
-    Manhunt                          fighters run at their enemies during a truce and in Ally assist (default off)
+    Manhunt                          fighters run at their enemies during a truce and in Ally assist; new police in the truce area are hunted too (default off)
     Truce area                       Warzone only | 100 m | 200 m | 300 m around the zone centre where police
                                      count for the truce and truce police are kept; never smaller than the
                                      war zone (default 200 m; takes effect next war; needs World API 1.13 for
@@ -461,6 +476,8 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
 
 
 ## How it fights
+
+**Launchers indoors (0.5.13-dev, unverified in game).** On a World API 1.21 host, ground fighters who carry a launcher (anti-air gunners, vehicle busters and random tier-4 launcher carriers) put the launcher away indoors and use an ordinary gun instead, then get the launcher back outdoors with the rounds they had left. Two agreeing reads (about 1.5 s to start switching on entry, 2 s to switch back) and a 6 s minimum gap keep doorways from causing constant switching; an unknown read changes nothing and the remembered ordinary gun is reused next time, with its own rounds. With Finite Ammo on, a launcher with 0 rounds left is not given back (no free rocket) and the role ends; with Finite Ammo off rounds are not tracked and the launcher comes back with the normal amount. Any launcher give indoors (spawn, anti-air or buster arm, upgrade, repair, re-arm) is held back by the same check (only a spawned fighter is owed a launcher), and an older host keeps the previous behaviour.
 
 - All spawning happens on Kerosene's worker fiber through `post_job`; the tick never waits. Each job spawns at
   most 3 fighters and posts itself again for the rest, so no single job deploys a whole war.
@@ -551,9 +568,14 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   (`0x1FEF3CBD`, the Hauners H-AT Kerosene's Heavy set uses, then `0xBC1A27DB`; the old
   `0x86F4CC1D`/`0xFFE8A461` hashes are not giveable to peds in this build). Any hash that
   fails three gives is blacklisted and skipped, and gunners fall back to `ped_arm_set` Heavy
-  without retrying. Only hostile aircraft count: hostility uses the truce/holdout-aware
+  without retrying. Only hostile aircraft that are not flying out after their drop count: hostility uses the
+  truce/holdout-aware
   `areEnemiesEx`, so a truce that starts mid-engagement makes partner gangs drop each other's
-  aircraft on the next 3 s pass (truce police traffic stays a valid target). **Stable crew
+  aircraft on the next 3 s pass (truce police traffic stays a valid target). Anti-air alone also
+  treats a rival partner gang's aircraft as hostile during a police truce (a separate helper;
+  `areEnemiesEx`, ground orders and the truce are unchanged; same-camp gangs, factions allied to
+  the player and the player's own aircraft stay excluded; the targeted aircraft's own faction
+  still sees the gunner as neutral on the ground). **Stable crew
   (0.5.13-dev):** valid living gunners keep their slot; only empty slots (dead, released, gone
   or no longer holding a launcher role) are filled with the nearest eligible fighter that is
   not already a gunner, and only newly added gunners get an arm job. A re-picked gunner keeps a
@@ -565,16 +587,30 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   gone. **Engaging:** every 3 s each gunner is ordered `ped_fight` onto the live pilot's ped
   handle (the pilot is re-read from the aircraft; the old vehicle-handle fallback always
   answered `KEROSENE_BAD_HANDLE` because `ped_fight` takes a taskable ped only; the pilot target is only a ped
-  that belongs to that aircraft's own `crew[]`). The order is only issued while the tracked launcher is the weapon
-  in hand: with finite ammo the tracker must hold the launcher hash (`ped_ammo_get(ped, launcherHash) == OK`) and
-  the weapon in hand must be that tracked gun (`ped_ammo_get(ped, 0) == OK`) - the weapon-0 read alone also answers
-  OK for a tracked rifle, so it is never trusted by itself. If another weapon is in hand the gunner is not ordered
-  to fight that pass and a worker re-equip (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) puts the tracked
-  launcher back in hand with no refill. Re-equips are bounded: at most 3 attempts per role assignment (reset only
-  by a confirmed in-hand read); after the last one the role ends as a failed launcher role and the fighter
-  returns to normal orders (see below). The off-hand `ped_fight` on foot targets still has whatever weapon the game
-  leaves in hand, so a launcher may be fired at people on foot when the game keeps it out; there is no API to force
-  the holster. A dry gunner goes through When Empty instead (see [Finite ammo](#finite-ammo)). Whether the rockets
+  that belongs to that aircraft's own `crew[]`). The launcher stays tracked by hash; the weapon-0 read (OK only
+  while that tracked gun is in hand; its return code 11 = another gun or unarmed, 2 = no held value, is logged)
+  confirms it and feeds the log, but is not taken as proof the launcher is lost (0.5.13-dev, unverified in game):
+  the addon cannot see which other gun is held, so a missed read is recorded as "not in hand", not as a proven
+  cause. A worker re-equip (`ped_give_weapon(hash, 0, 1)` only, no `ped_ammo_set`) is queued while he is not
+  holding it, at most 3 per role assignment (reset only when tracked launcher rounds go down, i.e. the launcher
+  really fired) and 8 per war (never reset).
+  Once the budget is spent the gunner keeps the aircraft order only for a short grace (8 s) or until two counted
+  pass reads with no held value at all (counted reads at least 1.5 s apart); then the role ends through the
+  failed-role path with a 120 s cooldown (also used when the third re-equip itself fails, since the budget is
+  spent then) and the normal restore runs (saved rounds carried), so he never stays on a sidearm in a crew slot.
+  At most 6 new
+  gunners are picked per aircraft per war, and a fighter at the 8-per-war
+  cap is never picked again. Vehicle busters (and any ex-gunner who still tracks a launcher outside a crew) get
+  the same upkeep from one 3 s periodic pass (`launcherRoleUpkeepPass`) whatever orders they get; with no vehicle
+  target in range only "nothing in hand" is acted on, so a buster holding another gun never spends budget or
+  starts the grace for that. A buster without the launcher in hand gets no vehicle order (his normal foot
+  order runs). New log lines (0.5.13-dev): `launcher hold: ... not in hand: episode ...`, at most every 10 s per
+  fighter, with fighter id, role, seconds since the last in-hand read, how long after that read the first missed
+  read came and the target distance then, the weapon-0 return code (0 tracked launcher in hand, 11 another gun or
+  unarmed, 2 nothing in hand), last order kind and age, target kind and distance, tracked rounds, in-vehicle and
+  in-combat flags; and a war summary `launcher hold: lost, recovered, replaced, re-equip budget spent, launcher
+  rounds fired` (a drop in tracked rounds is counted as fired; a baseline that rises on a refill is not). A dry gunner goes through When Empty instead (see
+  [Finite ammo](#finite-ammo)). Whether the rockets
   hit the aircraft is up to the game. A crew whose aircraft is gone or has no valid pilot is held for a 10 s grace
   before it is released, so a short gap causes no crew churn and no role ends; an aircraft that still exists but is
   no longer hostile (truce, alliance) is different: the crew is released at once (not a failure, no
@@ -678,11 +714,17 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   rappel the seat marker clears before the ground arm item and he is a normally capped Fighter). No API can clear a seated passenger's old order (limit).
 - A friendly AA gunner on foot who targets the player is cleared with the normal wrapper and re-ordered at his
   aircraft next tick (role ends if no valid aircraft). Launcher re-equips have a per-fighter, per-war total cap of 8
-  (not reset by confirmation): each cycle added an untracked round; at 8 the role ends via the failure path, once logged.
+  (never reset) and 3 per role assignment (reset only when tracked launcher rounds drop, i.e. the launcher really
+  fired); when the budget is spent the role is kept only for an 8 s grace or until two counted pass reads (at
+  least 1.5 s apart) find nothing in hand, then it ends through the failed-role path (restore with saved rounds,
+  120 s cooldown, also on a failed third re-equip), at most 6 new gunners are picked per aircraft, a fighter at
+  the per-war cap is never picked as a gunner again, and busters outside an anti-air crew get their upkeep from
+  the 3 s `launcherRoleUpkeepPass` with no-target mode acting only on "nothing in hand" (unverified in game).
 - The wave gate (`aliveWithin`) excludes adopted truce police / wanted cops (the total cap still counts them);
   a truce with no deaths for 60 s logs a diagnostic line.
 - Seat combat (ABI 1.17, `ped_vehicle_combat`, needs Kerosene header 73ee304): each aircraft passenger (not the pilot) gets vehicle combat on after side/combat style, so DoDrivebys + UseVehicle are enabled for his seat; it is turned off again when he rappels and becomes an ordinary fighter, before his first ground order (and the seated-uncapped marker is cleared first). Firing from the seat is unverified in game. A missing call or a failure is logged once per war and passengers keep plain ped_fight orders. Car, boat and moving-war crews are NOT given it (LeaveVehicles off could stop them dismounting; they show the same seated-firing symptom in principle but untested). Whether the game actually fires from a helicopter seat is unverified in game. The war summary prints living passengers of live aircraft with seat combat on at end and failed calls. Car, boat and moving-war crews show the same seated-firing symptom in principle (armed the same way without vehicle-combat attributes) but were not changed.
-- Seat guns (0.5.13-dev, build-validated only, not verified in game): each aircraft passenger (never the pilot; the pilot and car, boat and moving-war crews are unchanged) first tries a stronger gun and falls back to the normal T2-capped seat gun. Order: AdB M350, then Kozlov KZ-59, then Duke 556 (aircraft only spawn at tier 3 and up). Each candidate is tried once per passenger: the game is given the gun, the held weapon is read after a 3 s settle, and if that read is not "held" the gun is re-equipped once and read again about 1 s later. "Held" keeps the gun. Only the second read, with a successful re-equip, can be "no" (refused: another gun is in hand); empty hands give no held value, which is "unknown" like anything else and never condemns a gun. A refused gun is skipped for later aircraft only after two different aircraft refused it this session (two passengers of one helicopter count once; air seats only; ground fighters are unaffected), and the skip is logged. After the list, or after 25 s from spawn, the passenger gets the normal seat gun once; late trials are dropped. Landing, rappel, death, war stop and old hosts leave no tracking behind, and passengers end untracked with the game's own ammo. Logs: one line per verdict `air N: seat S seat gun <name> (<hash>): held yes|no|unknown (read rc A then B, re-equip rc E, give rc G, track rc T)` (-1 = not taken), the skip line, and a war summary of held, refused, unknown, normal seat gun and skipped. Seat use of rifles/MGs is unverified in game.
+- Seat guns (0.5.13-dev, build-validated only, not verified in game): each aircraft passenger (never the pilot; the pilot and car, boat and moving-war crews are unchanged) first tries a stronger gun and falls back to the normal T2-capped seat gun. Order: AdB M350, then Kozlov KZ-59, then Duke 556 (aircraft only spawn at tier 3 and up). Each candidate is tried once per passenger: the game is given the gun, the held weapon is read after a 3 s settle, and if that read is not "held" the gun is re-equipped once and read again about 1 s later. "Held" keeps the gun. Only the second read, with a successful re-equip, can be "no" (refused: another gun is in hand); empty hands give no held value, which is "unknown" like anything else and never condemns a gun. A refused gun is skipped for later aircraft only after two different aircraft refused it this session (two passengers of one helicopter count once; air seats only; ground fighters are unaffected), and the skip is logged. After the list, or after 25 s from spawn, the passenger gets the normal seat gun once; late trials are dropped. Landing, rappel, death, war stop and old hosts leave no tracking behind, and passengers end untracked with the game's own ammo. Logs: one line per verdict `air N: seat S seat gun <name> (<hash>): held yes|no|unknown (read rc A then B, re-equip rc E, give rc G, track rc T)` (-1 = not taken), the skip line, and a war summary of held, refused, unknown, normal seat gun and skipped. Seat use of rifles/MGs is unverified in game. 0.5.13-dev seat gun check and seat audit (build-validated only, not verified in game; no claim that shotguns are fixed): Ped War's own handling hands a seated aircraft passenger only one of the allowed seat guns (M350, KZ-59, Duke 556 or VF5 SMG), with the VF5 tried first for any fallback or repair, and never a shotgun, launcher, sidearm or unmanaged loadout from the game's arm sets. After the gun is confirmed held or given, it is re-read about every 5 s; a missing gun gets up to three quick re-equips, then one switch to the VF5 if it was another gun, then a quiet slow re-equip every 30 s, and the passenger is never capped to finite ammo. About 2 s after spawn every seat is read again; a living passenger read outside the aircraft on two reads at least 1 s apart is despawned and removed from the crew count, while a dead passenger is left to the normal cleanup. A known wrong gun in hand cannot be removed here because the addon cannot read which gun is held, and the host's weapon-removal call only confirms the requested gun is gone but may take another weapon of the same carry class along the way; that needs a host change.
+- Air approach (0.5.13-dev, build-validated only, not verified in game): aircraft use their real spawn point until the first position read (an aircraft still in approach mode with no position read after 10 s gets the circle task once, logged once, instead of waiting), and **Land & rappel** only starts approaching, issues LAND and drops on fresh reads (below 15 m within 25 m of the anchor; a blocked anchor still falls back to **Circle & shoot** with nobody dropped). Landing limits scale with distance, height and speed, extend while altitude really falls and are capped (worst case 100 s per attempt). The circle centre is clamped near the live zone centre (zone radius plus 50 m, or the zone centre with no enemy), and a circling aircraft beyond zone radius plus 150 m horizontally for 18 s leaves through the normal leave path and frees its slot. **Air stay (0.5.13-dev, build-validated only, not verified in game):** the drift leave is measured horizontally only, and the timer is held while a living passenger gunner is in combat with a target within 300 m and the aircraft is within the drift bound plus 300 m horizontally (500 m at a 50 m zone). The leave line and telemetry log horizontal distance and altitude separately. The valkyrie keeps its pilot and two gunners; the host now retries a passenger who did not take his seat in another free seat on air crews only (host change), and an older host keeps the seat audit behaviour.
 
 ## Manhunt (0.5.13-dev, build-validated only, not verified in game)
 
@@ -727,6 +769,16 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 - **Logs**: `manhunt: on (war truce hunters on/off, ally hunters on/off)`, `manhunt: off; hunt orders cleared`, every 10 s `manhunt: moving M, fighting F, searching S, stuck so far K, hunters H, targets T,
   avg dist D m, orders N, idle-in-combat F flagged, detected D (other-floor U), close-ins C, target switches W`, and a summary line on war stop and ally end.
   The war summary's deaths count every side while a truce hunt ran, not only police.
+- **New arrivals (0.5.13-dev, unverified in game)**: with a police truce and Manhunt on, a police arrival in the truce area gets a first hunter quickly when one can be spared, and further hunters only from a free fighter or one the officer is much nearer than his own target. After a short while the arrival is treated like any other target, and a hunter who meets an officer nearer than his target fights that officer. War totals count first-hunter moves, extras and re-serves separately, and one rate-limited log line reports each batch.
+- **Slow spawn models (0.5.13-dev, unverified in game)**: a model that times out or fails to spawn rests for a growing time instead of being dropped for the session (only a model the host rejects as invalid is still excluded), and one success clears it. Waves skip a gang whose models are all resting and give the turn to the other side, and a gang that cannot deploy is retried for a while and named once. Long truces now track every arrival instead of losing count past the first ones. Deployment retries re-check live ped and Max-alive room before taking and per batch, so a wave plus a retry cannot exceed Max alive, and one job spends at most about 13 s probing (one slow model); a wiped-out side that has fielded fighters no longer keeps the war open for its pending peds. A gang whose gendered crew models are all resting skips car, aircraft, transport and moving spawns until a later wave instead of using another gender's look, and retired arrival handles expire after 15 s.
+
+## Truce ceasefire (0.5.13-dev, unverified in game)
+
+A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce a fighter is cleared again when a living rival gang fighter is within 30 m and the nearest live police officer (measured in 3D) is at least 8 m farther away than that rival, unless his own live hunt target is on the same floor and within 5 m of the rival's distance; the old 25 m police-free zone, the 55 m police shield and the general own-target shield are gone, and the old order gate still refuses new orders to attack a rival gang. After a correction the cleared fighter is held quiet for 2 s before his next order; accidental crossfire and the return fire it causes cannot be prevented, and war totals log what was cleared, corrected and refused, with an estimated death split near police.
+
+## Indoor hunt exits (0.5.13-dev, unverified in game)
+
+On a host whose World API has `ped_indoors` (fork ABI 1.21), a gang fighter inside a building whose target is outside walks to that target's real position instead of getting a fight task, so the exit uses normal door and stair pathing. This applies to law targets only (truce cops, wanted cops, law-type factions and ambient law peds from Manhunt; never rival gang fighters, holdouts, animals, the partner or the player), and the target is checked before any indoor probe. While he is inside and the target is outside he gets no fight, search, stuck or close-in order; indoor reads are cached for 1.5 s per handle and war and capped at 80 host probes per tick, with the target checked first. If the host or the budget gives no answer, a fighter already walking out keeps his exit move and has it refreshed, while one with no exit in progress keeps the previous behaviour for that pass; an older host without `ped_indoors` always keeps the previous behaviour.
 
 ## Ally assist (player-defence standoff, 0.5.13-dev, off by default, build-validated only)
 
@@ -972,67 +1024,20 @@ sidearm plus a primary from its tier:
   when the KZ-59 is blacklisted)
 - **T4** weighted random mix from `kT4Guns` (see below)
 
-**T4 primary mix (0.5.13-dev, build-validated only, not verified in game).** Before this change every T4
-primary was the first usable hash of a fixed list, so every T4 fighter got the KZ-59 (or the M350 LMG with the
-small explosive budget on a one-in-four roll) and nobody ever got a launcher. Now an ordinary T4 fighter draws
-one primary by weight (named constants `kT4Weight*` in `src/pedwar.cpp`; their total is 100, checked by a
-`static_assert`):
-
-| Weapon | Hash | Kind | Weight |
-| --- | --- | --- | --- |
-| Kozlov KZ-59 (assault rifle) | `0x5DD5E66D` | assault rifle | 40 % |
-| Duke 556 (assault rifle) | `0x298D4E30` | assault rifle | 15 % |
-| AdB M350 LMG | `0xD1882243` | LMG | 20 % |
-| Hillinger M306 marksman rifle | `0xACBF3E81` | marksman/sniper | 10 % |
-| Fairview FF-50 heavy sniper | `0xF6F083A9` | marksman/sniper | 5 % |
-| Hauners H-AT launcher | `0x1FEF3CBD` | launcher | 10 % |
-
-So assault rifles are 55 %, LMGs 20 %, marksman/heavy sniper 15 % and launchers 10 % (about one in ten). The
-existing launcher fallback `0xBC1A27DB` (the AA role's fallback; not in the item catalogue, only the game's
-locale names it GLR40) has **no share of its own**: it only stands in for the launcher's 10 when the H-AT is
-blacklisted or its give just failed in the same call, and it is never picked when launchers are not allowed.
-When both launcher hashes are unusable (both blacklisted or already failed in the call) the launcher share is
-dropped and its 10 is redistributed over the other guns, so that call draws no launcher at all.
-
-The same mix applies to every faction at tier 4 because they share `giveWeaponsFor`, so Ped War's own police
-at tier 4 get it too; it is a fictional Ped War loadout, **not** a copy of the game's 5-star police gear (those
-loadouts are unknown). Frag and Molotov (`0xC24E18BF`, `0x517AB3F0`) are deliberately left out of the primary
-mix: an equipped primary has to be a firearm the ped fights with, and nothing in the code shows a ped fights
-with a throwable as its primary (the buster path gives its frag unequipped beside the launcher). With Finite
-Ammo on, a launcher gets `launcherBudget()` (a twelfth of the fighter budget, at least 3), every other gun (LMG
-included) the full `ammoBudget()`; the budget is decided by the weapon chosen, not by the tier. Finite Ammo off
-gives 300 rounds, or 10 for a launcher. Blacklisted hashes are skipped and their weight goes to the remaining
-entries; if a give fails, the call makes another weighted pick among the remaining usable guns (the launcher
-share falls from the H-AT to the fallback hash, then is dropped) for at most 4 gives per call, before the
-sidearm / `ped_arm_set` fallback runs, and each give counts its own hash result toward the failure/blacklist
-memo.
-
-A repair, restore or resupply does not turn an ordinary gun carrier into a launcher carrier, whether Finite
-Ammo is on or off:
-
-- A repair or restore that carries rounds over (`carryRounds >= 0`, e.g. `ARM_RESTORE` after a launcher role
-  or a tracked-gun repair) never picks a launcher and still caps the new gun at `min(budget, carried)`, so it
-  neither turns a rifleman into a launcher carrier nor refills him.
-- The repair paths that have no known round count (the tracked gun could not be re-equipped and its remaining
-  rounds read 0 or failed; the no-weapon fallbacks of an existing arm/recheck item whose last known gun is an
-  ordinary T4 gun) also refuse launchers, through an explicit `allowLaunchers = false` argument and not through
-  the Finite-Ammo-adjusted carry value. When every give in such a call fails, the last-resort `ped_arm_set` also
-  stays launcher-free: for tiers 3+ it uses Basic (a pump shotgun and a pistol) instead of Heavy, which can
-  include a launcher; the usual verify and bat fallback still follow.
-- A normal resupply of a fighter whose tracked gun is an ordinary T4 gun stays off launchers (the remaining
-  guns keep their relative weights). A fighter whose tracked gun is a launcher hash, or whose tracked hash is
-  unknown, keeps the full mix: a random launcher carrier gets either a fresh launcher with `launcherBudget()`
-  or an ordinary gun, and an unknown fighter starts the mix fresh.
-- A tier-rise upgrade is not a repair: it deliberately draws the full mix, so an existing rifleman can be
-  upgraded to a launcher when the tier reaches 4.
-
-A fighter who draws a launcher is **not** an anti-air gunner or a vehicle buster: his `launcherHash` stays 0,
-he gets no vehicle targeting and is not picked as a buster; if such a fighter is later drafted into the AA or
-buster role, `savePreLauncherRounds` treats his launcher as a launcher (no rifle rounds saved) and the role
-keeps his tracked rounds instead of refilling them. A dry launcher carrier follows normal When Empty (Melee
-strips it and gives the bat and the tracked T0 sidearm, Retreat runs home, Resupply draws again as above). The
-war summary adds `escalation: T4 primary mix given: N primary(s) landed: assault rifle A, LMG L,
-marksman/sniper M, launcher R` (counts of landed T4 primaries by kind, one line per war).
+**T4 primary mix and Launcher frequency (0.5.13-dev, build-validated only, not verified in game).** From escalation
+tier 4 an ordinary fighter draws one primary at random, and the saved **Launcher frequency** row on the Escalation
+page sets the launcher's exact share of that draw: Low 10 %, Normal 20 % (default) or High 30 %; the ordinary guns
+keep their 40:15:20:10:5 proportions, so assault rifles get 55 / 48.9 / 42.8 %, LMGs 20 / 17.8 / 15.6 %,
+marksman and sniper rifles 15 / 13.3 / 11.7 % and launchers 10 / 20 / 30 %, and High means more explosions in game.
+The setting is saved, clamped on load (a save without this setting loads Normal, 20 %) and applies to later draws without a restart, and
+police and allied factions use the same tier-4 draw and the same setting. A resupply of an ordinary gun holder may
+draw a launcher only while that faction's other living launcher carriers plus queued resupplies stay below the
+larger of 1 or its percentage of living fighters; for a carrier who is resupplying he does not count himself, and
+repairs and restores never pick a launcher. During a police truce anti-air crews may also target a rival partner
+gang's aircraft, while same-camp gangs, player-allied factions and the player's own aircraft stay excluded and
+ground relations, other orders and the truce itself are unchanged. The war summary adds the configured share,
+launchers landed by spawn, upgrade and resupply, resupply refusals at the limit, launchers replaced by a repair
+and anti-air assignments made during a truce.
 
 Police skew to rifles at T1-2 and gangs to SMGs/shotguns. If the running Kerosene has no `ped_give_weapon`,
 arming falls back to `ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms the
@@ -1156,10 +1161,18 @@ combat and launchers as described below (and whether those actually fire from a 
 At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
 crew against the ped cap. A crew is a pilot and two gunners spawned 150-250 m out at 70 m altitude in the
 faction's sector. **Circle & shoot** orbits the nearest enemy centroid at 50 m radius and 40 m altitude,
-re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** lands
-near the faction anchor, rappels each passenger below 40 m (or after 15 s) and turns them into ordinary
-fighters, then circles. An aircraft whose pilot dies, or that sits below 2 m for 10 s while not landing, is
-removed. Stop paths despawn aircraft along with cars.
+re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** flies
+to the faction anchor at 40 m, lands only close to it, and lets each passenger off only below 15 m and close
+to the anchor, then holds at the anchor until every passenger is down or for a bounded time. If the landing
+takes too long it drops nobody and falls back to **Circle & shoot** with the gunners aboard.
+Dropped passengers get no orders or weapon changes until they are off the ropes, and relocate passes do not
+reclaim them while they are dropping. Passengers still aboard when the hold times out are despawned where they
+are; the aircraft then flies off.
+The helicopter then flies far from the zone and the player and is removed once far enough or after a timeout,
+logging `leaving` and `left` with the reason, distance and altitude. A leaving helicopter takes no Max aircraft
+slot (at most two extra in total), still counts as a world vehicle and keeps its pilot in the ped cap, and is
+counted as neither lost nor downed on that removal. An aircraft whose pilot dies, or that sits below 2 m for
+10 s while not landing or leaving, is removed. Stop paths despawn aircraft along with cars.
 
 ## Finite ammo
 
@@ -1258,12 +1271,24 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   armed: the worker re-equips that same gun with `ped_give_weapon(hash, ammo 0, equip)` (Kerosene hands out a
   single round for 0 and does not change the tracked count). The give answers OK once the ped owns the gun,
   even when the equip failed, so it only counts as armed once weapon 0 reads in hand (the re-equip hands back
-  one real round outside the tracker). If it still is not in hand the normal current-tier repair runs carrying
-  the remaining rounds over instead of a fresh budget. Every automatic repair (tracked-gun re-equip/carry-over,
-  or an untracked empty-handed fighter) is a budgeted repair episode decided on the UI side: exponential
+  one real round outside the tracker). For a tracked launcher that is not in hand (whatever rounds it has left),
+  up to three bounded re-equips of that same launcher (ammo 0, about 1 s apart, each judged on a later read and
+  never fresh rounds) are tried before the normal current-tier repair replaces it, carrying the remaining rounds
+  over instead of a fresh budget; the summary counts launchers replaced by a repair. That re-equip count carries
+  across repair episodes. Since 0.5.13-dev (unverified in game) a fighter with a live launcher role (anti-air
+  gunner, vehicle buster) is left to the role upkeep (the anti-air crew loop, or the 3 s `launcherRoleUpkeepPass`
+  for every other launcher role fighter) and no repair episode starts for him, so a launcher that is
+  merely not in the hand is not replaced; when his re-equip budget is spent the role itself ends through
+  `failLauncherRole` (restore with the saved rounds, long cooldown; two empty-handed reads at least 1.5 s apart,
+  or the grace) instead of a repair, and a random launcher
+  carrier still goes through this repair. Every automatic repair (tracked-gun re-equip/carry-over, or an untracked empty-handed
+  fighter) is a budgeted repair episode decided on the UI side: exponential
   back-off between episodes (10 s, 20 s, 40 s, ..., capped) and a hard cap of three episodes per fighter; after
-  that no more guns are given to that fighter - at most one bat attempt, logged once. The budget resets only
-  when the periodic read confirms weapon 0 in hand with rounds again, never because a give answered OK. New
+  that no more guns are given to that fighter - at most one bat attempt, logged once. No new episode is started
+  while a recheck for that fighter is pending or was just posted (a launcher recheck chain is not restarted
+  mid-flight). The budget (and the launcher re-equip count) resets only
+  when the periodic read confirms weapon 0 in hand with rounds again, or when a different tracked gun is accepted,
+  never because a give answered OK. New
   spawns, a real Resupply and tier upgrades are not repairs and are neither blocked nor budgeted. The finite
   cap never re-sets an already tracked gun to the full budget (a holstered-then-drawn gun is not refilled), and
   a read-only armed verdict no longer wipes the remembered hash, so the next holster is not treated as a fresh
@@ -1627,8 +1652,9 @@ With no vehicle target in range it falls back to the normal nearest-enemy target
 waiting for a car), and the wanted-cop buster preference above is unchanged for busters that do not hold a
 launcher. `backupOrderPass` leaves confirmed launcher fighters and dry ones to the vehicle pass and When Empty.
 Only while the tracked launcher is the weapon in hand is it ordered onto the vehicle target (`ped_ammo_get(hash)`
-and `ped_ammo_get(0)` both OK); otherwise a worker re-equip puts the tracked launcher back in hand (no ammo set,
-no refill; at most 3 attempts per role assignment, then the role ends as below). The World API has no
+and `ped_ammo_get(0)` both OK); otherwise the foot order runs and the 3 s `launcherRoleUpkeepPass` queues the
+worker re-equip (no ammo set, no refill; at most 3 attempts per role assignment and 8 per war, then the role
+ends as below). The World API has no
 vehicle-target combat task, so the fighter still targets a ped; whether the game fires the launcher at the vehicle
 and whether rockets hit is up to the game (an exposed shoot-at-entity / vehicle-target task would be a host
 addition). **Launchers may still be fired at people on foot:** there is no holster or weapon-switch API, so with
@@ -1640,7 +1666,8 @@ repeatedly, or a Melee bat / other gun really landed) the launcher hash is clear
 and no saved pre-launcher count is known, one paced `ARM_RESTORE` item gives the current-tier loadout carrying the
 saved pre-launcher rifle count exactly (else `min(budget, remaining launcher rounds)`) over, so a role change never
 hands out a fresh full budget (a saved 0 is tracked at 0 rounds and left to When Empty); a failed role (see above)
-counts in `launcherFails` and ends the buster role, and the ex-fighter is left out of launcher roles for 15 s.
+counts in `launcherFails` and ends the buster role, and the ex-fighter is left out of launcher roles for 15 s (120 s
+when the role ended with its re-equip budget spent).
 **Launcher notes.** When a wanted cop's car disappears or they get out, the next target pick simply treats them as
 ordinary wanted cops (or as a foot target for a launcher fighter with no vehicle in range).
 
@@ -1676,6 +1703,10 @@ the 2026-12-22 ammo log no aircraft was downed by AA gunners, which the old code
 skipped when the give had not put the launcher in hand yet, the vehicle-handle fallback could never be tasked, and
 dry gunners were excluded from When Empty), but the log cannot show whether the game's AI fires a launcher at an
 aircraft once the launcher is tracked and in hand.
+
+## 5-star gang surge (0.5.13-dev, unverified in game)
+
+**Police > 5-star gang surge** is an optional toggle (default **off**, saved in `values.ini`, snapshotted at war start) that needs at least one partner faction and triggers while the war runs at 5 wanted stars or more. While it is active, the partner factions become one player-allied coalition against the law (rival partners stop fighting each other, an active police truce ends and no new truce scan starts), and endless partner foot waves plus armored gang cars and armed Valkyrie helicopters spawn around you with tier-4 military gear (launcher frequency High while it lasts) up to Kerosene's world-ped limit - the default is 48, and raise **Max World Peds** up to 512 to allow more (the host limit still applies; while the surge is active, 9 ped slots are kept free for its own armored cars and aircraft, normal foot/car/air waves pause, and Wanted backup's wanted-cop reserve is released so wanted cops can only use room above that vehicle reserve). The surge deactivates 5 seconds after wanted drops below 5 stars or when the war stops; spawned units stay ordinary war units and keep their gear, normal relations resume, and the war's own ped caps return.
 
 ## Toggle combinations (0.5.13-dev)
 
