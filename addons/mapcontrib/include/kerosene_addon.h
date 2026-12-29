@@ -24,7 +24,7 @@
  * 1.15 ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex, ped_forget_player; 1.16 freecam_pos;
  * 1.17 ped_vehicle_combat; 1.18 heat_area_get; 1.19 ped_remove_weapon_wait; 1.20 no field (indoor floor placement
  * behind KEROSENE_SPAWN_AVOID_ROOF and KEROSENE_SPAWN_NO_STREET_FALLBACK); 1.21 moves the whole official 1.4 table
- * above the World API and moves KEROSENE_UNSUPPORTED from 11 to 12 (11 is official KEROSENE_BUSY). Check
+ * above the World API and moves KEROSENE_UNSUPPORTED from 11 to 12 (11 is official KEROSENE_BUSY); 1.21 also appends partner_side_relation, then ped_indoors, after ped_remove_weapon_wait. Check
  * KEROSENE_API_HAS(api, field) before using a call. */
 #ifndef KEROSENE_ADDON_H
 #define KEROSENE_ADDON_H
@@ -1122,6 +1122,29 @@ typedef struct KeroHeatAreaV1 {
     float player_distance;    /* 2D metres from the player to the centre; 0 when no area is known */
     uint32_t flags;           /* KEROSENE_HEAT_AREA_LOOKING / KEROSENE_HEAT_AREA_UNSUPPORTED */
 } KeroHeatAreaV1;
+
+/* ped_indoors state (fork ABI 1.21, minor 21). Three-valued: unknown changes nothing for a caller. */
+enum {
+    KEROSENE_INDOOR_UNKNOWN = 0,  /* no usable evidence (probes faulted, unavailable or disagreed without a roof read) */
+    KEROSENE_INDOOR_INSIDE = 1,
+    KEROSENE_INDOOR_OUTSIDE = 2
+};
+/* Which evidence the verdict used (bit flags). */
+enum {
+    KEROSENE_INDOOR_EV_NATIVES = 1,  /* interior id + valid interior, room key and interior scene natives (2 of 3) */
+    KEROSENE_INDOOR_EV_ROOF = 2,     /* ground probe from z=1000 found a surface more than 2.5 m above the ped (roof overhead) */
+    KEROSENE_INDOOR_EV_FAULT = 4     /* a probe faulted; the state is UNKNOWN */
+};
+/* Read-only indoor state of one ped (fork ABI 1.21, minor 21). Same trough as the player's indoor spawn check, but
+ * for THIS ped and WITHOUT the player-only validation: a non-player read never turns the interior natives off. */
+typedef struct KeroPedIndoorsV1 {
+    uint32_t size;        /* sizeof(KeroPedIndoorsV1); in: 0 or at least the struct size */
+    int32_t state;        /* KEROSENE_INDOOR_UNKNOWN / INSIDE / OUTSIDE */
+    uint32_t evidence;    /* KEROSENE_INDOOR_EV_* bits: which evidence decided the state */
+    int32_t interior_id;  /* diagnostic: GET_INTERIOR_FROM_ENTITY value read (0 = none) */
+    float roof_z;         /* diagnostic: ground z from the z=1000 roof probe (0 when the probe did not answer) */
+    uint32_t reserved;    /* 0 */
+} KeroPedIndoorsV1;
 
 
 /* (fork ABI 1.11, minor 11) The player's wanted state, from wanted_state_get: the wanted stars, the law's wanted
@@ -2509,6 +2532,48 @@ typedef struct KeroseneApiV1 {
      * unusable or faulted, a call took nothing away, weapon_hash was still read on the ped when the bound ran out, or
      * the wait stopped because the addon stopped or the ped was no longer taskable/owned); KEROSENE_NOT_ACTIVE. */
     int32_t(KEROSENE_CALL* ped_remove_weapon_wait)(void* ctx, KeroHandle ped, uint32_t weapon_hash);
+    /* partner_side_relation (fork ABI 1.21, minor 21): appended after ped_remove_weapon_wait. UI fiber; sets how one
+     * of the caller's own sides and the story partner's own relationship group feel about each other, both
+     * directions with their own levels (KEROSENE_REL_COMPANION..KEROSENE_REL_HATE), like player_side_relation_ex.
+     * The target group is never named by the addon: it is read from `partner`, and only `side` (an owned side) and
+     * that ped's group are written, through the same guarded SET_RELATIONSHIP_BETWEEN_GROUPS write as
+     * side_relation. `partner` must be a living ped on a story lead model (game::leadOfModel: Jason's or Lucia's own
+     * or story body) and not the player's own ped. side_to_partner is the side's attitude towards her group,
+     * partner_to_side her group's attitude towards the side.
+     * Returns KEROSENE_OK when both writes succeeded, or, writing NOTHING, when her group is already the player's
+     * relationship group (player_side_relation / player_side_relation_ex already cover it; the call can never
+     * override their levels); KEROSENE_ERROR when her group reads as 0 or either write fails; KEROSENE_BAD_ARG for
+     * a bad level, a side the caller does not own, the player's own ped, a ped that is not on a story lead model,
+     * or her group being the side itself; KEROSENE_BAD_HANDLE when the ped does not exist, is not a ped, or is dead
+     * or killed; KEROSENE_NOT_ACTIVE.
+     * Each {side, her group} pair is remembered per addon (at most one per owned side): when the call names a
+     * different group for that side, or her group is the player's group, the old pair goes back to NEUTRAL in both
+     * directions; and on addon stop/reload every remembered pair is returned to NEUTRAL in both directions before
+     * the side is removed. The relation is not read back; whether the game's AI honours it for every gang is
+     * unverified in game. */
+    int32_t(KEROSENE_CALL* partner_side_relation)(void* ctx, uint32_t side, KeroHandle partner, int32_t side_to_partner,
+                                                  int32_t partner_to_side);
+    /* ped_indoors (fork ABI 1.21, minor 21): appended after partner_side_relation. ANY FIBER; read-only; no writes,
+     * no tracking, no order: tells the addon whether one ped is indoors. Three-valued and honest: INSIDE, OUTSIDE or
+     * UNKNOWN. Evidence, in order: (1) the interior natives for THIS ped (GET_INTERIOR_FROM_ENTITY, IS_VALID_INTERIOR
+     * when id > 0, GET_ROOM_KEY_FROM_ENTITY, IS_INTERIOR_SCENE; guarded per call; 2 of 3 positive votes = natives
+     * say inside, otherwise natives say outside); (2) a roof-overhead test: the ground probe from z=1000 above the ped
+     * (guarded GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, a non-latching read: a fault fails only this call, no shape test): a
+     * surface more than 2.5 m above the ped = roof overhead. A native vote of inside = INSIDE; otherwise roof
+     * overhead = INSIDE (this also catches buildings reporting no interior id, but an awning, bridge, tunnel or tree
+     * canopy also counts as a roof: a false "inside", never a false "outdoors"); otherwise a native vote of outside
+     * = OUTSIDE; otherwise roof clear = OUTSIDE; otherwise UNKNOWN. Cost per call: at most 3 interior natives (the
+     * valid-interior call only when the id is above 0) plus 1 ground probe; no shape test, no ped_info. A fault in
+     * a non-player read (interior native or ground probe) is caught and answered KEROSENE_OK with state UNKNOWN
+     * and evidence containing KEROSENE_INDOOR_EV_FAULT, never outdoors. No probe here latches a fault: it never
+     * calls nativeFaulted, so neither the interior natives nor the ground probe are switched off for the player's
+     * search or anyone else; the player-only indoor validation state is untouched. UNSUPPORTED when none of those
+     * probes is usable (out zeroed with size). After argument validation *out is zeroed (size filled) before
+     * anything else, so it is zeroed on every error too (including BAD_HANDLE). Returns KEROSENE_OK with a state
+     * (maybe UNKNOWN; a fault included, with EV_FAULT); KEROSENE_BAD_ARG (null out, or non-zero size smaller than
+     * the struct; nothing written); KEROSENE_BAD_HANDLE (not a ped, or gone; out zeroed); KEROSENE_NOT_ACTIVE;
+     * KEROSENE_UNSUPPORTED (no probe usable; out zeroed). */
+    int32_t(KEROSENE_CALL* ped_indoors)(void* ctx, KeroHandle ped, KeroPedIndoorsV1* out);
 } KeroseneApiV1;
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
