@@ -39,6 +39,7 @@ constexpr uint32_t kRequiredAbiMinor = 2u;
 const KeroseneApiV1* g_api = nullptr;
 void* g_ctx = nullptr;
 string g_dir;  // addon data folder, ends with a backslash
+const char* const kVersion = "0.1.25";  // the addon info version and the "ready" line (same string)
 
 // ---------------------------------------------------------------------------------------------------------------
 // strings, logging, files, ini
@@ -257,6 +258,11 @@ enum : uint64_t {
     N_CLEAR_TASKS = 0xE9500D321E10C3EDull,
     N_CLEAR_TASKS_IMM = 0x834CDF67555CB075ull,
     N_FLEEING = 0xC7E07B7D44331FF4ull,
+    N_COWERING = 0x0A8FE2EB4F79373Full,      // _IS_PED_COWERING (0.1.23 fear watch)
+    N_INTIMIDATED = 0x47C1D415A88864AAull,   // _IS_PED_INTIMIDATED
+    N_THREAT_RESPOND = 0xBCC0D32988ADA440ull,  // IS_PED_RESPONDING_TO_THREAT
+    N_FLEE_ATTR = 0x837128368F5D2EECull,      // SET_PED_FLEE_ATTRIBUTES(ped, flags, enable) (0.1.24)
+    N_THREAT_TIER = 0x734164F8B4BC9453ull,    // _SET_ENTITY_THREAT_TIER(entity, tier 0..3, p2) (0.1.24)
     N_SHAPE_START = 0x5CE1AA79C886F927ull,
     N_SHAPE_RESULT = 0xAEF704E212175383ull,
     N_INTERIOR = 0xA89B909E4BE89767ull,
@@ -567,7 +573,11 @@ SpaceWatch spaceStart(const Entity& guard, const Entity& ped, double now) {
 // settings
 // ---------------------------------------------------------------------------------------------------------------
 
-constexpr int kMax = 7;
+// 0.1.24: raised from 7 to 12. Every "1..kMax" setting, the formation slots below, the squad menu and the
+// spawn cap follow kMax automatically. Kerosene's own per-addon ped cap still applies (spawn_ped returns
+// KEROSENE_LIMIT and the spawn line says so). The game's group limit may refuse group membership for the
+// extra guards; following, keep-up and the follow task do not depend on group membership.
+constexpr int kMax = 12;
 constexpr float kCatchUp = 30.f, kThreatRadius = 70.f;
 constexpr float kLineClear = 0.9f, kStep = 2.2f;
 constexpr int kTurnsToBanish = 3;
@@ -595,6 +605,14 @@ constexpr double kDirectLogGap = 3.0;      // engagement diagnostics: at most on
 constexpr double kGunDenseWindow = 5.0;
 constexpr double kGunLazyEvery = 2.0;
 constexpr double kGunRefuseWindow = 60.0;
+// 0.1.23: fear watch. Every guard is sampled every kFearSampleS s for the game's fear reactions (fleeing,
+// cowering, intimidated, responding to threat). A guard in one has its tasks cleared, its hardening
+// re-applied and its order given again (think() re-tasks when the clocks are reset), at most once per
+// kFearClearGap s and kFearClears times per guard; logs are throttled per guard per kFearLogGap s.
+constexpr double kFearSampleS = 0.25;
+constexpr double kFearClearGap = 1.0;
+constexpr double kFearLogGap = 2.0;
+constexpr int kFearClears = 30;  // 0.1.25: one guard kept fleeing for 18 s and used up 6 clears
 constexpr int kDefaultWeaponSet = 1;
 constexpr int kWeaponNone = -1;
 constexpr int kWeaponMelee = 100;
@@ -655,8 +673,9 @@ float spacingScale() {
 }
 float spaced(float d) { return d * spacingScale(); }
 
-const float kSlots[kMax][2] = {{-1.4f, -1.2f}, {1.4f, -1.2f}, {-2.4f, -2.6f}, {2.4f, -2.6f},
-                               {0.f, -3.0f},   {-3.4f, -0.2f}, {3.4f, -0.2f}};
+const float kSlots[kMax][2] = {{-1.4f, -1.2f}, {1.4f, -1.2f}, {-2.4f, -2.6f}, {2.4f, -2.6f}, {0.f, -3.0f},
+                               {-3.4f, -0.2f}, {3.4f, -0.2f}, {-4.6f, -1.4f}, {4.6f, -1.4f}, {-3.6f, -3.9f},
+                               {3.6f, -3.9f},  {0.f, -5.2f}};
 Vector3 slotOffset(int slot) {
     const float s = spacingScale();
     float x = kSlots[slot % kMax][0] * s, y = kSlots[slot % kMax][1] * s;
@@ -1256,6 +1275,10 @@ struct Guard {
     // or you while following): debounced verdict, episode clock and moves taken.
     SpaceWatch pursueSpace, directSpace, followSpace;
     double breachLogAt = -1e9;     // 0.1.22: last "no clear spot beside" line
+    // 0.1.23: fear watch (fearWatch): when the guard was hired, sample/log/clear clocks and clears so far.
+    double bornAt = -1e9, fearProbeAt = -1e9, fearLogAt = -1e9, fearClearAt = -1e9;
+    int fearClears = 0;
+    bool fearSeen = false;
     int gunMask = 0, gunMaskSet = -1;  // 0.1.20: set guns seen on this guard at the last look, and for which set
     double gunProbeAt = 0;         // 0.1.21: last set-gun sample (dense for kGunDenseWindow s after a give)
     double gunLostAt[3] = {-1e9, -1e9, -1e9};  // 0.1.21: last time set gun i (of the current set) left this guard
@@ -1708,10 +1731,25 @@ void makeOurs(const Entity& p) {
     }
 }
 
+// 0.1.25: SET_PED_FLEE_ATTRIBUTES(ped, flags, enable) is a read-modify-write on an 11-bit mask
+// ([ped+0x1580], bits 0..0x7FF): enable=true sets the listed bits, enable=false clears only the listed
+// bits. flags=0 with enable=false therefore clears nothing. 0x7FF with enable=false clears all 11.
+constexpr int kFleeAttrAll = 0x7FF;
+
+// 0.1.24: the game's threat/fear response. The 0.1.24 log showed guards staying afraid although
+// clearing tasks and re-hardening ran once a second: the combat style (AlwaysFight, DisableFleeFromCombat)
+// does not stop this reaction. _SET_ENTITY_THREAT_TIER(ped, tier, p2) sets the entity's threat tier
+// (the native accepts tiers 0..3; 0 is the lowest) and is fault-guarded like every other native.
+void calmFear(const Entity& p) {
+    ncallv(N_FLEE_ATTR, "SET_PED_FLEE_ATTRIBUTES", p, kFleeAttrAll, 0);  // 0.1.25: really clear all 11 bits
+    ncallv(N_THREAT_TIER, "_SET_ENTITY_THREAT_TIER", p, 0, 0);
+}
+
 void harden(const Entity& p) {
     ignoreEvents(p);
     setAim(p);
     applyStyle(p, kStandStyle);
+    ncallv(N_FLEE_ATTR, "SET_PED_FLEE_ATTRIBUTES", p, kFleeAttrAll, 0);  // 0.1.25: no flee attributes
     ncallv(N_CLEAR_DEFAREA, "REMOVE_PED_DEFENSIVE_AREA", p, 0);
     resistKnockdown(p);
     noteAction(p, "harden");
@@ -1750,6 +1788,7 @@ void enlist(Entity p, bool arm) {
         ncallv(N_GROUP_TELEPORT, "SET_PED_CAN_TELEPORT_TO_GROUP_LEADER", p, me, 0);
     }
     harden(p);
+    calmFear(p);  // 0.1.24: lowest threat tier from the start
     setEntityHealth(p, maxHealth());
     brace(p);
     clearTasks(p, true);
@@ -2461,6 +2500,68 @@ void watchGuns(Guard& g) {
     g.gunMask = mask;
     g.gunMaskSet = set;
     if (refusedNow && alive(g.ped)) armNow(g.ped);  // equip a gun it still carries (skips refused guns)
+}
+
+// 0.1.23: the game's fear reactions held by ped p, as a mask: 1 fleeing, 2 cowering, 4 intimidated, 8
+// responding to threat. Fault-guarded like every other native (a native that faults is off for the session).
+int fearMask(const Entity& p) {
+    int m = 0;
+    if (ncall<bool>(N_FLEEING, "IS_PED_FLEEING", p)) m |= 1;
+    if (ncall<int>(N_COWERING, "_IS_PED_COWERING", p) != 0) m |= 2;
+    if (ncall<bool>(N_INTIMIDATED, "_IS_PED_INTIMIDATED", p)) m |= 4;
+    if (ncall<bool>(N_THREAT_RESPOND, "IS_PED_RESPONDING_TO_THREAT", p)) m |= 8;
+    return m;
+}
+
+// 0.1.23: field report: guards hired right beside gang or hostile peds show a fear response, drop the guns
+// they were just given and run. The log of that session (12:21 spawn in a Ped War fight, 10-13 m from a
+// hostile) shows all six losing the Vom Feuer VF5C within 0.2-4 s of a give, in combat 0, the fight task
+// never engaging, then "no combat". This samples the fear flags, logs them and reacts: the fear task is
+// dropped (clearTasks immediate), the hardening re-applied (harden: blocked events, AlwaysFight and
+// DisableFleeFromCombat on) and the tasking clocks reset so think() gives the guard its order again on the
+// next tick. Stationed guards and guards in a vehicle are only logged.
+void fearWatch(Guard& g, double now) {
+    if (now - g.fearProbeAt < kFearSampleS) return;
+    g.fearProbeAt = now;
+    const int mask = fearMask(g.ped);
+    if (!mask) {
+        if (g.fearSeen) {  // 0.1.24: say when the flags go away, so the log shows which clear worked
+            g.fearSeen = false;
+            klog(0, "fear cleared: %s is not afraid any more (%d clear(s))", g.name.c_str(), g.fearClears);
+        }
+        return;
+    }
+    g.fearSeen = true;
+    const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
+    const bool canClear = g.station == 0 && !gv.valid() && now - g.fearClearAt >= kFearClearGap && g.fearClears < kFearClears;
+    if (now - g.fearLogAt >= kFearLogGap || canClear) {
+        g.fearLogAt = now;
+        char fl[48] = {};
+        if (mask & 1) strcat(fl, "fleeing ");
+        if (mask & 2) strcat(fl, "cowering ");
+        if (mask & 4) strcat(fl, "intimidated ");
+        if (mask & 8) strcat(fl, "responding-to-threat ");
+        const Entity t = g.pursueActive ? g.pursue : g.target;
+        const float d = t.valid() ? dist(coords(g.ped), coords(t)) : -1.f;
+        const long hired = g.bornAt > -1e8 ? long((now - g.bornAt) * 1000.0) : -1L;
+        klog(1, "fear: %s [%s] held %08X hp %d, %s phase %d target %.0f m combat %d, %ld ms after hire, last %s: %s",
+             g.name.c_str(), fl, unsigned(heldWeapon(g.ped)), health(g.ped),
+             g.pursueActive ? "chasing" : g.target.valid() ? "fighting" : "following", g.pursuePhase, d,
+             t.valid() && inCombatWith(g.ped, t) ? 1 : 0, hired, g.lastAction[0] ? g.lastAction : "-",
+             canClear ? "clearing tasks, calming, hardening and order again" : "watching");
+    }
+    if (!canClear) return;
+    g.fearClearAt = now;
+    ++g.fearClears;
+    calmFear(g.ped);  // 0.1.24: flee attributes off, threat tier 0
+    clearTasks(g.ped, true);
+    harden(g.ped);
+    g.taskedAt = 0;  // think() re-tasks on its next tick: follow/climb, fight, pursuit, direct foe
+    g.pursueFightAt = 0;
+    g.pursueRetried = false;
+    g.pursueProvoked = false;
+    g.directTaskAt = 0;
+    g.directStage = 0;
 }
 
 bool breachTo(Guard& g, int& tries, const Entity& p, const Vector3* preferred, double now, const char* what);
@@ -3765,6 +3866,7 @@ void think(double now) {
         if (g.standDown) continue;
         guardTimer.go = true;  // past the skips above: this guard's time counts as slowest candidate
         watchGuns(g);
+        fearWatch(g, now);
         const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
         const Vector3 at = coords(g.ped);
 
@@ -4352,6 +4454,7 @@ void spawnJob(void* user) {
         Guard g;
         g.ped = ped;
         g.name = fmt("%s %d", pr.label, int(g_guards.size()) + 1);
+        g.bornAt = g_now;  // 0.1.23: fear diagnostics say how long after the hire a guard was seen afraid
         enlist(ped, true);
         // Items through Kerosene's ped_give_weapon (worker fiber here, inside this post_job): the chosen
         // loadout's missing items. For Melee and for a gun set the guard's own firearms are taken off first
@@ -4962,7 +5065,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAdd
     out->flags = 0;
     snprintf(out->id, sizeof out->id, "io.github.atatotata.bodyguardsplus");
     snprintf(out->name, sizeof out->name, "Bodyguards+");
-    snprintf(out->version, sizeof out->version, "0.1.22");
+    snprintf(out->version, sizeof out->version, "%s", kVersion);
     return KEROSENE_OK;
 }
 
@@ -4992,7 +5095,7 @@ extern "C" KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const Keros
     loadSettings();
     buildMenus();
     api->register_tick(g_ctx, onTick, nullptr);
-    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", "0.1.21",
+    klog(0, "Bodyguards+ %s ready (Kerosene %s, ABI %u.%u, game %u)", kVersion,
          api->kerosene_version ? api->kerosene_version : "?", api->abi_major, api->abi_minor, api->game_build);
     return KEROSENE_OK;
 }
