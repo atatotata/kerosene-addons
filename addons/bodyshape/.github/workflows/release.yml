@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and package
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out addon
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Read version
+        id: vars
+        shell: pwsh
+        run: |
+          $source = Get-Content -Raw -LiteralPath 'src/bodyshape.cpp'
+          if ($source -match 'snprintf\s*\([^)]*version[^;]*"([0-9]+\.[0-9]+\.[0-9]+)"') {
+            $version = $Matches[1]
+          } else {
+            throw 'Could not read the version string from src/bodyshape.cpp'
+          }
+
+          $vendored = Get-Content -Raw -LiteralPath 'include/VENDORED.md'
+          if ($vendored -notmatch '\*\*Commit:\*\* `([0-9a-fA-F]{40})`') {
+            throw 'include/VENDORED.md does not pin a full 40-character commit'
+          }
+          $sha = $Matches[1]
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "kerosene_sha=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "BodyShapeTakeover $version, Kerosene header $sha"
+
+      # `< nul` feeds EOF to build.bat's pause, so the step never waits for a key.
+      - name: Build BodyShapeTakeover.asi
+        shell: cmd
+        run: cmd /c "build.bat < nul"
+
+      - name: Package zip
+        shell: pwsh
+        run: ./package.ps1
+
+      - name: Read the CHANGELOG section
+        id: changelog
+        shell: pwsh
+        run: |
+          $version = '${{ steps.vars.outputs.version }}'
+          $lines = Get-Content -LiteralPath 'CHANGELOG.md'
+          $startPattern = '^## \[' + [regex]::Escape($version) + '\]'
+          $start = -1
+          $end = $lines.Count
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($start -lt 0 -and $lines[$i] -match $startPattern) { $start = $i; continue }
+            if ($start -ge 0 -and $i -gt $start -and $lines[$i] -match '^## \[') { $end = $i; break }
+          }
+          if ($start -ge 0) {
+            $body = ($lines[$start..($end - 1)] -join "`n").Trim()
+          } else {
+            $body = "BodyShapeTakeover $version"
+            Write-Warning "No CHANGELOG.md section for $version; using a short body"
+          }
+          Set-Content -LiteralPath 'release-body.md' -Value $body -Encoding utf8
+
+      - name: Upload zip as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BodyShapeTakeover-${{ steps.vars.outputs.version }}-zip
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          body_path: release-body.md
+          fail_on_unmatched_files: true
+          token: ${{ secrets.GITHUB_TOKEN }}

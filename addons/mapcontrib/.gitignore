@@ -13,7 +13,6 @@ dist/
 
 # Import libraries are build output, except the vendored ViceHook SDK import library
 *.lib
-!third_party/vicehook/lib/ViceHook.lib
 
 # Local editor and OS noise
 .vs/

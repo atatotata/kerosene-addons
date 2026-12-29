@@ -5,6 +5,10 @@ Reads Kerosene's item catalog (data/items.txt, one "0xHASH|name|category|group" 
 line) and writes one deterministic pool of uint32 item hashes per collectible marker
 kind found in mapmarkers.txt, plus the "" fallback pool used for unknown kinds.
 
+It also writes the container auto-collect pools (marker kinds "loot", "scoop" and
+"safe" in group "loot"), each as aligned hash and name arrays so a payout can be
+logged by item name.
+
 Usage:
     python tools/gen_collect_items.py [items.txt] [collect_items.inc] [mapmarkers.txt]
 
@@ -99,6 +103,75 @@ def marker_kinds(path):
     return kinds
 
 
+# ---- container auto-collect pools -------------------------------------------------------------
+# Marker kinds in group "loot" that pay a stand-in reward. Other loot kinds (towatm, smash) are not included.
+CONTAINER_KINDS = ("loot", "scoop", "safe")
+
+# Valuables & Watches entries left out of the container pools: data items (progress-like), phones and a credit
+# card (key/tool-like) and Gold Blammer (weapon-like). Everything else in the category is jewellery and watches.
+CONTAINER_VALUABLES_EXCLUDE = [
+    "Blackmail Data",
+    "Cell Phone",
+    "Credit Card",
+    "Data",
+    "Financial Data",
+    "Gold Blammer",
+    "Personal Data",
+    "Smart Phone",
+    "VIP Data",
+]
+
+
+def pick_named(items, pred):
+    seen = set()
+    out = []
+    for h, name, cat in items:
+        if h not in seen and pred(name, cat):
+            seen.add(h)
+            out.append((h, name))
+    return out
+
+
+def build_container_pools(items):
+    valuables = "Valuables & Watches"
+    excluded = set(CONTAINER_VALUABLES_EXCLUDE)
+
+    def card(name, cat):
+        return cat == "STAKS Cards"
+
+    def relic(name, cat):
+        return cat == "Treasures & Relics"
+
+    def valuable(name, cat):
+        return cat == valuables and name not in excluded
+
+    return {
+        # Yellow loot boxes: collectible cards and relics.
+        "loot": pick_named(items, lambda n, c: card(n, c) or relic(n, c)),
+        # SCOOP containers: collectible cards plus jewellery and watches.
+        "scoop": pick_named(items, lambda n, c: card(n, c) or valuable(n, c)),
+        # Safes: relics plus jewellery and watches.
+        "safe": pick_named(items, lambda n, c: relic(n, c) or valuable(n, c)),
+    }
+
+
+def loot_marker_kinds(path):
+    if not path.exists():
+        return None
+    kinds = {}
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = raw.split("|")
+        if len(parts) < 6 or parts[0] != "loot":
+            continue
+        k = parts[1].strip()
+        kinds[k] = kinds.get(k, 0) + 1
+    return kinds
+
+
+def c_string(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def main(argv):
     items_path = pathlib.Path(argv[1]) if len(argv) > 1 else DEFAULT_ITEMS
     out_path = pathlib.Path(argv[2]) if len(argv) > 2 else DEFAULT_OUT
@@ -116,12 +189,32 @@ def main(argv):
             if h not in known:
                 problems.append(f"pool {kind!r} hash 0x{h:08X} not in items.txt")
 
+    container_pools = build_container_pools(items)
+    for kind, entries in container_pools.items():
+        if not entries:
+            problems.append(f"container pool {kind!r} is empty")
+        for h, _ in entries:
+            if h not in known:
+                problems.append(f"container pool {kind!r} hash 0x{h:08X} not in items.txt")
+    valuables_now = {name for _, name, cat in items if cat == "Valuables & Watches"}
+    for name in CONTAINER_VALUABLES_EXCLUDE:
+        if name not in valuables_now:
+            problems.append(f"container exclusion {name!r} is no longer in Valuables & Watches in items.txt")
+
     kinds = marker_kinds(markers_path)
     if kinds is not None:
         for kind, count in sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0])):
             if kind not in pools:
                 problems.append(f"marker kind {kind!r} ({count} markers) has no pool")
         print(f"markers: {sum(kinds.values())} collectible markers, {len(kinds)} kinds")
+    loot_kinds = loot_marker_kinds(markers_path)
+    if loot_kinds is not None:
+        for kind in CONTAINER_KINDS:
+            if not loot_kinds.get(kind, 0):
+                problems.append(f"container marker kind {kind!r} has no markers")
+        print("container markers: " + ", ".join(f"{k}={loot_kinds.get(k, 0)}" for k in CONTAINER_KINDS)
+              + " (other loot kinds ignored: " + ", ".join(
+                  f"{k}={v}" for k, v in sorted(loot_kinds.items()) if k not in CONTAINER_KINDS) + ")")
     if problems:
         raise SystemExit("FAILED:\n  " + "\n  ".join(problems))
 
@@ -148,6 +241,30 @@ def main(argv):
     lines.append(f'    {{"", kPool_any, {len(pools["any"])}u}},  // unknown kind: collectible-like categories')
     lines.append("};")
     lines.append("")
+    lines.append("// Container auto-collect pools (marker kinds loot, scoop, safe in group loot), from the same catalog.")
+    lines.append("// Curated to collectibles (STAKS Cards, Treasures & Relics) and suitable valuables (Valuables & Watches")
+    lines.append("// without data, phone, card and weapon-like entries). Names are aligned with the hashes for the payout log.")
+    lines.append("struct ContainerPool {")
+    lines.append("    const char* kind;")
+    lines.append("    const uint32_t* items;")
+    lines.append("    const char* const* names;")
+    lines.append("    uint32_t count;")
+    lines.append("};")
+    for kind in sorted(container_pools):
+        entries = container_pools[kind]
+        lines.append(f"static const uint32_t kContainer_{kind}_items[] = {{")
+        for i in range(0, len(entries), 8):
+            lines.append("    " + ", ".join(f"0x{h:08X}u" for h, _ in entries[i:i + 8]) + ",")
+        lines.append("};")
+        lines.append(f"static const char* const kContainer_{kind}_names[] = {{")
+        for i in range(0, len(entries), 4):
+            lines.append("    " + ", ".join(c_string(name) for _, name in entries[i:i + 4]) + ",")
+        lines.append("};")
+    lines.append("static const ContainerPool kContainerPools[] = {")
+    for kind in sorted(container_pools):
+        lines.append(f'    {{"{kind}", kContainer_{kind}_items, kContainer_{kind}_names, {len(container_pools[kind])}u}},')
+    lines.append("};")
+    lines.append("")
     out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
     print(f"wrote {out_path} ({out_path.stat().st_size} bytes)")
@@ -156,6 +273,10 @@ def main(argv):
         if kinds is not None:
             extra = f"  [{kinds.get(kind, 0)} markers]" if kind != "any" else f"  [fallback for {len([k for k in (kinds or {}) if k not in pools])} unknown kinds]"
         print(f"  {kind:<10} {len(pools[kind]):>4}{extra}")
+    print("container pools:")
+    for kind in sorted(container_pools):
+        extra = f"  [{loot_kinds.get(kind, 0)} markers]" if loot_kinds is not None else ""
+        print(f"  {kind:<10} {len(container_pools[kind]):>4}{extra}")
     return 0
 
 

@@ -1,21 +1,13 @@
 # Vendored header
 
-`kerosene_addon.h` is copied unchanged from the Kerosene **fork** at
-atatotata/Kerosene, branch `feature/world-api-0.13.1`:
+`kerosene_addon.h` is an unchanged copy of the addon API header from our Kerosene fork.
 
-- Source: `G:\Downloads\Game Mods & Tools\Kerosene\kerosene-worldapi\include\kerosene_addon.h`
-- Commit: `dfff4732d8dbb35818cff3942efd3b69370e6c34`
-  ("Fixes: restore minor gate, guarded side/home reads, ABI 1.3 comments")
-- Layout: a **superset** of stock Kerosene 0.13.1's `KeroseneApiV1`. The stock
-  ABI 1.2 field prefix is byte-identical (all of upstream's fields, in the same
-  order, ending at `get_player_position`); the fork then appends its World API
-  (`player_pos` onward) and adds no fields in between. ABI major stays 1, minor
-  becomes 3.
+- **Source repo:** https://github.com/atatotata/Kerosene
+- **Branch:** `integrate/kerosene-0.15.0`
+- **Commit:** `590da4e76efdd78d017e1a06f01d8883fba70f99`
+- **Addon ABI:** 1.21 (official Kerosene 0.15.0-alpha API 1.4 first, then the fork's World API)
+- **SHA-256 (LF line endings, as committed):** `982E8D669F176D8421764DBA078257889BCAE417FB5F97517E9D7C2CC5430B05`
+- **License:** MIT, same as Kerosene
 
-Bodyguards+ therefore gates on the **stock prefix** only (see
-`kerosene_addon_init` in `../src/bodyguardsplus.cpp`): the full-size-table size
-check of 0.1.2 would refuse stock Kerosene 0.13.1 (minor 2, shorter table), so
-init requires only the ABI-1.2 fields this addon calls unconditionally, and
-every World-API use (`ped_give_weapon`, `ped_info`) is behind
-`KEROSENE_API_HAS`. Stock builds load fine and fall back to collection-only
-arming and the hate check for gang targets.
+The World API moved in ABI 1.21, so fork builds with ABI 1.5 to 1.20 and addons built for them do not mix with this one.
+Do not edit the header by hand.
