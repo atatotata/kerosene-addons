@@ -54,6 +54,19 @@ int main() {
     CHECK(!ceasefireExempt(false, true, 0));   // wanted but not hunting: normal detector
     CHECK(!ceasefireExempt(false, false, 1));  // no wanted, not exiting: normal detector
     CHECK(!ceasefireExempt(false, false, 0));
+    // 0.5.13-dev truce hunting-order shield: live law target / active mode order.
+    const float fightOut = 55.f;
+    CHECK(!lawHuntInProgress(1, -1.f, true, fightOut));      // no live own target
+    CHECK(!lawHuntInProgress(2, -1.f, true, fightOut));      // moving state without a live target
+    CHECK(!lawHuntInProgress(0, 20.f, true, fightOut));      // no hunt order
+    CHECK(!lawHuntInProgress(3, 20.f, true, fightOut));      // search order is not shielded
+    CHECK(lawHuntInProgress(1, 55.f, true, fightOut));       // fight target at the boundary
+    CHECK(lawHuntInProgress(1, 0.f, true, fightOut));
+    CHECK(!lawHuntInProgress(1, 55.1f, true, fightOut));     // too far for a fight order
+    CHECK(!lawHuntInProgress(1, 20.f, false, fightOut));     // other-floor fight target
+    CHECK(lawHuntInProgress(2, 55.f, true, fightOut));       // moving to a live target
+    CHECK(lawHuntInProgress(2, 120.f, false, fightOut));     // stairs/route to another floor still shielded
+    CHECK(lawHuntInProgress(2, 0.f, true, fightOut));
     std::printf("truce_ceasefire_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

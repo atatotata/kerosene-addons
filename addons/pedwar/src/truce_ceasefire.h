@@ -26,4 +26,16 @@ inline bool ceasefireExempt(bool exitMove, bool wantedAlliance, int huntMode) {
     return exitMove || (wantedAlliance && huntMode != 0);
 }
 
+// 0.5.13-dev truce hunting-order shield: outside the wanted window too, an active Manhunt order with a live law
+// target should not be cleared just because rival partner fighters stand closer than the officer. A mode 2
+// hunter (moving or closing in on his live target) is protected at any distance (he is following the go-to route,
+// including stairs to another floor); a mode 1 fighter is protected while his live target is on the same floor
+// within fightOut (a plausible cop fight; a far or other-floor target still goes through rivalFightSuspect). No
+// live own target (ownTarget < 0) or a search/idle order is never protected by this rule.
+inline bool lawHuntInProgress(int huntMode, float ownTarget, bool ownSameFloor, float fightOut) {
+    if (ownTarget < 0.f) return false;
+    if (huntMode == 2) return true;
+    return huntMode == 1 && ownSameFloor && ownTarget <= fightOut;
+}
+
 }  // namespace trucefire

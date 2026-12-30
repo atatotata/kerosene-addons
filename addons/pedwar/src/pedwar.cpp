@@ -18976,6 +18976,60 @@ Fighter* findFighterByHandle(const KeroHandle& h) {
     return nullptr;
 }
 
+// 0.5.13-dev foreign-law filter: ped_adopt answers BAD_HANDLE for a ped another addon owns (Bodyguards+ security
+// guards use the Security model table, which isLawPed accepts) and BAD_ARG for native bodyguards / the player's
+// group. Remember such handles for a while so truce, wanted and recruit scans stop retrying them, they are not
+// counted as ambient police and Manhunt never picks them as a law target. A handle that becomes adoptable again is
+// retried after the TTL (or later if the addon reuses handles after it; KeroHandle values are unique per ped).
+constexpr int kAdoptRejectMax = 64;
+constexpr double kAdoptRejectTtlS = 300.0;
+struct AdoptRejectEntry {
+    KeroHandle h;
+    double at;
+};
+AdoptRejectEntry g_adoptRejects[kAdoptRejectMax] = {};
+int g_adoptRejectNext = 0;
+std::mutex g_adoptRejectMutex;
+
+void noteAdoptRejected(const KeroHandle& h) {
+    if (!handleValid(h)) return;
+    const double now = steadyNowSeconds();
+    std::lock_guard<std::mutex> lock(g_adoptRejectMutex);
+    int slot = -1;
+    for (int i = 0; i < kAdoptRejectMax; ++i) {
+        const AdoptRejectEntry& e = g_adoptRejects[i];
+        const double age = now - e.at;
+        if (!handleValid(e.h) || age < 0.0 || age >= kAdoptRejectTtlS) {
+            if (slot < 0) slot = i;
+            continue;
+        }
+        if (sameHandle(e.h, h)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = g_adoptRejectNext;
+        g_adoptRejectNext = (g_adoptRejectNext + 1) % kAdoptRejectMax;
+    }
+    g_adoptRejects[slot].h = h;
+    g_adoptRejects[slot].at = now;
+}
+
+bool adoptRejected(const KeroHandle& h) {
+    if (!handleValid(h)) return false;
+    const double now = steadyNowSeconds();
+    std::lock_guard<std::mutex> lock(g_adoptRejectMutex);
+    for (int i = 0; i < kAdoptRejectMax; ++i) {
+        const AdoptRejectEntry& e = g_adoptRejects[i];
+        if (!handleValid(e.h)) continue;
+        const double age = now - e.at;
+        if (age < 0.0 || age >= kAdoptRejectTtlS) continue;
+        if (sameHandle(e.h, h)) return true;
+    }
+    return false;
+}
+
 // 0.5.13-dev perf spread: truce adoption runs a few ped_info / ped_adopt calls per tick inside the shared budget.
 // Same predicates, order (nearest first) and limits as the old single-tick adoptTrucePolice; adopted fighters are
 // pushed to g_fighters at once (so reserve/owned counts and poll find them immediately) and configured through
@@ -18995,7 +19049,7 @@ void truceAdoptStep(TruceJob& j, int& budget) {
             return;
         }
         const KeroHandle h = j.ambient[j.adoptCursor];
-        if (!handleValid(h) || isWarOwnedHandle(h)) {
+        if (!handleValid(h) || isWarOwnedHandle(h) || adoptRejected(h)) {
             ++j.adoptCursor;
             continue;
         }
@@ -19022,6 +19076,7 @@ void truceAdoptStep(TruceJob& j, int& budget) {
         }
         if (rc != KEROSENE_OK) {
             ++j.adoptFailed;
+            if (rc == KEROSENE_BAD_HANDLE || rc == KEROSENE_BAD_ARG) noteAdoptRejected(h);
             if (truceWarnDue(g_truceAdoptWarnAt))
                 logf(KEROSENE_LOG_WARNING, "truce: ped_adopt failed rc %d for an ambient police ped", int(rc));
             continue;
@@ -19294,6 +19349,7 @@ void truceJobStep() {
             if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
             if (partnerBlocked(h, info)) { ++g_partnerBlockedScans; continue; }  // 0.5.13-dev: never adopt the story partner
             if (!isLawPed(info)) continue;
+            if (adoptRejected(h)) continue;  // 0.5.13-dev: another addon owns this law-model ped (ped_adopt refused it)
             const float d = dist3(info.pos, j.centre);
             if (d > j.area) continue;  // peds_near_wide already filters by position; the snapshot path needs the cut
             // 0.5.9: law peds riding in vehicles count and are adopted too (truceAdoptStep handles refusal).
@@ -19387,6 +19443,28 @@ void truceJobStep() {
             continue;
         }
         // TR_FINISH: complete scan reached. Ambient counters, hunt list, diagnostics, then the decisions.
+        // 0.5.13-dev foreign-law filter: drop candidates ped_adopt refused as another addon's ped (BAD_HANDLE /
+        // BAD_ARG) before they are counted, announced as arrivals or copied into the Manhunt ambient list.
+        {
+            int kept = 0, dropFoot = 0, dropVeh = 0;
+            for (int i = 0; i < j.ambientCount; ++i) {
+                if (adoptRejected(j.ambient[i])) {
+                    if (j.ambientInVeh[i]) ++dropVeh;
+                    else ++dropFoot;
+                    continue;
+                }
+                if (kept != i) {
+                    j.ambient[kept] = j.ambient[i];
+                    j.ambientDist[kept] = j.ambientDist[i];
+                    j.ambientPos[kept] = j.ambientPos[i];
+                    j.ambientInVeh[kept] = j.ambientInVeh[i];
+                }
+                ++kept;
+            }
+            j.ambientCount = kept;
+            j.onFoot = std::max(0, j.onFoot - dropFoot);
+            j.inVeh = std::max(0, j.inVeh - dropVeh);
+        }
         // 0.5.13-dev truce arrivals: while a truce is already running, every law candidate that was not in the
         // previous complete scan is an arrival (noted with its distance so the Manhunt arrival line and the
         // arrival-to-first-hunt-order average can name it). Newly adopted mid-truce cops were already noted at
@@ -19665,7 +19743,7 @@ void wantedJobStep() {
             return;
         }
         const KeroHandle h = j.list[j.cursor];
-        if (!handleValid(h) || isWarOwnedHandle(h)) {
+        if (!handleValid(h) || isWarOwnedHandle(h) || adoptRejected(h)) {
             ++j.cursor;
             continue;
         }
@@ -19692,6 +19770,7 @@ void wantedJobStep() {
         }
         if (rc != KEROSENE_OK) {
             ++j.failed;
+            if (rc == KEROSENE_BAD_HANDLE || rc == KEROSENE_BAD_ARG) noteAdoptRejected(h);
             if (truceWarnDue(g_backupAdoptWarnAt))
                 logf(KEROSENE_LOG_WARNING, "backup: ped_adopt failed rc %d for an ambient law ped%s", int(rc),
                      info.in_vehicle ? " in a vehicle" : "");
@@ -20357,6 +20436,7 @@ void recruitJobStep() {
 
         int faction = -1;
         if (law) {
+            if (adoptRejected(h)) continue;  // other-addon law-model ped (e.g. bodyguard): never recruit or retry
             // 0.5.10 police truce: while the truce is armed for this war, ambient law peds are left for the truce
             // scan (counted and adopted only as truce police once Police needed is met or a truce is active).
             // Recruiting them here would make them war-owned and starve the truce count.
@@ -20426,7 +20506,9 @@ void recruitJobStep() {
                 return;
             }
             // Never touch a ped we failed to adopt: no ped_set_side, no fight order, no entry in g_fighters.
-            if (g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION) != KEROSENE_OK) {
+            const int32_t adoptRc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
+            if (adoptRc != KEROSENE_OK) {
+                if (adoptRc == KEROSENE_BAD_HANDLE || adoptRc == KEROSENE_BAD_ARG) noteAdoptRejected(h);
                 ++j.rAdoptFail;
                 continue;
             }
@@ -22776,6 +22858,7 @@ void updateSurgeScan(double dt) {
             continue;
         }
         if (!isLawPed(info)) continue;
+        if (adoptRejected(h)) continue;  // other-addon law-model peds (bodyguards) are never targets
         const float d = dist3(info.pos, s.centre);
         if (d > s.area) continue;
         if (s.foundCount < kHuntAmbientMax) {
@@ -23147,7 +23230,7 @@ bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& p
     }
     for (int i = 0; i < g_huntAmbientCount; ++i) {
         if (!sameHandle(g_huntAmbient[i], t)) continue;
-        if (isOurPed(t)) return false;
+        if (isOurPed(t) || adoptRejected(t)) return false;
         if (!validateAmbient) { pos = g_huntAmbientPos[i]; return true; }
         KeroPedInfoV1 pi{};
         pi.size = sizeof pi;
@@ -24608,6 +24691,13 @@ void truceFightPass() {
                 own = dist3(f.pos, tp);
                 ownSameFloor = std::fabs(tp.z - f.pos.z) <= kHuntIdleFloorDz;
             }
+        }
+        // 0.5.13-dev live-log follow-up: outside wanted too, an active Manhunt order with a live law target is not
+        // a stale rival fight (mode 2 any distance/floor; mode 1 same floor within kHuntFightOut). A rival fight
+        // that grabs a fighter with no live cop target, or a far/other-floor target, is still judged below.
+        if (trucefire::lawHuntInProgress(f.huntMode, own, ownSameFloor, kHuntFightOut)) {
+            f.truceSuspectAt = -1.0;
+            continue;
         }
         // 3D nearest live police; the rule (truce_ceasefire.h): rival <= 30 m, nearest police at least 8 m farther than
         // the rival, unless the own live hunt target is same-floor and within rival + 5 m. No absolute police-clear
