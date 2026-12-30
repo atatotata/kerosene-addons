@@ -381,7 +381,7 @@ Addons > Ped War
     Step every                       minutes per tier, 1-10 (default 2)
     Max tier                         highest tier reached, 1-4 (default 4); aircraft needs 3 or more, below
                                      that anti-air is inert
-    Start tier                       tier the war starts at, 0-2 (default 0)
+    Start tier                       tier the war starts at, 0-4 (default 0, capped by Max tier)
     Upgrade existing fighters        re-arm living fighters when the tier rises; with Finite Ammo each gets the
                                      new tier gun and a fresh finite budget (details under Escalation in README)
                                      (default on)
@@ -1009,7 +1009,8 @@ Telemetry per war, all through `api->log`:
 
 **Escalation** (default **off**) raises the war's equipment on a timer. The tier is
 `min(Max tier, Start tier + floor(elapsed / step))`, where step is **Step every** minutes, so the war opens at
-**Start tier** and climbs one tier per step until it reaches **Max tier**. Each change logs
+**Start tier** and climbs one tier per step until it reaches **Max tier**. **Start tier** can be 0-4, capped by
+**Max tier**, so a war can open at tier 3 or 4. Each change logs
 `pedwar: escalation tier N (weapons X, vehicles Y)` and notifies once.
 
 Weapons are given with `ped_give_weapon` on the worker fiber (32-bit joaat hashes). Each fighter gets a T0
@@ -1111,10 +1112,9 @@ conversion rolls at the tier current at that moment, so at tier 4 he gets the bo
 falls below 4 during a war (Escalation switched off or Start tier lowered) the sweep pauses and new spawns roll
 base again: fighters already raised keep the boosted value for the rest of the war, the rest keep their base roll
 and are picked up if the tier returns to 4. The sweep state resets at war start and war stop, so nothing carries
-over into the next war (the escalation tier itself is not touched at war stop). A war that starts at tier 4 (only
-reachable if a saved config allows Start tier 4; the menu clamps Start tier to 0-2) needs no sweep: its spawns
-roll the boosted ranges directly. When the sweep first runs out of work it logs one line, `accuracy boost: tier 4
-raised N living gang fighter(s) to 75-88 (Assault/Cover) / 60-70 (Stand); F call(s) failed`, where N and F are
+over into the next war (the escalation tier itself is not touched at war stop). A war that starts at tier 4 needs no
+sweep: its spawns roll the boosted ranges directly. When the sweep first runs out of work it logs one line, `accuracy
+boost: tier 4 raised N living gang fighter(s) to 75-88 (Assault/Cover) / 60-70 (Stand); F call(s) failed`, where N and F are
 that first completed sweep's successes and failures; fighters raised by a later returning tier in the same war
 are not added to that line and no second line is written. The sweep's `ped_accuracy` results count in the
 existing `ped_accuracy ok/failed` summary counters.

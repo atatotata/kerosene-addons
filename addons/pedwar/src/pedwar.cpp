@@ -198,7 +198,7 @@ int g_escStepMin = 2;
 int g_escMaxTier = 4;
 // 1..4
 int g_escStartTier = 0;
-// 0..2
+// 0..Max tier (up to 4)
 int g_escUpgrade = 1;
 // re-arm living fighters when the tier rises
 int g_escAircraft = 0;
@@ -21197,7 +21197,7 @@ void KEROSENE_CALL onEscMaxTier(void*, int32_t value) {
     if (g_escStartTier > g_escMaxTier) g_escStartTier = g_escMaxTier;
 }
 void KEROSENE_CALL onEscStartTier(void*, int32_t value) {
-    g_escStartTier = clampInt(value, 0, std::min(2, g_escMaxTier));
+    g_escStartTier = clampInt(value, 0, g_escMaxTier);
 }
 void KEROSENE_CALL onEscUpgrade(void*, int32_t value) { g_escUpgrade = value ? 1 : 0; }
 void KEROSENE_CALL onEscAircraft(void*, int32_t value) { g_escAircraft = value ? 1 : 0; }
@@ -24851,7 +24851,8 @@ void buildMenus() {
         saveItem(g_api->add_int(ctx, g_escMenu, "Max tier",
                                 "Highest tier the war reaches (1-4). Aircraft needs 3 or more. Snapshotted at war start.",
                                 g_escMaxTier, 1, 4, 1, "%d", onEscMaxTier, nullptr));
-        saveItem(g_api->add_int(ctx, g_escMenu, "Start tier", "Tier the war begins at (0-2).", g_escStartTier, 0, 2,
+        saveItem(g_api->add_int(ctx, g_escMenu, "Start tier",
+                                "Tier the war begins at (0-4, capped by Max tier).", g_escStartTier, 0, 4,
                                 1, "%d", onEscStartTier, nullptr));
         saveItem(g_api->add_toggle(ctx, g_escMenu, "Upgrade existing fighters",
                                    "Re-arm living fighters with the new tier's weapons when the tier rises. With "
@@ -25265,7 +25266,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_maxTotal = clampInt(g_maxTotal, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX);
     g_escStepMin = clampInt(g_escStepMin, 1, 10);
     g_escMaxTier = clampInt(g_escMaxTier, 1, 4);
-    g_escStartTier = clampInt(g_escStartTier, 0, std::min(2, g_escMaxTier));
+    g_escStartTier = clampInt(g_escStartTier, 0, g_escMaxTier);
     g_escMaxAir = clampInt(g_escMaxAir, 1, 2);
     g_escAirMode = clampInt(g_escAirMode, 0, 1);
     g_ambientRecruits = clampInt(g_ambientRecruits, 0, 24);
