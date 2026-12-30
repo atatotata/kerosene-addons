@@ -22463,7 +22463,8 @@ void allyOnShutdown() {
 //  - police truce: partner gang fighters, truce police and law plan fighters hunt enemies via areEnemiesEx
 //    (truce police, law factions, holdouts where the truce rules make them hostile) plus the
 //    unadopted ambient law handles (with positions) the 1 Hz truce scan already read - no extra scan; wanted cops
-//    stay with the wanted backup pass (not hunted here). Gangs still do not fight each other, relations unchanged.
+//    stay with the wanted backup pass outside a truce and are legal hunt targets during it (huntWantedCopTargets,
+//    backup orders are suspended then). Gangs still do not fight each other, relations unchanged.
 //  - ally assist: the existing 1 Hz law scan widens to 150 m; allies hunt hostile law from g_allyTargets and the
 //    no-law end waits 45 s (search time); 180 s timeout and player-left ends stay; a police truce still ends the
 //    encounter as before.
@@ -23122,6 +23123,12 @@ void KEROSENE_CALL onManhunt(void*, int32_t value) {
     g_manhunt = v;
     if (!g_manhunt) manhuntClearAll(true);  // off mid-hunt: hunt orders cleared, normal orders resume at once
 }
+// 0.5.13-dev wanted-cop law targets during a police truce: the truce suspends backupAssistActive() orders, so
+// manhunt treats adopted wanted cops like any other law target until the truce ends. Outside that window they stay
+// with the wanted backup pass. Never changes who may hunt (wanted cops remain non-hunters in manhuntExcluded).
+bool huntWantedCopTargets() {
+    return g_warActive && g_truceActive && g_warPoliceTruce && g_warWantedBackup;
+}
 // Target validation. ally: only g_allyTargets (the 1 Hz law scan). war: enemy fighters (g_fighters state) or the
 // stored ambient law handles; only the chosen ambient target is validated with one ped_info call.
 bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& pos, bool validateAmbient) {
@@ -23133,7 +23140,8 @@ bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& p
     }
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned || o.allyAssist || !sameHandle(o.h, t)) continue;
-        if (o.wantedCop || !areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout)) return false;
+        if (o.wantedCop && !huntWantedCopTargets()) return false;
+        if (!areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout)) return false;
         pos = o.pos;
         return true;
     }
@@ -23153,7 +23161,8 @@ bool huntTargetPos(const Fighter& f, bool ally, const KeroHandle& t, KeroVec3& p
     return false;
 }
 bool huntIsEnemyProc(const Fighter& o, const Fighter& f, bool ally) {
-    if (!o.alive || o.despawned || o.allyAssist || o.wantedCop) return false;  // wanted cops: backup pass
+    if (!o.alive || o.despawned || o.allyAssist) return false;
+    if (o.wantedCop && !huntWantedCopTargets()) return false;  // wanted cops: backup pass outside a truce
     if (ally) return false;  // allies only take g_allyTargets
     return areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout);
 }
@@ -23828,7 +23837,7 @@ int huntLimit(int hunters, int targets) {
 // fighter who was just cleared (truceManhuntHand). Claims are rebuilt at most once per tick from every hunter's
 // current target, so several hand-offs in one tick spread over the available police like the normal pass does.
 bool huntLawSide(const Fighter& o) {
-    if (o.wantedCop) return false;
+    if (o.wantedCop) return huntWantedCopTargets();
     return o.truceCop || o.faction == kPoliceFaction ||
            (o.faction >= 0 && o.faction < g_planCount && g_plans[o.faction].type == FT_LAW);
 }
@@ -24147,7 +24156,7 @@ void manhuntPass(double dt) {
     for (int i = 0; i < g_huntAmbientCount; ++i)
         if (!isOurPed(g_huntAmbient[i]) && dist3(g_huntAmbientPos[i], g_zoneCentre) <= huntBand) ++police;
     const auto lawSide = [](const Fighter& o) {
-        if (o.wantedCop) return false;
+        if (o.wantedCop) return huntWantedCopTargets();
         return o.truceCop || o.faction == kPoliceFaction ||
                (o.faction >= 0 && o.faction < g_planCount && g_plans[o.faction].type == FT_LAW);
     };
@@ -24268,7 +24277,10 @@ void manhuntPass(double dt) {
 //    (5 m): his own cop target is plausibly closer than the rival. There is NO absolute police-clear radius any
 //    more (v2's 25 m hid every rival fight beside a cop), and the old blanket 55 m police shield for hunters and the
 //    old own-target <= 55 m shield are gone. A hunter inside an idle-in-combat window (f.huntIdle) is still left to
-//    huntIdleCheck. The suspicion must hold on a second check kTruceSuspectConfirmS later. After a correction the
+//    huntIdleCheck. Exemptions (2026-12-29): trucefire::ceasefireExempt spares a fighter already on an indoor exit
+//    move, and any active hunter (huntMode != 0) while the wanted alliance is on; those orders already prioritize
+//    law targets and repeated clear/quiet cycles stalled indoor wanted starts. Wanted cops are legal Manhunt
+//    targets while a truce runs (huntWantedCopTargets). The suspicion must hold on a second check kTruceSuspectConfirmS later. After a correction the
 //    cleared fighter is held quiet kTruceQuietS (2 s) on the wall clock g_huntNow (pendingQuietUntil), so he does
 //    not drop back into the same fight on the very next tick and a stalled g_elapsed cannot stretch the pause.
 //  * A fighter hit by a stray round (crossfire from a holdout, a neighbour, a cop or the player) can still shoot
@@ -24544,6 +24556,7 @@ void truceClearStep() {
 // - rival within kTruceFixRivalDist and the nearest police at least kTruceFixPoliceMargin farther than the rival,
 // except an own live hunt target on the same floor within rival + kTruceFixOwnSlack; no absolute police-clear
 // radius, no 55 m police shield. A hunter inside an idle-in-combat window (f.huntIdle) is left to huntIdleCheck.
+// Exempt: exitMove (any indoor exit) and, while g_wantedAllyActive, any active hunter (trucefire::ceasefireExempt).
 void truceFightPass() {
     if (!g_api || g_fighters.empty()) return;
     const size_t total = g_fighters.size();
@@ -24562,6 +24575,12 @@ void truceFightPass() {
         if (wantsPlayer(f.faction) || retaliationWindowOpen(f)) continue;  // player fights are never interrupted
         if (f.pendingReissue || g_elapsed < f.truceFixAt) continue;
         if (f.orderedPlayer) continue;  // the last order named the player
+        // 0.5.13-dev indoor/wanted acquisition: never interrupt an indoor exit move, or any active hunter while the
+        // wanted alliance is on; those orders already put law targets first (see trucefire::ceasefireExempt).
+        if (trucefire::ceasefireExempt(f.exitMove, g_wantedAllyActive, f.huntMode)) {
+            f.truceSuspectAt = -1.0;
+            continue;
+        }
         if (!f.inCombat) continue;      // cached IN_COMBAT from pollStep (at most 0.5 s old for in-combat fighters)
         if (ammoWalkingBack(f) || f.ammoEmptyAction != -1 || f.ammoMeleePending || f.ammoResupplyPending ||
             f.ammoResupplyCounting || f.launcherEquipPending)

@@ -732,7 +732,7 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 
 - **Police truce**: partner gang fighters, truce police and law plan fighters actively hunt their enemies through `areEnemiesEx` (truce police,
   law war factions, and holdouts where the truce rules already make them hostile) plus the unadopted ambient law
-  handles the 1 Hz truce scan already found with their positions (the chosen ambient target is validated with one `ped_info`, no extra scan; wanted cops stay with the wanted backup pass and are not hunted here). Gangs still do not fight each
+  handles the 1 Hz truce scan already found with their positions (the chosen ambient target is validated with one `ped_info`, no extra scan; wanted cops stay with the wanted backup pass outside a truce and are hunted here as law targets while a police truce runs, since backup orders are suspended then). Gangs still do not fight each
   other and no relation or holdout rule changes; truce police and law fighters hunt back.
 - **Ally assist**: the 1 Hz law scan widens to 150 m; allies hunt hostile law, and the no-law end waits 45 s (search
   time) instead of 8 s. The 180 s timeout and the player-left/drove-off ends stay. A police truce still ends an ally
@@ -774,7 +774,7 @@ Saved toggle **Manhunt** on the Police page (default off; off = the old behaviou
 
 ## Truce ceasefire (0.5.13-dev, unverified in game)
 
-A truce start now clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce a fighter is cleared again when a living rival gang fighter is within 30 m and the nearest live police officer (measured in 3D) is at least 8 m farther away than that rival, unless his own live hunt target is on the same floor and within 5 m of the rival's distance; the old 25 m police-free zone, the 55 m police shield and the general own-target shield are gone, and the old order gate still refuses new orders to attack a rival gang. After a correction the cleared fighter is held quiet for 2 s before his next order; accidental crossfire and the return fire it causes cannot be prevented, and war totals log what was cleared, corrected and refused, with an estimated death split near police.
+A truce start clears old fights of on-foot gang fighters and hands each to Manhunt, a police target or a hold order. During the truce a fighter is cleared again when a living rival gang fighter is within 30 m and the nearest live police officer (3D) is at least 8 m farther away than that rival, unless his own live hunt target is on the same floor and within 5 m of the rival's distance; the detector now also spares a fighter already on an indoor exit move, and any active hunter (hunt modes 1-3) while the wanted alliance is on, so wanted indoor starts are not cleared for a nearby rival. The old 25 m police-free zone, blanket 55 m police shield and general own-target shield remain gone, the order gate still refuses new rival-gang fight orders, a corrected fighter stays quiet for 2 s, accidental crossfire and return fire cannot be prevented, and totals still log cleared, corrected and refused with an estimated death split near police.
 
 ## Indoor hunt exits (0.5.13-dev, unverified in game)
 
@@ -1568,6 +1568,11 @@ backup limits (radius, at most 6 adopted cops, ped cap, buster share, no adoptio
 and Join faction A that eligibility exists only while the alliance is active: when it ends, the backup window closes
 with `no partner can assist in this role` and the adopted cops are released. Watching is unchanged. The war-start
 backup gate has no role check, so a Target or Join faction A war can use it as soon as the player becomes wanted.
+
+**Wanted cops during a police truce (0.5.13-dev, unverified in game).** The truce suspends wanted backup orders, but
+adopted wanted cops stay on the field and Manhunt now treats them as law targets until the truce ends, including
+moving hunters' nearer-officer switches and the target count. Outside a truce they remain with the wanted backup pass
+as before.
 
 **Wanted alliance (0.5.13-dev, core behaviour, always on, no setting).** While the player has any wanted state -
 wanted stars > 0 (white, hollow or flashing), the law's wanted score > 0, or red heat > 0 (solid or hollow) - every

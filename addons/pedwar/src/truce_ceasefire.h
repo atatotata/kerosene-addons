@@ -18,4 +18,12 @@ inline bool rivalFightSuspect(float rival, float nearestPolice, float ownTarget,
     return (nearestPolice - rival) >= policeLead;
 }
 
+// 0.5.13-dev indoor/wanted acquisition exemption: never let the in-truce rival detector clear a fighter who is
+// already executing an indoor exit move, or (while the wanted alliance is active) any fighter with an active hunt
+// order (modes 1-3). Those orders already put law targets first; clearing them for a nearby rival stalled indoor
+// starts and burned the fix budget. Rival-fight corrections resume once the exit move finishes or wanted ends.
+inline bool ceasefireExempt(bool exitMove, bool wantedAlliance, int huntMode) {
+    return exitMove || (wantedAlliance && huntMode != 0);
+}
+
 }  // namespace trucefire

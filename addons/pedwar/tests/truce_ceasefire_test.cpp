@@ -45,6 +45,15 @@ int main() {
     CHECK(rivalFightSuspect(10.f, 30.f, -1.f, true, rivalMax, policeLead, ownSlack));     // no own target
     // Own-target exception does not apply to a rival out of range either.
     CHECK(!rivalFightSuspect(31.f, 60.f, 31.f, true, rivalMax, policeLead, ownSlack));
+    // 0.5.13-dev indoor/wanted acquisition exemption.
+    CHECK(ceasefireExempt(true, false, 0));    // indoor exit move always exempt
+    CHECK(ceasefireExempt(true, true, 2));     // exit + wanted hunter
+    CHECK(ceasefireExempt(false, true, 1));    // wanted alliance: active hunter
+    CHECK(ceasefireExempt(false, true, 2));
+    CHECK(ceasefireExempt(false, true, 3));
+    CHECK(!ceasefireExempt(false, true, 0));   // wanted but not hunting: normal detector
+    CHECK(!ceasefireExempt(false, false, 1));  // no wanted, not exiting: normal detector
+    CHECK(!ceasefireExempt(false, false, 0));
     std::printf("truce_ceasefire_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
