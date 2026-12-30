@@ -654,7 +654,7 @@ int ammoMeleeTries = 0;
     KeroHandle huntTarget{};
     KeroHandle huntAvoid{};
     double huntAvoidUntil = 0.0;
-    double huntSwitchAt = -1e9;  // 0.5.13-dev review 3: last nearer-police switch (hysteresis, kHuntSwitchHoldS)
+    double huntSwitchAt = -1e9;  // 0.5.13-dev review 3: last nearer-police switch (hysteresis, kSwitchHoldS)
     int huntMode = 0;
     bool huntClose = false;       // mode 2 is a close-in move (wall / not in combat), not a run at the target
     bool huntCloseUp = false;     // 0.5.13: that close-in heads for the target's real position on another floor (stairs)
@@ -1053,10 +1053,10 @@ constexpr double kTruceFixLineS = 1.0;        // at most one ceasefire correctio
 // buffer, not a tracked table). A long truce with 188 arrivals is tracked by reusing finished slots (a first
 // order given and share reached, or the ped gone), never by dropping the candidate; see truce_arrivals.h.
 constexpr int kHuntArrivalMax = 256;          // arrival table size (slots reused once finished)
-constexpr int kHuntArrivalPullPerTick = 2;    // hunters moved to new arrivals per reassignment call (order pacing)
+constexpr int kHuntArrivalPullPerTick = 4;    // hunters moved to new arrivals per reassignment call (aggressive pacing)
 constexpr double kHuntArrivePassS = 0.2;      // reassignment runs at about 5 Hz and only while an arrival is open
-constexpr double kHuntArriveRetryS = 1.5;     // an arrival whose live check or order failed is tried again after this
-constexpr double kHuntReassignHoldS = 8.0;    // a hunter moved to an arrival is not moved again for this long
+constexpr double kHuntArriveRetryS = 0.75;    // an arrival whose live check or order failed is tried again after this
+constexpr double kHuntReassignHoldS = 4.0;    // a hunter moved to an arrival is not moved again for this long
 // 0.5.13-dev review 3: floor tolerance shared by truceNearestPolice and its same-floor output (same value as
 // kHuntIdleFloorDz; the detector's own-target exception uses kHuntIdleFloorDz directly).
 constexpr float kTruceFixFloorDz = 3.0f;
@@ -1076,12 +1076,16 @@ size_t g_truceCheckCursor = 0;
 struct HuntArrival {
     KeroHandle h;
     double at;
+    // 0.5.13-dev aggressive acquisition: start of the current extras window (arrival time, restarted when a
+    // zero-hunter arrival is re-served so it can be topped up to its share again).
+    double freshAt;
     bool done;
     bool batch;         // arrived since the last arrival line (counts hunters on THIS batch only)
     double retryAt;     // a failed live check or order blocks him until then (kHuntArriveRetryS), never for the whole truce
-    // 0.5.13-dev review 3: extras (2nd+ hunters) are pulled only while the arrival is young and never after he
-    // reached his share once (topped); an arrival that falls back to ZERO hunters is re-served after a growing
-    // delay (zeroServes, zeroReserveDelayS) so an unreachable officer cannot drain one hunter after another.
+    // 0.5.13-dev review 3 + aggressive acquisition: extras (2nd+ hunters) are pulled only while the arrival is
+    // fresh and never after he reached his share once (topped); an arrival that falls back to ZERO hunters is
+    // re-served after a shorter growing delay (zeroServes, zeroReserveDelayS) and that re-serve reopens the
+    // extras window, so it is topped up again instead of sitting on one hunter until the next death.
     bool topped;
     int zeroServes;
     double nextZeroAt;
@@ -23215,6 +23219,7 @@ bool huntNoteArrival(const KeroHandle& h, bool inVehicle, float distToZone) {
         a = HuntArrival{};
         a.h = h;
         a.at = g_huntNow;
+        a.freshAt = g_huntNow;
         a.batch = true;
     }
     ++g_huntArrivalsSeen;
@@ -23508,9 +23513,9 @@ bool huntIdleCheck(Fighter& f, bool ally, const KeroHandle& tgt, const KeroVec3&
 // officer much nearer than his target switches to that officer with one fight order instead of running past him
 // (the in-truce detector used to stop such a runner instead, which is what most logged corrections were).
 // Evidence: one ped_info (IN_COMBAT); the officer must be within kHuntFightOut (55 m; ambient officer positions
-// with the 12 m slack) on a plausible floor and at least kHuntSwitchSaveM (20 m) nearer than his own target,
-// not in his avoid window. Hysteresis: kHuntSwitchHoldS (8 s) between switches, and the 20 m saving means two
-// officers at a similar distance never flip-flop. Crowding: the officer's claim count must be under perLimit,
+// with the 12 m slack) on a plausible floor and at least trucearrivals::kSwitchSaveM (15 m, aggressive
+// acquisition tune) nearer than his own target, not in his avoid window. Hysteresis: trucearrivals::kSwitchHoldS
+// (5 s) between switches, and the 15 m saving means two officers at a similar distance never flip-flop. Crowding: the officer's claim count must be under perLimit,
 // except an officer right beside him (kHuntSwitchBesideM, 25 m) who is taken regardless. Claims move with him
 // (remove old, add new); his old target keeps its other hunters and a tracked arrival being served is never
 // left with zero (skip). An ambient destination is validated with the same ped_info check manhuntOne uses.
@@ -23867,13 +23872,15 @@ void huntBuildWarClaims(HuntClaims& claims, int& limit) {
 //    combat windows, fighters moved to an arrival within kHuntReassignHoldS (hold time against ping-pong), and
 //    fighters inside the avoid window of THIS arrival never donate. A donor with no live target (mode 1 with
 //    no target inside its "let him shoot" window is not free) is class 0; target validation decides that, so a
-//    fighter whose target died counts as class 0, not as moving or fighting. Class 1 = merely moving (mode 0 or
-//    2 with a live target, src >= 2); class 2 = mode 1 fight order that is not an effective fight; class 3 =
-//    mode 1 in an effective fight (target within kHuntFightOut on the same floor) from an overcrowded target
-//    (src >= 3, two remain). The FIRST hunter of an arrival may come from class 0, 1, 2 or (overcrowded only)
-//    3; the SECOND and later hunters only from class 0 or 1, so filling the share never breaks up fights.
-//    Within a class the more crowded source wins, then the nearer fighter. No target is ever taken below two
-//    living hunters, and a tracked arrival still below its share is never stripped.
+//    fighter whose target died counts as class 0, not as moving or fighting. Class 1 = moving (mode 0 or 2
+//    with a live target; src >= 2 at any distance, src 1 only for a first hunter when moverNearArrival);
+//    class 2 = mode 1 fight order that is not an effective fight (src >= 2); class 3 = mode 1 in an effective
+//    fight (target within kHuntFightOut on the same floor) from a target with src >= 2. The FIRST hunter of an
+//    arrival may come from class 0, 1, 2 or 3 (an effective fight with src >= 2 gives one and the old target
+//    keeps one acting hunter); the SECOND and later hunters come only from class 0, a nearby class 1 mover, or
+//    a nearby class 3 effective fight with src >= 3 (two remain). Within a class the more crowded source wins,
+//    then the nearer fighter. No target is ever taken below one living hunter, and a tracked arrival still at
+//    or below its share is never stripped.
 //  * On a hand-over the donor's old target loses one claim (HuntClaims::remove) and the arrival gains one; the
 //    pull, the assignment count and the arrival timing are recorded only when manhuntOne really issued an order
 //    on the arrival (mode 1 fight or mode 2 move on it), otherwise the state is put back and nothing is counted.
@@ -23934,15 +23941,18 @@ void huntArrivalFinalize() {
 // avoided it, a moved hunter's hold, failed validation retries, targets dying, and share changes as hunters and
 // targets change) it was topped up again by pulling movers off far targets. It now serves an arrival in three
 // ways (trucearrivals::serveKind):
-//  * SK_FIRST: first hunter on an arrival that has none yet: the same speed and donor rules (class 0, 1, 2 and
-//    an overcrowded class 3 with src >= 3; the old target always keeps two acting hunters).
-//  * SK_EXTRA: second and later hunters, only while the arrival is younger than kExtraWindowS and has never
-//    reached its share (topped): only class 0 (no live target) or a class 1 mover who is genuinely nearby
-//    (arrival within kExtraMaxDist, at least kExtraNearerMargin nearer than his own target). After the window or
-//    once topped, the arrival is an ordinary target for normal picking and the nearer-police switch.
+//  * SK_FIRST (0.5.13-dev aggressive acquisition): first hunter on an arrival that has none yet. Class 0 free,
+//    class 1 moving, class 2 idle fight, or class 3 effective fight with src >= 2 (the old target keeps one
+//    acting hunter); a lone moving hunter (src == 1) is also turned when the arrival is nearby and clearly
+//    nearer. The last acting hunter on any older target is never taken.
+//  * SK_EXTRA: second and later hunters, only while the arrival is in its fresh window (kExtraWindowS since it
+//    was noted or last re-served) and has never reached its share (topped): class 0 (no live target), a class 1
+//    mover who is nearby (arrival within kExtraMaxDist, at least kExtraNearerMargin nearer than his own target)
+//    or a nearby class 3 effective fight with src >= 3 (two remain on the old target).
 //  * SK_RESERVE: an arrival that had a hunter and fell back to ZERO hunters: served again as a first hunter
-//    after a growing delay (zeroReserveDelayS(zeroServes): 10 s, 20 s, 40 s ... capped at 300 s), so an
-//    unreachable officer cannot drain one hunter after another.
+//    after a shorter growing delay (zeroReserveDelayS(zeroServes): 3 s, 6 s, 12 s ... capped at 60 s), and the
+//    re-serve reopens its fresh extras window (topped cleared) so it is topped up again quickly. The growing
+//    delay still stops an unreachable officer from draining one hunter after another indefinitely.
 // Source counts in the donor rule count ONLY living hunters who can act (not manhuntExcluded), so a target is
 // never left with only a busy fighter; the claims map for normal limits and logs stays all hunters.
 void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets) {
@@ -23954,7 +23964,7 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
         const int have = claims.get(a.h);
         if (have >= share) a.topped = true;
         if (g_huntNow < a.retryAt) return int(SK_NONE);
-        return serveKind(a.done, have, share, a.topped, g_huntNow - a.at, a.nextZeroAt - g_huntNow);
+        return serveKind(a.done, have, share, a.topped, g_huntNow - a.freshAt, a.nextZeroAt - g_huntNow);
     };
     bool open = false;
     for (int i = 0; i < g_huntArrivalCount && !open; ++i)
@@ -24070,7 +24080,10 @@ void huntArrivalRebalance(HuntClaims& claims, int gangHunters, int policeTargets
                 ++g_huntArrivalReservePulls;
                 HuntArrival& a = g_huntArrival[want];
                 ++a.zeroServes;
-                a.nextZeroAt = g_huntNow + zeroReserveDelayS(a.zeroServes - 1);  // 10 s, 20 s, 40 s ... capped
+                a.nextZeroAt = g_huntNow + zeroReserveDelayS(a.zeroServes - 1);  // 3 s, 6 s, 12 s ... capped
+                // Aggressive re-serve: treat this like a fresh arrival again so extras can refill his share.
+                a.topped = false;
+                a.freshAt = g_huntNow;
             }
             if (claims.get(ah) >= share) g_huntArrival[want].topped = true;
             ++g_huntHuntersAssigned;

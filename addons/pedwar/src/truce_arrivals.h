@@ -18,18 +18,19 @@ inline int shareFor(int hunters, int targets) {
 
 enum DonorClass { DC_NONE = -1, DC_FREE = 0, DC_MOVING = 1, DC_IDLE_FIGHT = 2, DC_EFFECTIVE_FIGHT = 3 };
 
-// Extras (second and later hunters on a new arrival) are pulled only from a moving fighter who is genuinely
-// nearby: the arrival is within kExtraMaxDist of him, and clearly nearer to him than his present target
-// (distToOwnTarget - dist >= kExtraNearerMargin). The margin stops a fighter who is running past an arrival that
-// is only slightly off his route from being turned around (which caused most of the reshuffling).
-constexpr float kExtraMaxDist = 40.f;
-constexpr float kExtraNearerMargin = 15.f;
-// Extras only while the arrival is young; after that it is an ordinary target for normal picking.
-constexpr double kExtraWindowS = 15.0;
+// Extras (second and later hunters on a new arrival) are pulled only from a nearby fighter: the arrival is
+// within kExtraMaxDist of him, and clearly nearer to him than his present target (distToOwnTarget - dist >=
+// kExtraNearerMargin). The margin stops a fighter who is running past an arrival that is only slightly off his
+// route from being turned around; it is looser than the original 40 m / 15 m so fresh arrivals fill faster.
+constexpr float kExtraMaxDist = 50.f;
+constexpr float kExtraNearerMargin = 10.f;
+// Extras only while the arrival is young (or freshly re-served after falling to zero); after that it is an
+// ordinary target for normal picking.
+constexpr double kExtraWindowS = 20.0;
 // An arrival that fell back to zero hunters after it was first served is re-served after this growing delay
 // (base * 2^repeats, capped): an unreachable officer cannot drain one hunter after another.
-constexpr double kZeroReserveBaseS = 10.0;
-constexpr double kZeroReserveCapS = 300.0;
+constexpr double kZeroReserveBaseS = 3.0;
+constexpr double kZeroReserveCapS = 60.0;
 
 // One living gang fighter as seen by the donor choice.
 struct DonorView {
@@ -54,12 +55,15 @@ inline bool moverNearArrival(const DonorView& v) {
 //  - an arrival at or above its share is never served again by the reassignment, a free fighter included (the
 //    share test comes before the free-fighter branch, so a free fighter is not donated once have >= share).
 //  - no live target: class 0 (nothing to lose), except a mode 1 fighter inside the "let him shoot" window.
-//  - live target: the target must keep two living, acting hunters (src >= 2) and a tracked arrival still below
-//    its share is never stripped.
-//  - first hunter (have == 0): may come from class 0, a merely moving fighter (class 1), an idle fight order
-//    (class 2) or, only from an overcrowded target (src >= 3, two remain), an effective fight (class 3).
-//  - extras (have >= 1): only class 0, or a class 1 mover who is genuinely nearby (moverNearArrival): the
-//    arrival is at most kExtraMaxDist away and at least kExtraNearerMargin nearer than his own target.
+//  - live target: a tracked arrival still at or below its share is never stripped; the last acting hunter on an
+//    older target is not taken, but a two-hunter effective fight may give one for a brand-new arrival (old
+//    target keeps one), and a lone mover near the arrival may also be turned toward it.
+//  - first hunter (have == 0): may come from class 0, a merely moving fighter (class 1, any distance when
+//    src >= 2; src 1 only when moverNearArrival), an idle fight order (class 2) or an effective fight
+//    (class 3, src >= 2 leaves one hunter on the old target).
+//  - extras (have >= 1): class 0, a nearby mover, or an effective fight with src >= 3 (two remain) who is
+//    nearby (moverNearArrival): the arrival is at most kExtraMaxDist away and at least kExtraNearerMargin
+//    nearer than his own target.
 inline int donorClass(const DonorView& v, int have, int share) {
     if (v.excluded || v.avoiding) return DC_NONE;
     if (have >= share) return DC_NONE;
@@ -67,14 +71,20 @@ inline int donorClass(const DonorView& v, int have, int share) {
         if (v.mode == 1 && v.stuckWindow) return DC_NONE;
         return DC_FREE;
     }
-    if (v.src < 2) return DC_NONE;
     if (v.srcIsArrival && v.src <= share) return DC_NONE;
-    if (have >= 1) return ((v.mode == 0 || v.mode == 2) && moverNearArrival(v)) ? DC_MOVING : DC_NONE;
-    if (v.mode == 0 || v.mode == 2) return DC_MOVING;
-    if (v.mode == 1) {
-        if (v.effectiveFight) return v.src >= 3 ? DC_EFFECTIVE_FIGHT : DC_NONE;
-        return DC_IDLE_FIGHT;
+    if (v.src < 2) {
+        // A lone mover already en route to an old target can be turned to a brand-new arrival only when the
+        // arrival is close and clearly nearer. A lone fighter actually fighting (mode 1) is never pulled.
+        if (have == 0 && v.src == 1 && (v.mode == 0 || v.mode == 2) && moverNearArrival(v)) return DC_MOVING;
+        return DC_NONE;
     }
+    if (have >= 1) {
+        if (v.mode == 0 || v.mode == 2) return moverNearArrival(v) ? DC_MOVING : DC_NONE;
+        if (v.mode == 1 && v.effectiveFight && v.src >= 3 && moverNearArrival(v)) return DC_EFFECTIVE_FIGHT;
+        return DC_NONE;
+    }
+    if (v.mode == 0 || v.mode == 2) return DC_MOVING;
+    if (v.mode == 1) return v.effectiveFight ? DC_EFFECTIVE_FIGHT : DC_IDLE_FIGHT;
     return DC_NONE;
 }
 
@@ -88,8 +98,8 @@ inline double zeroReserveDelayS(int repeats) {
     return d < kZeroReserveCapS ? d : kZeroReserveCapS;
 }
 // `done`: a first hunt order was issued on him; `have`: living, acting hunters on him; `topped`: he once reached
-// his share (an ordinary target from then on); `ageS`: seconds since he was noted; `zeroWaitS`: seconds until a
-// zero-hunter re-serve is allowed (<= 0 = allowed now).
+// his share (an ordinary target from then on); `ageS`: seconds since he was noted or last re-served after zero;
+// `zeroWaitS`: seconds until a zero-hunter re-serve is allowed (<= 0 = allowed now).
 inline int serveKind(bool done, int have, int share, bool topped, double ageS, double zeroWaitS) {
     if (have >= share) return SK_NONE;
     if (have <= 0) return (done && zeroWaitS > 0.0) ? SK_NONE : (done ? SK_RESERVE : SK_FIRST);
@@ -127,8 +137,8 @@ inline bool policeProtects(int huntMode, float sameFloorPoliceDist) {
 // Nearer-police switch: a moving hunter takes an officer only when the officer is at least kSwitchSaveM
 // nearer than his present target and kSwitchHoldS have passed since his last switch (hysteresis: two officers
 // at a similar distance never flip-flop).
-constexpr float kSwitchSaveM = 20.f;
-constexpr double kSwitchHoldS = 8.0;
+constexpr float kSwitchSaveM = 15.f;
+constexpr double kSwitchHoldS = 5.0;
 inline bool nearerPoliceSwitch(float ownDist, float officerDist, double sinceLastSwitchS) {
     return sinceLastSwitchS >= kSwitchHoldS && officerDist <= ownDist - kSwitchSaveM;
 }

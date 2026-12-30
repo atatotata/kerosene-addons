@@ -17,21 +17,32 @@ int main() {
     CHECK(shareFor(0, 5) == 1);
     CHECK(shareFor(10, 0) == 1);
 
-    // A live target keeps two hunters; a target with src == 2 can give ONE donor, then no more (two pulls from the
-    // same src == 2 target in one pass must not strip it: after the first hand-over claims.remove makes it src 1).
+    // Aggressive acquisition: a live target keeps at least one acting hunter; a two-hunter effective fight may
+    // give ONE donor to a brand-new arrival (old target keeps one), and a lone mover close to the arrival may be
+    // turned toward it. A lone fighter actually fighting is never pulled.
     {
         DonorView moving;  // mode 2, live target, src 2
         moving.mode = 2;
         moving.liveTarget = true;
         moving.src = 2;
         CHECK(donorClass(moving, 0, 3) == DC_MOVING);
-        moving.src = 1;  // after claims.remove(oldTarget) on the first hand-over
+        moving.src = 1;  // after claims.remove(oldTarget) on the first hand-over; default 0 distances: not near
         CHECK(donorClass(moving, 0, 3) == DC_NONE);
         CHECK(donorClass(moving, 1, 3) == DC_NONE);
-        DonorView fight = moving;  // mode 1 effective fight at src 2: never
+        DonorView loneMover = moving;
+        loneMover.dist = 20.f;
+        loneMover.distToOwnTarget = 50.f;  // 30 m nearer, within 50 m: near enough to turn
+        CHECK(donorClass(loneMover, 0, 3) == DC_MOVING);
+        CHECK(donorClass(loneMover, 1, 3) == DC_NONE);  // extras still need src >= 2
+        loneMover.distToOwnTarget = 25.f;               // only 5 m nearer: not worth turning
+        CHECK(donorClass(loneMover, 0, 3) == DC_NONE);
+        DonorView fight = moving;  // mode 1 effective fight at src 1: never
         fight.mode = 1;
         fight.effectiveFight = true;
         CHECK(donorClass(fight, 0, 3) == DC_NONE);
+        fight.src = 2;  // first hunter may leave one on the old target
+        CHECK(donorClass(fight, 0, 3) == DC_EFFECTIVE_FIGHT);
+        CHECK(donorClass(fight, 1, 3) == DC_NONE);
     }
     // Live check and leash: a failed check or a position beyond the leash only skips the arrival for the short
     // retry delay (retryAt); the pull is counted only when the order really landed on the arrival.
@@ -70,18 +81,19 @@ int main() {
         ex.excluded = true;
         CHECK(donorClass(ex, 0, 3) == DC_NONE);
     }
-    // Zero-hunter arrival with every target fighting (mode 1 effective): the first hunter may come from an
-    // overcrowded target (src >= 3, two remain), never from src 2; the second hunter only from class 0 or 1.
+    // Zero-hunter arrival with every target fighting (mode 1 effective): the first hunter may come from a
+    // two-hunter fight (src >= 2, one remains); the second and later hunters never take from src 2.
     {
         DonorView eff;
         eff.mode = 1;
         eff.liveTarget = true;
         eff.effectiveFight = true;
         eff.src = 2;
-        CHECK(donorClass(eff, 0, 3) == DC_NONE);
+        CHECK(donorClass(eff, 0, 3) == DC_EFFECTIVE_FIGHT);  // first hunter leaves one on the old target
+        CHECK(donorClass(eff, 1, 3) == DC_NONE);             // second hunter never breaks up a two-hunter fight
         eff.src = 3;
         CHECK(donorClass(eff, 0, 3) == DC_EFFECTIVE_FIGHT);  // first hunter on an arrival with zero
-        CHECK(donorClass(eff, 1, 3) == DC_NONE);             // second hunter never breaks up a fight
+        CHECK(donorClass(eff, 1, 3) == DC_NONE);             // not near at default distances: no extra
         eff.src = 8;
         CHECK(donorClass(eff, 0, 3) == DC_EFFECTIVE_FIGHT);
         CHECK(donorClass(eff, 1, 3) == DC_NONE);
@@ -125,7 +137,8 @@ int main() {
     CHECK(!betterDonor({DC_MOVING, 3, 12.f}, {DC_MOVING, 3, 10.f}));
     CHECK(!betterDonor({DC_EFFECTIVE_FIGHT, 9, 1.f}, {DC_IDLE_FIGHT, 2, 99.f}));
 
-    // Review 3: extras (have >= 1) come only from a free fighter or a genuinely nearby mover.
+    // Extras (have >= 1) come from a free fighter, a genuinely nearby mover, or a nearby effective fight with
+    // src >= 3 (two remain on the old target).
     {
         DonorView freev;  // no live target: class 0 donates as an extra
         freev.mode = 3;
@@ -138,21 +151,39 @@ int main() {
         near.distToOwnTarget = 90.f;
         CHECK(donorClass(near, 1, 3) == DC_MOVING);
         CHECK(donorClass(near, 0, 3) == DC_MOVING);
-        near.distToOwnTarget = 42.f;  // only 12 m nearer: not worth turning around
+        near.distToOwnTarget = 30.f + kExtraNearerMargin - 0.1f;  // just under the margin: not worth turning
         CHECK(donorClass(near, 1, 3) == DC_NONE);
-        near.distToOwnTarget = 30.f + 15.f;  // exactly kExtraNearerMargin nearer: allowed
+        near.distToOwnTarget = 30.f + kExtraNearerMargin;  // exactly kExtraNearerMargin nearer: allowed
         CHECK(moverNearArrival(near));
-        near.distToOwnTarget = 30.f + 14.9f;
+        near.distToOwnTarget = 30.f + kExtraNearerMargin - 0.1f;
         CHECK(!moverNearArrival(near));
-        near.dist = 41.f;  // beyond kExtraMaxDist
+        near.dist = kExtraMaxDist + 1.f;  // beyond kExtraMaxDist
         near.distToOwnTarget = 200.f;
         CHECK(!moverNearArrival(near));
         CHECK(donorClass(near, 1, 3) == DC_NONE);
-        near.dist = 40.f;  // at the maximum distance
+        near.dist = kExtraMaxDist;  // at the maximum distance
         CHECK(moverNearArrival(near));
+        near.src = 2;  // a two-hunter mover may also be an extra when nearby (src >= 2)
+        near.dist = 30.f;
+        near.distToOwnTarget = 90.f;
+        CHECK(donorClass(near, 1, 3) == DC_MOVING);
+        DonorView nearFight;  // effective fight, src 3, arrival 25 m away and much nearer than old target
+        nearFight.mode = 1;
+        nearFight.liveTarget = true;
+        nearFight.effectiveFight = true;
+        nearFight.src = 3;
+        nearFight.dist = 25.f;
+        nearFight.distToOwnTarget = 60.f;
+        CHECK(donorClass(nearFight, 1, 3) == DC_EFFECTIVE_FIGHT);
+        nearFight.src = 2;  // extras never break up a two-hunter fight
+        CHECK(donorClass(nearFight, 1, 3) == DC_NONE);
+        nearFight.src = 3;
+        nearFight.dist = kExtraMaxDist + 1.f;  // too far for an extra
+        nearFight.distToOwnTarget = 200.f;
+        CHECK(donorClass(nearFight, 1, 3) == DC_NONE);
     }
-    // Extras window: an arrival is served as an extra only while young and never topped up; after the window or
-    // once it reached its share it is an ordinary target.
+    // Extras window: an arrival is served as an extra only while fresh (not after it reached its share once);
+    // after the window or once topped, it is an ordinary target (a zero re-serve reopens a fresh window).
     {
         CHECK(extrasOpen(false, 0.0));
         CHECK(extrasOpen(false, kExtraWindowS));
@@ -180,14 +211,16 @@ int main() {
     {
         CHECK(nearerPoliceSwitch(90.f, 30.f, kSwitchHoldS));       // 60 m nearer -> switch
         CHECK(!nearerPoliceSwitch(90.f, 30.f, kSwitchHoldS - 0.1)); // too soon after the last switch
-        CHECK(!nearerPoliceSwitch(90.f, 75.f, 100.0));             // only 15 m nearer (< 20): no switch
-        CHECK(nearerPoliceSwitch(90.f, 70.f, 100.0));              // exactly 20 m nearer: switch
+        CHECK(nearerPoliceSwitch(90.f, 75.f, 100.0));              // exactly 15 m nearer: switch
+        CHECK(!nearerPoliceSwitch(90.f, 75.1f, 100.0));            // only 14.9 m nearer (< 15): no switch
         CHECK(nearerPoliceSwitch(30.f, 5.f, 9.0));                 // rival at 5 m, officer at 30 m: switch
         // Two officers at a similar distance: after switching to one at 30 m, the other at 28 m is only 2 m
         // nearer and never pulls him off; an officer at 8 m (beside him) is 22 m nearer and does.
         CHECK(!nearerPoliceSwitch(30.f, 28.f, 20.0));
+        CHECK(nearerPoliceSwitch(30.f, 30.f - kSwitchSaveM, 100.0));        // exactly kSwitchSaveM nearer: switch
+        CHECK(!nearerPoliceSwitch(30.f, 30.f - kSwitchSaveM + 0.1f, 100.0)); // under the margin: no switch
         CHECK(nearerPoliceSwitch(30.f, 8.f, 20.0));
-        CHECK(!nearerPoliceSwitch(30.f, 8.f, 4.0));  // and not within the 8 s hold
+        CHECK(!nearerPoliceSwitch(30.f, 8.f, kSwitchHoldS - 0.1));  // and not inside the hold
     }
     // Detector protection by a same-floor officer: any hunt mode is left alone, mode 0 is not.
     {
