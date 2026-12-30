@@ -39,7 +39,7 @@ constexpr uint32_t kRequiredAbiMinor = 2u;
 const KeroseneApiV1* g_api = nullptr;
 void* g_ctx = nullptr;
 string g_dir;  // addon data folder, ends with a backslash
-const char* const kVersion = "0.1.25";  // the addon info version and the "ready" line (same string)
+const char* const kVersion = "0.1.26";  // the addon info version and the "ready" line (same string)
 
 // ---------------------------------------------------------------------------------------------------------------
 // strings, logging, files, ini
@@ -606,13 +606,17 @@ constexpr double kGunDenseWindow = 5.0;
 constexpr double kGunLazyEvery = 2.0;
 constexpr double kGunRefuseWindow = 60.0;
 // 0.1.23: fear watch. Every guard is sampled every kFearSampleS s for the game's fear reactions (fleeing,
-// cowering, intimidated, responding to threat). A guard in one has its tasks cleared, its hardening
-// re-applied and its order given again (think() re-tasks when the clocks are reset), at most once per
-// kFearClearGap s and kFearClears times per guard; logs are throttled per guard per kFearLogGap s.
+// cowering, intimidated, responding to threat). Only the real fear flags (kFearActionMask) act: a guard with
+// one has its tasks cleared, its hardening re-applied and its order given again (think() re-tasks when the
+// clocks are reset), at most once per kFearClearGap s and kFearClears times per episode; "responding to
+// threat" alone is normal combat alertness and is only logged (0.1.26). Logs are throttled per guard.
 constexpr double kFearSampleS = 0.25;
 constexpr double kFearClearGap = 1.0;
 constexpr double kFearLogGap = 2.0;
-constexpr int kFearClears = 30;  // 0.1.25: one guard kept fleeing for 18 s and used up 6 clears
+constexpr double kThreatLogGap = 30.0;  // 0.1.26: responding-to-threat alone: at most one line per this many s
+constexpr int kFearActionMask = 7;      // 0.1.26: bits 1 fleeing, 2 cowering, 4 intimidated (8 = threat response)
+constexpr int kFleeTraceSamples = 16;   // 0.1.26: "flee probe:" lines per fear episode (one per 0.25 s sample)
+constexpr int kFearClears = 30;  // per fear episode (0.1.26), was per guard lifetime
 constexpr int kDefaultWeaponSet = 1;
 constexpr int kWeaponNone = -1;
 constexpr int kWeaponMelee = 100;
@@ -1276,9 +1280,13 @@ struct Guard {
     SpaceWatch pursueSpace, directSpace, followSpace;
     double breachLogAt = -1e9;     // 0.1.22: last "no clear spot beside" line
     // 0.1.23: fear watch (fearWatch): when the guard was hired, sample/log/clear clocks and clears so far.
-    double bornAt = -1e9, fearProbeAt = -1e9, fearLogAt = -1e9, fearClearAt = -1e9;
+    // 0.1.26: fearEpisode = real fear being acted on (budget resets when it ends); fleeTraceLeft = probe lines
+    // left in this episode; lastFearMask/threatLogAt throttle "responding to threat" only logging.
+    double bornAt = -1e9, fearProbeAt = -1e9, fearLogAt = -1e9, fearClearAt = -1e9, threatLogAt = -1e9;
     int fearClears = 0;
-    bool fearSeen = false;
+    bool fearEpisode = false;
+    int fleeTraceLeft = 0;
+    int lastFearMask = 0;
     int gunMask = 0, gunMaskSet = -1;  // 0.1.20: set guns seen on this guard at the last look, and for which set
     double gunProbeAt = 0;         // 0.1.21: last set-gun sample (dense for kGunDenseWindow s after a give)
     double gunLostAt[3] = {-1e9, -1e9, -1e9};  // 0.1.21: last time set gun i (of the current set) left this guard
@@ -2520,35 +2528,67 @@ int fearMask(const Entity& p) {
 // dropped (clearTasks immediate), the hardening re-applied (harden: blocked events, AlwaysFight and
 // DisableFleeFromCombat on) and the tasking clocks reset so think() gives the guard its order again on the
 // next tick. Stationed guards and guards in a vehicle are only logged.
+// 0.1.26: only the three real fear flags (fleeing, cowering, intimidated) act. A guard that is only
+// "responding to threat" was the norm for nearly every guard in the 12/28 Ped War battle, even while
+// following; counting it as fear spent the 30-clear budget and cleared/re-tasked fighting guards once a
+// second. Threat response alone is now logged only at kThreatLogGap or on a flag change. Clearing is
+// budgeted per real-fear episode. While a real fear flag is up, every sample also logs a "flee probe:" line
+// (task status, target's combat and shooting, speed, time since the last clear) for kFleeTraceSamples
+// samples, so the log shows whether the state survives a clear or comes straight back.
 void fearWatch(Guard& g, double now) {
     if (now - g.fearProbeAt < kFearSampleS) return;
     g.fearProbeAt = now;
     const int mask = fearMask(g.ped);
+    const int act = mask & kFearActionMask;
+    if (g.fearEpisode && !act) {  // real fear over: report and reset the episode budget
+        g.fearEpisode = false;
+        g.fleeTraceLeft = 0;
+        klog(0, "fear cleared: %s is not afraid any more (%d clear(s))", g.name.c_str(), g.fearClears);
+        g.fearClears = 0;
+    }
     if (!mask) {
-        if (g.fearSeen) {  // 0.1.24: say when the flags go away, so the log shows which clear worked
-            g.fearSeen = false;
-            klog(0, "fear cleared: %s is not afraid any more (%d clear(s))", g.name.c_str(), g.fearClears);
-        }
+        g.lastFearMask = 0;
         return;
     }
-    g.fearSeen = true;
+    if (act && !g.fearEpisode) {  // fresh real-fear episode: fresh budget and a short probe trace
+        g.fearEpisode = true;
+        g.fearClears = 0;
+        g.fleeTraceLeft = kFleeTraceSamples;
+    }
     const Entity gv = ncall<Entity>(N_VEH_USING, "GET_VEHICLE_PED_IS_USING", g.ped, 0);
-    const bool canClear = g.station == 0 && !gv.valid() && now - g.fearClearAt >= kFearClearGap && g.fearClears < kFearClears;
-    if (now - g.fearLogAt >= kFearLogGap || canClear) {
-        g.fearLogAt = now;
-        char fl[48] = {};
-        if (mask & 1) strcat(fl, "fleeing ");
-        if (mask & 2) strcat(fl, "cowering ");
-        if (mask & 4) strcat(fl, "intimidated ");
-        if (mask & 8) strcat(fl, "responding-to-threat ");
-        const Entity t = g.pursueActive ? g.pursue : g.target;
-        const float d = t.valid() ? dist(coords(g.ped), coords(t)) : -1.f;
-        const long hired = g.bornAt > -1e8 ? long((now - g.bornAt) * 1000.0) : -1L;
-        klog(1, "fear: %s [%s] held %08X hp %d, %s phase %d target %.0f m combat %d, %ld ms after hire, last %s: %s",
+    const bool blocked = g.station != 0 || gv.valid();
+    const bool canClear = act != 0 && !blocked && now - g.fearClearAt >= kFearClearGap && g.fearClears < kFearClears;
+    char fl[48] = {};
+    if (mask & 1) strcat(fl, "fleeing ");
+    if (mask & 2) strcat(fl, "cowering ");
+    if (mask & 4) strcat(fl, "intimidated ");
+    if (mask & 8) strcat(fl, "responding-to-threat ");
+    const Entity t = g.pursueActive ? g.pursue : g.target;
+    const float d = t.valid() ? dist(coords(g.ped), coords(t)) : -1.f;
+    const long hired = g.bornAt > -1e8 ? long((now - g.bornAt) * 1000.0) : -1L;
+    const bool changed = mask != g.lastFearMask;
+    // 0.1.26: threat response alone has its own sparse log and never clears anything.
+    if (act ? (canClear || now - g.fearLogAt >= kFearLogGap) : (changed || now - g.threatLogAt >= kThreatLogGap)) {
+        const char* what = !act ? "threat response only, not clearing"
+                          : canClear ? "clearing tasks, calming, hardening and order again"
+                          : blocked ? "watching (stationed or in a vehicle)"
+                          : g.fearClears >= kFearClears ? "watching (out of clears)" : "watching";
+        klog(act ? 1 : 0, "fear: %s [%s] held %08X hp %d, %s phase %d target %.0f m combat %d, %ld ms after hire, last %s: %s",
              g.name.c_str(), fl, unsigned(heldWeapon(g.ped)), health(g.ped),
              g.pursueActive ? "chasing" : g.target.valid() ? "fighting" : "following", g.pursuePhase, d,
-             t.valid() && inCombatWith(g.ped, t) ? 1 : 0, hired, g.lastAction[0] ? g.lastAction : "-",
-             canClear ? "clearing tasks, calming, hardening and order again" : "watching");
+             t.valid() && inCombatWith(g.ped, t) ? 1 : 0, hired, g.lastAction[0] ? g.lastAction : "-", what);
+        if (act) g.fearLogAt = now; else g.threatLogAt = now;
+    }
+    g.lastFearMask = mask;
+    if (act && g.fleeTraceLeft > 0) {
+        --g.fleeTraceLeft;
+        const int ts = ncall<int>(N_SCRIPT_TASK_STATUS, "GET_SCRIPT_TASK_STATUS", g.ped, 0x2E85A751u, 1);
+        const int thp = t.valid() ? health(t) : -1;
+        klog(1, "flee probe: %s [%s] held %08X hp %d, task %d combat %d speed %.1f, target hp %d combat %d shooting %d %.0f m, %ld ms since clear, %d clear(s), action %s",
+             g.name.c_str(), fl, unsigned(heldWeapon(g.ped)), health(g.ped), ts,
+             t.valid() && inCombatWith(g.ped, t) ? 1 : 0, speed(g.ped), thp,
+             t.valid() && inCombatWith(t, g.ped) ? 1 : 0, t.valid() && isShooting(t) ? 1 : 0, d,
+             long((now - g.fearClearAt) * 1000.0), g.fearClears, g.lastAction[0] ? g.lastAction : "-");
     }
     if (!canClear) return;
     g.fearClearAt = now;

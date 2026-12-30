@@ -1,5 +1,5 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.25 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.26 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.14.5-alpha (addon ABI 1.2
@@ -41,12 +41,15 @@ reset settings and the saved squad.
 
 Notes
 -----
-- 0.1.23-0.1.25: guards hired near gang/hostile peds got the game's fear reaction
-  (fleeing, dropped guns, ran off). A 0.25 s fear watch logs `fear:`, clears the
-  ped's flee attributes (all 11 bits) and threat tier, clears tasks and hardens
-  again (up to 30 times, once a second each), and logs `fear cleared:` when it
-  ends. 0.1.24 raised squad size to 12 (Squad Size, Point Guards, Guards Who
-  Patrol). Untested in game.
+- 0.1.23-0.1.26: guards hired near gang/hostile peds got the game's fear reaction
+  (fleeing, dropped guns, ran off). A 0.25 s fear watch logs `fear:`; only real
+  fear (fleeing, cowering, intimidated) acts: once a second, up to 30 times per
+  episode, it clears the ped's flee attributes (all 11 bits) and threat tier,
+  clears tasks and hardens again, and logs `fear cleared:` when it ends.
+  "Responding to threat" alone is normal alertness and is only logged (0.1.26).
+  `flee probe:` lines trace real fear (task status, target state, time since the
+  last clear). 0.1.24 raised squad size to 12 (Squad Size, Point Guards, Guards
+  Who Patrol). Untested in game.
 - 0.1.19: automatic loadout repairs are paced - first try at once, then after 10,
   30 and 90 s, then stopped with one log line (the guard keeps fighting with what
   it has). A gun lost right after every give (12/22: 90 re-arms in 90 s, fps cut
@@ -92,6 +95,6 @@ Notes
   The addon does not heal it, and a reclaim from state.ini adopts a down guard without healing it. 0.1.8 removed
   the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.25 ready (...)".
+  "Bodyguards+ 0.1.26 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.
