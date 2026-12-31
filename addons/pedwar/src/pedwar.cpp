@@ -9,6 +9,7 @@
 #include "indoor_exit.h"      // 0.5.13-dev indoor hunt exits: pure inside-fighter/outside-target rule
 #include "wanted_surge.h"     // 0.5.13-dev 5-star gang surge: pure trigger level, tempo, grace and coalition rules
 #include "surveillance.h"     // 0.5.13-dev CCTV camera sweep: pure camera-model, floor and shooter-eligibility rules
+#include "air_truce.h"        // 0.5.13-dev air truce: pure ambient law helicopter target rules
 
 #include <algorithm>
 #include <atomic>
@@ -2437,6 +2438,7 @@ extern double g_huntNow, g_huntWarTime, g_huntAllyTime;
 extern bool g_huntWarOn, g_huntAllyOn;
 extern KeroHandle g_huntAmbient[];
 extern KeroVec3 g_huntAmbientPos[], g_huntAllyCentre;
+extern bool g_huntAmbientAir[];  // 0.5.13-dev air truce: ambient law peds seen airborne in their vehicle
 void manhuntResetFighter(Fighter& f);
 // 0.5.13-dev truce ceasefire (defined after the manhunt module): truce-start clear job, in-truce detector, the
 // common order gate for rival gang mains and the Manhunt hand-off after a clear.
@@ -9894,6 +9896,17 @@ bool enemyCentroid(int faction, KeroVec3& out) {
         c.z += f.pos.z;
         ++n;
     }
+    // 0.5.13-dev air truce: unadopted ambient law aircraft (marked by the truce scan) also draw the circle centre
+    // toward the law side, so the helicopter does not keep orbiting the zone centre while chasing police aircraft.
+    if (areEnemiesEx(faction, false, kPoliceFaction, false)) {
+        for (int i = 0; i < g_huntAmbientCount; ++i) {
+            if (!g_huntAmbientAir[i]) continue;
+            c.x += g_huntAmbientPos[i].x;
+            c.y += g_huntAmbientPos[i].y;
+            c.z += g_huntAmbientPos[i].z;
+            ++n;
+        }
+    }
     if (n == 0) return false;
     out.x = c.x / float(n);
     out.y = c.y / float(n);
@@ -10000,7 +10013,9 @@ bool airOrderPassenger(AircraftRun& a, int c, const KeroHandle& target) {
     ++g_airAttackFailed;
     return false;
 }
-// Distance from the aircraft to a live enemy ped handle (false when it is gone / no longer an enemy).
+// Distance from the aircraft to a live enemy ped handle (false when it is gone / no longer an enemy). 0.5.13-dev
+// air truce: an unadopted ambient law ped marked as airborne by the truce scan is a valid target too, using the
+// scan's stored position (no extra ped_info in the aircraft tick).
 bool airEnemyDist(const AircraftRun& a, int c, const KeroHandle& h, float& distOut) {
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned || o.allyAssist || !sameHandle(o.h, h)) continue;
@@ -10008,7 +10023,40 @@ bool airEnemyDist(const AircraftRun& a, int c, const KeroHandle& h, float& distO
         distOut = dist3(a.pos, o.pos);
         return true;
     }
+    const bool enemy = areEnemiesEx(a.faction, a.crewHoldout[c], kPoliceFaction, false);
+    for (int i = 0; i < g_huntAmbientCount; ++i) {
+        if (!airtruce::listedAirTarget(sameHandle(g_huntAmbient[i], h), g_huntAmbientAir[i], enemy)) continue;
+        distOut = dist3(a.pos, g_huntAmbientPos[i]);
+        return true;
+    }
     return false;
+}
+
+bool airAmbientTarget(const KeroHandle& h) {
+    if (!handleValid(h)) return false;
+    for (int i = 0; i < g_huntAmbientCount; ++i)
+        if (g_huntAmbientAir[i] && sameHandle(g_huntAmbient[i], h)) return true;
+    return false;
+}
+
+// 0.5.13-dev air truce: nearest enemy for a passenger, Fighters first (nearestEnemyPed keeps its wanted-cop
+// priority) then unadopted ambient law aircraft from the truce scan; picks whichever is 3D closer.
+KeroHandle nearestAirEnemy(int faction, bool holdout, const KeroVec3& from, float& distOut) {
+    KeroVec3 at{};
+    KeroHandle best = nearestEnemyPed(faction, holdout, from, &at);
+    float bestD = handleValid(best) ? dist3(from, at) : 1e9f;
+    if (areEnemiesEx(faction, holdout, kPoliceFaction, false)) {
+        for (int i = 0; i < g_huntAmbientCount; ++i) {
+            if (!g_huntAmbientAir[i]) continue;
+            const float d = dist3(from, g_huntAmbientPos[i]);
+            if (d < bestD) {
+                bestD = d;
+                best = g_huntAmbient[i];
+            }
+        }
+    }
+    distOut = bestD;
+    return best;
 }
 // 0.5.13-dev air approach: largest horizontal distance of the circle centre from the zone centre.
 float airCircleCentreMax() { return float(g_radius) + kAirCircleCentrePad; }
@@ -11162,15 +11210,7 @@ void updateAircraft(double dt) {
                 if (!alive) continue;
                 const bool inCombat = (cpi.flags & KEROSENE_PEDFLAG_IN_COMBAT) != 0;
                 float nearDist = 1e9f;
-                KeroHandle near = nearestEnemyPed(a.faction, a.crewHoldout[c], a.pos, nullptr);
-                if (handleValid(near)) {
-                    for (const Fighter& o : g_fighters) {
-                        if (o.alive && !o.despawned && !o.allyAssist && sameHandle(o.h, near)) {
-                            nearDist = dist3(a.pos, o.pos);
-                            break;
-                        }
-                    }
-                }
+                KeroHandle near = nearestAirEnemy(a.faction, a.crewHoldout[c], a.pos, nearDist);
                 const double now = g_elapsed;
                 KeroHandle& cur = a.crewTarget[c];
                 float curDist = 1e9f;
@@ -11219,9 +11259,10 @@ void updateAircraft(double dt) {
                     if (a.crewInCombat[c]) ++inCombat;
                 }
                 const KeroHandle t0 = a.crewCount > 1 ? a.crewTarget[1] : KeroHandle{};
+                const char* targetKind = !handleValid(t0) ? "none" : (airAmbientTarget(t0) ? "ambient-aircraft" : "fighter");
                 logf(KEROSENE_LOG_INFO,
                      "air %d combat: target %s, dist %.0f m, orders %d/%d failed (war %d/%d), crew armed %d, in combat %d, alt %.0f m",
-                     a.index, handleValid(t0) ? "yes" : "none", double(a.crewTargetDist[1]),
+                     a.index, targetKind, double(a.crewTargetDist[1]),
                      a.attackOrders, a.attackFailed, g_airAttackOrders, g_airAttackFailed, armed, inCombat,
                      double(a.altitude));
             }
@@ -14936,6 +14977,7 @@ struct TruceJob {
     KeroVec3 ambientPos[kTruceScanCap];
     KeroHandle ambient[kTruceScanCap];
     bool ambientInVeh[kTruceScanCap];  // 0.5.13-dev: per-ambient vehicle flag for the arrival line
+    bool ambientAir[kTruceScanCap];    // 0.5.13-dev air truce: in-vehicle law ped whose vehicle was airborne at scan
     int onFoot = 0, inVeh = 0;
     int copCount = 0, copCursor = 0;
     KeroHandle copList[kTruceScanCap];
@@ -19684,18 +19726,21 @@ void truceJobStep() {
                     const float d = j.ambientDist[a];
                     const KeroVec3 p = j.ambientPos[a];
                     const bool veh = j.ambientInVeh[a];
+                    const bool air = j.ambientAir[a];
                     int b = a - 1;
                     while (b >= 0 && j.ambientDist[b] > d) {
                         j.ambient[b + 1] = j.ambient[b];
                         j.ambientDist[b + 1] = j.ambientDist[b];
                         j.ambientPos[b + 1] = j.ambientPos[b];
                         j.ambientInVeh[b + 1] = j.ambientInVeh[b];
+                        j.ambientAir[b + 1] = j.ambientAir[b];
                         --b;
                     }
                     j.ambient[b + 1] = h;
                     j.ambientDist[b + 1] = d;
                     j.ambientPos[b + 1] = p;
                     j.ambientInVeh[b + 1] = veh;
+                    j.ambientAir[b + 1] = air;
                 }
                 // 0.5.13 truce area keep/release hysteresis: snapshot the owned truce cops for TR_CHECK. Handles,
                 // not indices: the Fighter is looked up again for every check (entries may be erased meanwhile).
@@ -19729,10 +19774,19 @@ void truceJobStep() {
             if (info.in_vehicle) ++j.inVeh;
             else ++j.onFoot;
             if (j.ambientCount < kTruceScanCap) {
+                // 0.5.13-dev air truce: while the truce holds, law peds riding well above ground (police helicopters)
+                // are remembered as air targets for gang aircraft gunners; cars stay ground targets.
+                bool air = false;
+                if (info.in_vehicle && handleValid(info.vehicle) && g_api &&
+                    KEROSENE_API_HAS(g_api, entity_height_above_ground)) {
+                    const float alt = g_api->entity_height_above_ground(g_api->context, info.vehicle);
+                    air = airtruce::ambientLawAircraft(true, true, true, alt);
+                }
                 j.ambient[j.ambientCount] = h;
                 j.ambientDist[j.ambientCount] = d;
                 j.ambientPos[j.ambientCount] = info.pos;
                 j.ambientInVeh[j.ambientCount] = info.in_vehicle != 0;
+                j.ambientAir[j.ambientCount] = air;
                 ++j.ambientCount;
             }
             continue;
@@ -19831,6 +19885,7 @@ void truceJobStep() {
                     j.ambientDist[kept] = j.ambientDist[i];
                     j.ambientPos[kept] = j.ambientPos[i];
                     j.ambientInVeh[kept] = j.ambientInVeh[i];
+                    j.ambientAir[kept] = j.ambientAir[i];
                 }
                 ++kept;
             }
@@ -19856,8 +19911,10 @@ void truceJobStep() {
         // 0.5.13 manhunt: keep the scan's unadopted ambient law handles (no extra scan) as hunt targets.
         g_huntAmbientCount = 0;
         for (int i = 0; i < j.ambientCount && g_huntAmbientCount < kHuntAmbientMax; ++i) {
-            g_huntAmbientPos[g_huntAmbientCount] = j.ambientPos[i];
-            g_huntAmbient[g_huntAmbientCount++] = j.ambient[i];
+            const int n = g_huntAmbientCount++;
+            g_huntAmbientPos[n] = j.ambientPos[i];
+            g_huntAmbientAir[n] = j.ambientAir[i];
+            g_huntAmbient[n] = j.ambient[i];
         }
         g_truceAmbient = j.ambientCount;
         g_truceAmbientFoot = j.onFoot;
@@ -22988,6 +23045,7 @@ constexpr float kHuntSwitchBesideM = 25.f;
 double g_huntNow = 0.0;
 KeroHandle g_huntAmbient[kHuntAmbientMax];
 KeroVec3 g_huntAmbientPos[kHuntAmbientMax];
+bool g_huntAmbientAir[kHuntAmbientMax];
 int g_huntAmbientCount = 0;
 KeroVec3 g_huntAllyCentre{};
 enum HuntSide { HS_GANG = 0, HS_POLICE = 1, HS_ALLY = 2 };
@@ -23180,6 +23238,7 @@ void surgeScanPublish() {
     for (int i = 0; i < n; ++i) {
         g_huntAmbient[i] = s.found[i];
         g_huntAmbientPos[i] = s.foundPos[i];
+        g_huntAmbientAir[i] = false;  // surge law scan has no vehicle altitude data; only the truce scan marks air targets
     }
     g_huntAmbientCount = n;
     if (g_elapsed - g_surgeScanLogAt >= 10.0) {

@@ -712,8 +712,16 @@ kind of hidden legacy row there under their old label; nothing extra is shown on
   passengers skipped, failed ped_info issues no order). The circle stays 50 m radius / 40 m altitude (host minHeight 40 rule);
   no claim of flying lower/closer. The normal seat weapon is T2-capped on every arm path (passengers first try a stronger seat gun; see Seat guns below), and seated passengers stay UNCAPPED.
 - Targets: enemy gangs, plan police, truce police and wanted cops (when backup is active); never allies, the
-  player, bodyguards or ambient unadopted police (not Fighters). Aircrew are not Fighters (uncapped while seated; on
+  player, bodyguards or ambient unadopted police on foot or in ground vehicles (not Fighters); unadopted ambient
+  law peds whose vehicle sits well above ground during a police truce are valid aircraft targets (see Air truce below). Aircrew are not Fighters (uncapped while seated; on
   rappel the seat marker clears before the ground arm item and he is a normally capped Fighter). No API can clear a seated passenger's old order (limit).
+- Air truce (0.5.13-dev, unverified in game): during a police truce, the truce scan records which unadopted
+  ambient law peds are riding in a vehicle at least 20 m (up to 5000 m) above ground, and gang aircraft gunners
+  treat those ambient law helicopters as enemy targets alongside tracked Fighters, using the scan's stored
+  position (at most a scan interval old). The nearest such target can be picked for a passenger order, `ped_fight`
+  targets its handle, the existing target validation and gunner-in-combat checks accept it, and the circle centre
+  also considers it; the 10 s `air N combat` log names `ambient-aircraft` as the target kind. No new native or
+  host ABI is added, and a host without `entity_height_above_ground` keeps the old Fighter-only targeting.
 - A friendly AA gunner on foot who targets the player is cleared with the normal wrapper and re-ordered at his
   aircraft next tick (role ends if no valid aircraft). Launcher re-equips have a per-fighter, per-war total cap of 8
   (never reset) and 3 per role assignment (reset only when tracked launcher rounds drop, i.e. the launcher really
