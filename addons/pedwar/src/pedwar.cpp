@@ -8,6 +8,7 @@
 #include "truce_ceasefire.h"  // 0.5.13-dev truce crossfire ceasefire v2: pure two-distance rule for the in-truce detector
 #include "indoor_exit.h"      // 0.5.13-dev indoor hunt exits: pure inside-fighter/outside-target rule
 #include "wanted_surge.h"     // 0.5.13-dev 5-star gang surge: pure trigger level, tempo, grace and coalition rules
+#include "surveillance.h"     // 0.5.13-dev CCTV camera sweep: pure camera-model, floor and shooter-eligibility rules
 
 #include <algorithm>
 #include <atomic>
@@ -265,6 +266,10 @@ const int kBusterChoices[3] = {0, 25, 50};
 // active police truce ends, and uncapped T4 foot waves plus armoured cars and an armed helicopter spawn up to
 // Kerosene's world-ped limit. Ends 5 s after wanted drops below 5 stars or at war stop. Snapshotted at startWar.
 int g_wantedSurge = 0;
+// Shoot CCTV cameras (0.5.13-dev, off by default, unverified in game): partner gang peds spawned inside a premises
+// shoot out nearby CCTV camera props on their floor through the host object API (fork ABI 1.22 world_object_scan /
+// world_object_break). Snapshotted at startWar; the setting is saved as "Shoot CCTV cameras".
+int g_cameras = 0;
 
 // Transport reinforcements (0.4.0, off by default): boats, paradrops, plane landings and trains replace the
 // occasional car wave. g_trMode: 0 Auto (terrain), 1 Cars only, 2 Mixed.
@@ -528,6 +533,7 @@ bool g_sidesMade = false;
 struct Fighter {
     KeroHandle h;
     bool surge = false;  // 0.5.13-dev 5-star gang surge: spawned by a surge wave (log/diagnostic only)
+    int8_t spawnIndoor = -1;  // 0.5.13-dev CCTV sweep: -1 unknown, 0 spawned outside, 1 spawned inside a premises
     int faction = 0;
     int type = 0;
     // FT_* of the owning faction, for tier loadouts
@@ -1818,6 +1824,54 @@ std::atomic<int> g_surgeSpawned{0};  // surge-spawned fighters committed
 size_t g_surgeRearmCursor = 0;
 bool g_surgeRearmComplete = false;
 float g_surgeVehAngle = 0.0f, g_surgeAirAngle = 0.0f;
+// 0.5.13-dev CCTV camera sweep runtime state (UI fiber only; reset in addonInit, startWar and stopWar).
+bool g_warCameras = false;  // setting on for this war (snapshotted in startWar)
+uint64_t g_camKeys[camsweep::kMaxCameraModels];
+const char* g_camKeyNames[camsweep::kMaxCameraModels] = {};
+int g_camKeyCount = 0;
+struct CamPremise {
+    float x = 0.f, y = 0.f, z = 0.f;
+    bool used = false;
+};
+CamPremise g_camPremises[camsweep::kMaxPremises];
+int g_camPremiseCount = 0;
+bool g_camPlayerChecked = false;
+double g_camScanAt = 0.0;
+struct CamTarget {
+    bool used = false;
+    bool done = false;    // broken this war, or given up after repeated failures
+    bool broken = false;  // world_object_break answered OK: never a target again this war
+    uint64_t key = 0;     // object_id when nonzero, else handle/model/rounded pos
+    uint32_t objectId = 0;
+    uint64_t model = 0;
+    KeroHandle handle{};
+    float x = 0.f, y = 0.f, z = 0.f;
+    double lastSeen = 0.0;
+    int fails = 0;
+};
+CamTarget g_camTargets[camsweep::kMaxCameras];
+uint32_t g_camDestroyed = 0, g_camFound = 0;
+bool g_camNoApiLogged = false, g_camUnsupportedLogged = false;
+double g_camLogAt = -1e9, g_camBreakLogAt = -1e9, g_camWarnAt = -1e9;
+int g_camPremiseCursor = 0, g_camSpawnCursor = 0;
+int g_camLogFoundCount = -1;
+void camSweepReset() {
+    for (CamPremise& p : g_camPremises) p = CamPremise{};
+    g_camPremiseCount = 0;
+    g_camPlayerChecked = false;
+    g_camScanAt = 0.0;
+    for (CamTarget& t : g_camTargets) t = CamTarget{};
+    g_camDestroyed = 0;
+    g_camFound = 0;
+    g_camNoApiLogged = false;
+    g_camUnsupportedLogged = false;
+    g_camLogAt = -1e9;
+    g_camBreakLogAt = -1e9;
+    g_camWarnAt = -1e9;
+    g_camPremiseCursor = 0;
+    g_camSpawnCursor = 0;
+    g_camLogFoundCount = -1;
+}
 bool effectiveSurgeGear() { return g_surgeGear.load() != 0; }
 // Worker-safe: atomics only. Partner (gang/local) faction types get the surge T4 override; law and animals keep
 // the saved escalation tier (g_escTier, -1 when escalation is off).
@@ -15111,6 +15165,9 @@ void startWar() {
         else
             g_warWantedSurge = true;
     }
+    // 0.5.13-dev CCTV camera sweep: snapshot the setting for this war and start the camera state clean.
+    g_warCameras = g_cameras != 0;
+    camSweepReset();
     int per = perBase;
     if (per * g_planCount + animals > cap)
         per = std::max(1, (cap - animals) / std::max(1, g_planCount));
@@ -15640,6 +15697,7 @@ void startWar() {
              g_escalation ? "max tier below 3" : "escalation off");
     logf(KEROSENE_LOG_INFO, "spawn near cover %s%s", coverActive() ? "on" : "off",
          kSpawnCoverSupported ? "" : " (needs a newer Kerosene header)");
+    logf(KEROSENE_LOG_INFO, "shoot CCTV cameras %s", g_warCameras ? "on" : "off");
     if (coverActive()) {
         for (int i = 0; i < g_planCount; ++i) {
             const int enemy = nearestEnemyFaction(i, g_anchor[i], g_anchor);
@@ -16330,9 +16388,14 @@ void stopWar(const char* reason) {
     const int surgeStartsN = g_surgeStarts, surgeWavesN = g_surgeWaves.load(), surgeSpawnedN = g_surgeSpawned.load();
     const int surgeCarsN = g_surgeCars, surgeAirN = g_surgeAir, surgeRearmN = g_surgeRearmQueued;
     const double surgeSecondsN = g_surgeSeconds;
+    // 0.5.13-dev CCTV camera sweep counters for the summary (only logged when the option was on for this war).
+    const bool camOn = g_warCameras;
+    const unsigned camFoundN = g_camFound, camBrokenN = g_camDestroyed;
 
     g_warActive = false;
     g_warWantedSurge = false;  // the surge ends with the war; spawned fighters/vehicles stay ordinary war units
+    g_warCameras = false;      // 0.5.13-dev CCTV camera sweep ends with the war
+    camSweepReset();
     g_surgeActive = false;
     g_surgeGear.store(0);
     g_surgeBelowSince = -1.0;
@@ -16606,6 +16669,8 @@ void stopWar(const char* reason) {
              "surge: starts %d, active %.0f s, waves %d, spawned %d, armored cars %d, armed aircraft %d, re-arm "
              "queued %d",
              surgeStartsN, surgeSecondsN, surgeWavesN, surgeSpawnedN, surgeCarsN, surgeAirN, surgeRearmN);
+    if (camOn)
+        logf(KEROSENE_LOG_INFO, "surveillance: cameras found %u, shot out %u", camFoundN, camBrokenN);
     if (backupOn)
         logf(KEROSENE_LOG_INFO,
              "wanted backup: starts %d, active %.0f s, cops adopted %d, killed %d, released %d, buster orders %d",
@@ -16931,6 +16996,274 @@ bool issueIndoorExit(Fighter& f, const KeroHandle& target, const KeroVec3& tpos,
         f.lastOrderAt = g_elapsed;
     }
     return true;
+}
+// ---- 0.5.13-dev CCTV camera sweep (optional, off by default; unverified in game) --------------------------------
+// With the setting on, a partner gang fighter that spawned inside a premises registers that floor; nearby gang
+// peds then shoot out matching CCTV camera props within kScanRadius on that floor through the host object API
+// (fork ABI 1.22: world_object_scan / world_object_break), at most kMaxBreaksPerPass per tick, without changing
+// any fighter's orders. The host fires the visual shot and removes/breaks the object. No scan without premises.
+bool hasObjectApi() {
+    return g_api && KEROSENE_API_HAS(g_api, world_object_scan) && KEROSENE_API_HAS(g_api, world_object_break) &&
+           g_api->world_object_scan && g_api->world_object_break;
+}
+const char* camModelName(uint64_t key) {
+    for (int i = 0; i < g_camKeyCount && i < camsweep::kMaxCameraModels; ++i)
+        if (g_camKeys[i] == key && g_camKeyNames[i]) return g_camKeyNames[i];
+    return "camera";
+}
+bool camPartnerFighter(const Fighter& f) {
+    return f.alive && !f.despawned && isPartnerFaction(f.faction) && !f.truceCop && !f.wantedCop && !f.allyAssist &&
+           !f.animal && !f.aaRole;
+}
+void camAddPremise(float x, float y, float z) {
+    if (g_camPremiseCount >= camsweep::kMaxPremises) return;
+    for (int i = 0; i < g_camPremiseCount; ++i) {
+        const CamPremise& p = g_camPremises[i];
+        if (p.used && camsweep::premisesNear(p.x, p.y, x, y, p.z, z)) return;
+    }
+    for (int i = 0; i < camsweep::kMaxPremises; ++i) {
+        if (g_camPremises[i].used) continue;
+        g_camPremises[i] = CamPremise{};
+        g_camPremises[i].x = x;
+        g_camPremises[i].y = y;
+        g_camPremises[i].z = z;
+        g_camPremises[i].used = true;
+        if (i >= g_camPremiseCount) g_camPremiseCount = i + 1;
+        return;
+    }
+}
+// First pass of the war: when the player is inside, her position registers as a premises before any spawn lands.
+void camCheckPlayerPremise() {
+    if (g_camPlayerChecked) return;
+    if (!hasIndoorProbe() || !handleValid(g_player)) return;
+    g_camPlayerChecked = true;
+    if (indoorProbeState(g_player) != indoorexit::kInside) return;
+    KeroVec3 pp{};
+    if (g_api->player_pos(g_api->context, &pp) != KEROSENE_OK) pp = g_zoneCentre;
+    camAddPremise(pp.x, pp.y, pp.z);
+}
+// Classifies up to 4 partner-gang fighters per tick as spawned inside (registers their premise) or outside.
+void camClassifySpawns() {
+    if (!hasIndoorProbe() || g_fighters.empty()) return;
+    const int n = int(g_fighters.size());
+    if (g_camSpawnCursor >= n) g_camSpawnCursor = 0;
+    int budget = 4;  // at most 4 classification reads per tick (indoorProbeState is cached and budgeted)
+    for (int k = 0; k < n && budget > 0; ++k) {
+        Fighter& f = g_fighters[(g_camSpawnCursor + k) % n];
+        if (f.spawnIndoor >= 0) continue;
+        if (!camPartnerFighter(f) || !handleValid(f.h)) continue;
+        if (f.inVehicle || f.dropping) continue;  // retry once he is on foot
+        const int st = indoorProbeState(f.h);
+        --budget;
+        if (st == indoorexit::kInside) {
+            f.spawnIndoor = 1;
+            camAddPremise(f.pos.x, f.pos.y, f.pos.z);
+        } else if (st == indoorexit::kOutside) {
+            f.spawnIndoor = 0;
+        }
+        // unknown (0): leave -1 and retry on a later tick
+    }
+    g_camSpawnCursor = (g_camSpawnCursor + 1) % n;
+}
+bool camPremiseHasShooter(const CamPremise& p) {
+    const KeroVec3 at{p.x, p.y, p.z};
+    for (const Fighter& f : g_fighters) {
+        if (!camPartnerFighter(f)) continue;
+        if (!camsweep::sameFloor(f.pos.z, p.z)) continue;
+        if (dist3(f.pos, at) <= camsweep::kShootRange + 5.f) return true;
+    }
+    return false;
+}
+uint64_t camTargetKey(const KeroObjectInfoV1& e) {
+    if (e.object_id != 0) return uint64_t(e.object_id);
+    uint64_t k = e.handle.a * 0x9E3779B97F4A7C15ull ^ (e.handle.b + e.model_key * 0xC2B2AE3D27D4EB4Full);
+    const int32_t qx = int32_t(std::lround(e.pos.x * 10.f));
+    const int32_t qy = int32_t(std::lround(e.pos.y * 10.f));
+    const int32_t qz = int32_t(std::lround(e.pos.z * 10.f));
+    k ^= (uint64_t(uint32_t(qx)) << 32) | uint64_t(uint32_t(qy));
+    k ^= uint64_t(uint32_t(qz)) * 0x2545F4914F6CDD1Dull;
+    return k | (1ull << 63);  // object ids are small; the high bit keeps fallback keys apart
+}
+void camScanUpsert(const KeroObjectInfoV1& e, float premiseZ, double now) {
+    if (!camsweep::sameFloor(e.pos.z, premiseZ)) return;  // never mix floors
+    const uint64_t key = camTargetKey(e);
+    const bool brokenFlag = (e.flags & KEROSENE_OBJECT_FLAG_BROKEN) != 0;
+    for (int i = 0; i < camsweep::kMaxCameras; ++i) {
+        CamTarget& t = g_camTargets[i];
+        if (!t.used || t.key != key) continue;
+        t.lastSeen = now;
+        if (brokenFlag) {
+            t.done = true;
+            t.broken = true;
+            return;
+        }
+        if (t.broken) return;  // shot out already; ignore a stale report
+        t.done = false;
+        t.fails = 0;
+        t.objectId = e.object_id;
+        t.model = e.model_key;
+        t.handle = e.handle;
+        t.x = e.pos.x;
+        t.y = e.pos.y;
+        t.z = e.pos.z;
+        return;
+    }
+    if (brokenFlag) return;  // already broken: do not target it again
+    int slot = -1;
+    double oldest = 0.0;
+    for (int i = 0; i < camsweep::kMaxCameras; ++i) {
+        CamTarget& t = g_camTargets[i];
+        if (!t.used) {
+            slot = i;
+            break;
+        }
+        if (t.done && !camsweep::targetFresh(now, t.lastSeen) && (slot < 0 || t.lastSeen < oldest)) {
+            slot = i;
+            oldest = t.lastSeen;
+        }
+    }
+    if (slot < 0) return;  // table full of live targets
+    CamTarget& t = g_camTargets[slot];
+    t = CamTarget{};
+    t.used = true;
+    t.key = key;
+    t.objectId = e.object_id;
+    t.model = e.model_key;
+    t.handle = e.handle;
+    t.x = e.pos.x;
+    t.y = e.pos.y;
+    t.z = e.pos.z;
+    t.lastSeen = now;
+    ++g_camFound;
+}
+// Every kScanIntervalS seconds: scan at most 2 registered premises (round robin) that have a living partner fighter
+// within kShootRange + 5 m on the same floor.
+void camScanStep(double now) {
+    if (g_camPremiseCount <= 0) return;
+    if (now < g_camScanAt) return;
+    g_camScanAt = now + double(camsweep::kScanIntervalS);
+    int scanned = 0;
+    int tried = 0;
+    const int total = g_camPremiseCount;
+    while (tried < total && scanned < 2) {
+        const int idx = (g_camPremiseCursor + tried) % total;
+        ++tried;
+        const CamPremise& p = g_camPremises[idx];
+        if (!p.used || !camPremiseHasShooter(p)) continue;
+        ++scanned;
+        KeroObjectInfoV1 out[camsweep::kMaxCameras];
+        std::memset(out, 0, sizeof out);
+        for (int i = 0; i < camsweep::kMaxCameras; ++i) out[i].size = sizeof(KeroObjectInfoV1);
+        uint32_t count = 0;
+        const KeroVec3 at{p.x, p.y, p.z};
+        const int32_t rc = g_api->world_object_scan(g_api->context, at, camsweep::kScanRadius, g_camKeys,
+                                                    uint32_t(g_camKeyCount), out, uint32_t(camsweep::kMaxCameras),
+                                                    &count);
+        if (rc == KEROSENE_OK) {
+            const uint32_t n = count < uint32_t(camsweep::kMaxCameras) ? count : uint32_t(camsweep::kMaxCameras);
+            for (uint32_t i = 0; i < n; ++i) {
+                if (out[i].model_key == 0) continue;
+                camScanUpsert(out[i], p.z, now);
+            }
+        } else if (rc == KEROSENE_UNSUPPORTED) {
+            if (!g_camUnsupportedLogged) {
+                g_camUnsupportedLogged = true;
+                logLine(KEROSENE_LOG_INFO, "surveillance: host object scan unsupported; camera sweep paused");
+            }
+            return;
+        } else if (now - g_camWarnAt >= 5.0) {
+            g_camWarnAt = now;
+            logf(KEROSENE_LOG_WARNING, "surveillance: world_object_scan answered rc %d", int(rc));
+        }
+    }
+    g_camPremiseCursor = (g_camPremiseCursor + tried) % total;
+    // Discovery line: only when the number of cameras found this war changes, at most once per 2 s.
+    if (int(g_camFound) != g_camLogFoundCount && now - g_camLogAt >= 2.0) {
+        g_camLogAt = now;
+        g_camLogFoundCount = int(g_camFound);
+        logf(KEROSENE_LOG_INFO, "surveillance: %u camera(s) found near premises (%d premise(s), %u broken)",
+             g_camFound, g_camPremiseCount, g_camDestroyed);
+    }
+}
+// Each tick: up to kMaxBreaksPerPass fresh targets, each shot by the nearest eligible gang shooter. The host fires
+// the visual shot and removes/breaks the object; orders and tasks of the shooter are not touched.
+void camBreakStep(double now) {
+    int attempts = 0;
+    for (int ti = 0; ti < camsweep::kMaxCameras && attempts < camsweep::kMaxBreaksPerPass; ++ti) {
+        CamTarget& t = g_camTargets[ti];
+        if (!t.used || t.done) continue;
+        if (!camsweep::targetFresh(now, t.lastSeen)) continue;  // stale: ignore until a scan refreshes it
+        const KeroVec3 camPos{t.x, t.y, t.z};
+        int best = -1;
+        float bestD = 0.f;
+        for (int i = 0; i < int(g_fighters.size()); ++i) {
+            const Fighter& f = g_fighters[i];
+            const float d = dist3(f.pos, camPos);
+            const bool partnerGang = isPartnerFaction(f.faction) && !f.truceCop && !f.wantedCop;
+            const bool armedGun = f.gunHash != 0 && f.launcherHash == 0;
+            const bool ammoBusy = f.ammoEmptyAction != -1 || f.ammoMeleePending || f.ammoMeleeRetry;
+            if (!camsweep::shooterEligible(f.alive, f.despawned, partnerGang, armedGun, f.inVehicle, f.dropping,
+                                           f.allyAssist, f.animal, f.aaRole, f.truceCop, f.wantedCop, ammoBusy, d,
+                                           t.z, f.pos.z))
+                continue;
+            if (best < 0 || d < bestD) {
+                best = i;
+                bestD = d;
+            }
+        }
+        if (best < 0) continue;  // nobody can shoot it right now
+        ++attempts;
+        KeroObjectInfoV1 entry{};
+        entry.size = sizeof(KeroObjectInfoV1);
+        entry.flags = handleValid(t.handle) ? KEROSENE_OBJECT_FLAG_HANDLE : 0u;
+        entry.model_key = t.model;
+        entry.handle = t.handle;
+        entry.pos = camPos;
+        entry.distance = bestD;
+        entry.object_id = t.objectId;
+        const Fighter& shooter = g_fighters[best];
+        const int32_t rc = g_api->world_object_break(g_api->context, &entry, shooter.h);
+        if (rc == KEROSENE_OK) {
+            t.done = true;
+            t.broken = true;
+            ++g_camDestroyed;
+            if (now - g_camBreakLogAt >= 1.0) {
+                g_camBreakLogAt = now;
+                logf(KEROSENE_LOG_INFO,
+                     "surveillance: faction %d fighter #%d shot out camera %s at %.0f m (%u this war)", shooter.faction,
+                     shooter.recruitNo, camModelName(t.model), double(bestD), g_camDestroyed);
+            }
+        } else if (rc == KEROSENE_NOT_FOUND || rc == KEROSENE_BAD_HANDLE) {
+            ++t.fails;  // handle gone: a rescan re-adds the camera if it is still there
+            if (t.fails >= 2) t.done = true;
+        } else {
+            ++t.fails;
+            if (now - g_camWarnAt >= 5.0) {
+                g_camWarnAt = now;
+                logf(KEROSENE_LOG_WARNING, "surveillance: world_object_break answered rc %d for camera %s", int(rc),
+                     camModelName(t.model));
+            }
+            if (t.fails >= 2) t.done = true;
+        }
+    }
+}
+void surveillancePass() {
+    if (!g_warActive || !g_warCameras || !g_live) return;  // zero work when off for this war
+    if (!hasObjectApi() || g_camKeyCount <= 0) {
+        if (!g_camNoApiLogged) {
+            g_camNoApiLogged = true;
+            if (hasObjectApi())
+                logLine(KEROSENE_LOG_INFO, "surveillance: camera model keys unavailable; camera sweep off");
+            else
+                logLine(KEROSENE_LOG_INFO, "surveillance: host object API not available; camera sweep off");
+        }
+        return;
+    }
+    const double now = g_huntNow;
+    camCheckPlayerPremise();
+    camClassifySpawns();
+    camScanStep(now);
+    camBreakStep(now);
 }
 // 0.5.13-dev perf spread: retargetAll() keeps its signature and entry semantics (preamble: player lookup,
 // player-relation refresh, dirty combat style, vehicle-target list) but the per-fighter order loop is now
@@ -20733,6 +21066,7 @@ void tickWar(double dt) {
             // 0.5.13 ABI 1.15: player_ped every tick while a war runs, so a dead/respawning player clears g_havePlayer
             // at once and a respawn/character swap re-applies the relations and re-targets the fighters on the player.
             refreshPlayerHandle();
+            surveillancePass();  // 0.5.13-dev CCTV camera sweep (no-op unless the option was on at war start)
             // 0.5.13 wanted alliance: state machine from this tick's wanted snapshot, then the cheap 1 Hz re-apply of
             // the role relations (also restores them if the player ped or its group changed).
             // 0.5.13-dev 5-star gang surge: state machine first (it may end a truce / rewrite the coalition
@@ -21251,6 +21585,8 @@ void KEROSENE_CALL onSpawnCover(void*, int32_t value) {
     g_spawnCover = value ? 1 : 0;
     if (g_warActive) noteCoverStyleHint();
 }
+// 0.5.13-dev CCTV camera sweep row (snapshotted in startWar, so a change takes effect next war).
+void KEROSENE_CALL onCameras(void*, int32_t value) { g_cameras = value ? 1 : 0; }
 void KEROSENE_CALL onWaves(void*, int32_t value) { g_waves = value ? 1 : 0; }
 void KEROSENE_CALL onWaveInterval(void*, int32_t value) { g_waveInterval = clampInt(value, 20, 120); }
 void KEROSENE_CALL onWaveSize(void*, int32_t value) { g_waveSize = clampInt(value, 1, 8); }
@@ -24934,6 +25270,9 @@ void buildMenus() {
         else
             g_api->add_info(ctx, g_combatMenu, "Spawn near cover",
                             "Prefer spawn spots shielded from the nearest enemy.", coverInfoText, nullptr);
+        syncedToggle(ctx, g_factionsMenu, g_combatMenu, "Shoot CCTV cameras",
+                     "Nearby gang peds shoot out CCTV cameras on their floor inside premises they spawn in (needs the host object API).",
+                     g_cameras, onCameras, nullptr);
         addHeader(ctx, g_combatMenu, "Pursuit");
         saveItem(g_api->add_toggle(ctx, g_combatMenu, "Pursue enemies",
                                    "Move out-of-range or idle fighters toward the enemy so distant factions engage.",
@@ -25268,6 +25607,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_warWantedBackup = false;
     // 0.5.13-dev 5-star gang surge runtime state starts clean.
     g_warWantedSurge = false;
+    // 0.5.13-dev CCTV camera sweep runtime state starts clean.
+    g_warCameras = false;
+    camSweepReset();
     g_surgeActive = false;
     g_surgeGear.store(0);
     g_warBaseCap = 0;
@@ -25420,6 +25762,17 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_movingLeadIdx = clampInt(g_movingLeadIdx, 0, 2);
     g_wantedBackup = g_wantedBackup ? 1 : 0;
     g_wantedSurge = g_wantedSurge ? 1 : 0;  // 0.5.13-dev 5-star gang surge (off by default)
+    g_cameras = g_cameras ? 1 : 0;          // 0.5.13-dev CCTV camera sweep (off by default)
+    // 0.5.13-dev CCTV camera sweep: object model keys of the camera props (same MurmurHash3 helper as peds).
+    g_camKeyCount = 0;
+    for (int i = 0; i < camsweep::cameraModelCount() && i < camsweep::kMaxCameraModels; ++i) {
+        const char* camName = camsweep::cameraModelName(i);
+        const uint64_t camKey = camName ? modelKey(camName) : 0;
+        if (camKey == 0) continue;
+        g_camKeys[g_camKeyCount] = camKey;
+        g_camKeyNames[g_camKeyCount] = camName;
+        ++g_camKeyCount;
+    }
     g_backupRadiusIdx = clampInt(g_backupRadiusIdx, 0, 2);
     g_bustersIdx = clampInt(g_bustersIdx, 0, 2);
     // 0.5.13 large calls: old saved indices 0-2 (3/5/7 allies) keep their meaning; 3-5 are 10/15/20.
@@ -25587,6 +25940,8 @@ void addonShutdown() {
     g_warActive = false;
     g_warWantedBackup = false;
     g_warWantedSurge = false;  // 0.5.13-dev 5-star gang surge
+    g_warCameras = false;      // 0.5.13-dev CCTV camera sweep
+    camSweepReset();
     g_surgeActive = false;
     g_surgeGear.store(0);
     g_surgeScan = SurgeScanState();

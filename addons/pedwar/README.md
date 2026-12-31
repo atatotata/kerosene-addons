@@ -363,6 +363,8 @@ Addons > Ped War
     Combat style                     Assault | Stand | Cover (default Assault)
     Spawn near cover                 prefer spots shielded from the nearest enemy; may be slightly slower
                                      (default off; needs a newer Kerosene, else an info row says so)
+    Shoot CCTV cameras               nearby gang peds shoot out CCTV cameras on their floor inside premises they
+                                     spawn in (default off; needs the host object API)
     ---- Pursuit ----
     Pursue enemies                   move out-of-range or idle fighters toward the enemy (default off)
     Engage range                     stop chasing and fight inside this distance, 20-120 m (default 35)
@@ -1714,6 +1716,10 @@ aircraft once the launcher is tracked and in hand.
 ## 5-star gang surge (0.5.13-dev, unverified in game)
 
 **Police > 5-star gang surge** is an optional toggle (default **off**, saved in `values.ini`, snapshotted at war start) that needs at least one partner faction and triggers while the war runs at 5 wanted stars or more. While it is active, the partner factions become one player-allied coalition against the law (rival partners stop fighting each other, an active police truce ends and no new truce scan starts), and endless partner foot waves plus armored gang cars and armed Valkyrie helicopters spawn around you with tier-4 military gear (launcher frequency High while it lasts) up to Kerosene's world-ped limit - the default is 48, and raise **Max World Peds** up to 512 to allow more (the host limit still applies; while the surge is active, 9 ped slots are kept free for its own armored cars and aircraft, normal foot/car/air waves pause, and Wanted backup's wanted-cop reserve is released so wanted cops can only use room above that vehicle reserve). The surge deactivates 5 seconds after wanted drops below 5 stars or when the war stops; spawned units stay ordinary war units and keep their gear, normal relations resume, and the war's own ped caps return.
+
+## CCTV camera sweep (0.5.13-dev, unverified in game)
+
+**Combat > Shoot CCTV cameras** is an optional toggle (default **off**, saved in `values.ini`, snapshotted at war start) and needs a host with the World API 1.22 object calls (`world_object_scan` and `world_object_break`). When it is on, partner gang peds that spawned inside a premises register that floor, and nearby gang peds on the same floor shoot out matching CCTV camera props found within 24 m of the premises, up to 2 per pass, without changing their combat orders. Cameras already gone are skipped, and the option does nothing when the host lacks the object API.
 
 ## Toggle combinations (0.5.13-dev)
 

@@ -17,14 +17,14 @@
  * examples/street-race is a whole game made with 1.4: start there to see the calls work together.
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */
-/* This fork (ABI 1.21, minor 21) keeps the whole official 1.0..1.4 table first, byte for byte, then appends the
+/* This fork (ABI 1.22, minor 22) keeps the whole official 1.0..1.4 table first, byte for byte, then appends the
  * World API after the official 1.4 fields (draw_gradient, draw_image_part). Its own layout grew in fork minors:
  * 1.6 World API; 1.7 Body Shape and Remembered Takeover; 1.8 exact body copy; 1.9 world_ped_limit; 1.10 model
  * catalog body copy; 1.11 wanted_state_get; 1.12 *_crew_model spawns; 1.13 peds_near_wide; 1.14 ped_targets_player;
  * 1.15 ped_clear_tasks, player_ped, ped_hurt_by_player, player_side_relation_ex, ped_forget_player; 1.16 freecam_pos;
  * 1.17 ped_vehicle_combat; 1.18 heat_area_get; 1.19 ped_remove_weapon_wait; 1.20 no field (indoor floor placement
  * behind KEROSENE_SPAWN_AVOID_ROOF and KEROSENE_SPAWN_NO_STREET_FALLBACK); 1.21 moves the whole official 1.4 table
- * above the World API and moves KEROSENE_UNSUPPORTED from 11 to 12 (11 is official KEROSENE_BUSY); 1.21 also appends partner_side_relation, then ped_indoors, after ped_remove_weapon_wait. Check
+ * above the World API and moves KEROSENE_UNSUPPORTED from 11 to 12 (11 is official KEROSENE_BUSY); 1.21 also appends partner_side_relation, then ped_indoors, after ped_remove_weapon_wait; 1.22 appends world_object_scan, then world_object_break, after ped_indoors. Check
  * KEROSENE_API_HAS(api, field) before using a call. */
 #ifndef KEROSENE_ADDON_H
 #define KEROSENE_ADDON_H
@@ -38,7 +38,7 @@ extern "C" {
 
 /* The API table only grows within a major version; check api->size before using newer fields. */
 #define KEROSENE_ADDON_ABI_MAJOR 1u
-#define KEROSENE_ADDON_ABI_MINOR 21u
+#define KEROSENE_ADDON_ABI_MINOR 22u
 
 #if defined(_WIN32)
 #define KEROSENE_CALL __cdecl
@@ -894,7 +894,7 @@ typedef struct KeroseneAddonInfoV1 {
 #define KEROSENE_API_HAS(api, field) ((api)->size >= offsetof(KeroseneApiV1, field) + sizeof((api)->field))
 
 /* Pass api->context as the first argument of every call. Callbacks run on the UI fiber and must not wait. */
-/* ---- World API (fork extension; this fork ABI 1.21, minor 21; official 1.2, 1.3 and 1.4 fields come first) ------- */
+/* ---- World API (fork extension; this fork ABI 1.22, minor 22; official 1.2, 1.3 and 1.4 fields come first) ------- */
 /* An opaque world entity (ped, vehicle or blip). All zero is invalid; a handle stops being valid when the entity is
  * gone, when Kerosene reloads, or when your addon stops. The game's entity reference is two 64-bit cells, so a handle
  * carries both without narrowing. Initialize one with KEROSENE_HANDLE_NONE. */
@@ -1145,6 +1145,21 @@ typedef struct KeroPedIndoorsV1 {
     float roof_z;         /* diagnostic: ground z from the z=1000 roof probe (0 when the probe did not answer) */
     uint32_t reserved;    /* 0 */
 } KeroPedIndoorsV1;
+
+/* world_object_scan flags (fork ABI 1.22, minor 22). */
+#define KEROSENE_OBJECT_FLAG_HANDLE 1u  /* a live entity handle was resolved for this object */
+#define KEROSENE_OBJECT_FLAG_BROKEN 2u  /* HAS_OBJECT_BEEN_BROKEN is true for the resolved handle */
+/* One object prop found by world_object_scan (fork ABI 1.22, minor 22), passed back to world_object_break. */
+typedef struct KeroObjectInfoV1 {
+    uint32_t size;        /* sizeof(KeroObjectInfoV1); in: 0 or at least the struct size */
+    uint32_t flags;       /* KEROSENE_OBJECT_FLAG_HANDLE / _BROKEN */
+    uint64_t model_key;   /* the game's 64-bit model key */
+    KeroHandle handle;    /* live object entity handle when flags has HANDLE; else zeros */
+    KeroVec3 pos;         /* world position of the object */
+    float distance;       /* metres from the scan point */
+    uint32_t object_id;   /* object-pool entity id when known; else 0 */
+    uint32_t reserved;    /* 0 */
+} KeroObjectInfoV1;
 
 
 /* (fork ABI 1.11, minor 11) The player's wanted state, from wanted_state_get: the wanted stars, the law's wanted
@@ -2574,6 +2589,35 @@ typedef struct KeroseneApiV1 {
      * the struct; nothing written); KEROSENE_BAD_HANDLE (not a ped, or gone; out zeroed); KEROSENE_NOT_ACTIVE;
      * KEROSENE_UNSUPPORTED (no probe usable; out zeroed). */
     int32_t(KEROSENE_CALL* ped_indoors)(void* ctx, KeroHandle ped, KeroPedIndoorsV1* out);
+    /* world_object_scan (fork ABI 1.22, minor 22): appended after ped_indoors. UI fiber only. Finds object props
+     * whose model key is in `model_keys` within `radius` metres of `at` (all-zero `at`: the player's position),
+     * nearest first. `radius` must be > 0 and <= 80; `model_keys` non-null; `model_count` 1..64; every key nonzero;
+     * `count` non-null; `out` non-null when `capacity` > 0 (0 asks for the total only). `*count` is the total number
+     * of matches even beyond `capacity`; up to `capacity` entries are written, each with size = sizeof(KeroObjectInfoV1),
+     * flags (KEROSENE_OBJECT_FLAG_HANDLE when a live entity handle was resolved, KEROSENE_OBJECT_FLAG_BROKEN when
+     * HAS_OBJECT_BEEN_BROKEN), model_key, handle, pos, distance, object_id (pool entity id when known, else 0) and
+     * reserved = 0. The camera model keys must come from the addon. The main scan reads the 1.0.2.1 object pool
+     * (guarded, with the model-info routine signature checked first; disabled for this session on a fault or
+     * mismatch); when the pool layout is unusable, script-handled objects from the world list are tried as a
+     * fallback. `*count` is 0 on every error. Returns KEROSENE_OK; KEROSENE_BAD_ARG; KEROSENE_UNSUPPORTED (pool
+     * layout/signature unavailable and no fallback; also after a pool fault); KEROSENE_NOT_ACTIVE; KEROSENE_ERROR
+     * (no player for the all-zero `at`). */
+    int32_t(KEROSENE_CALL* world_object_scan)(void* ctx, KeroVec3 at, float radius, const uint64_t* model_keys,
+                                              uint32_t model_count, KeroObjectInfoV1* out, uint32_t capacity,
+                                              uint32_t* count);
+    /* world_object_break (fork ABI 1.22, minor 22): appended after world_object_scan. UI fiber only. Takes out one
+     * object prop found by world_object_scan, as one living ped `by_ped`: fires one visual shot toward the object
+     * centre with the ped's held weapon when it has one (failure is not fatal), then sets it targettable, sets its
+     * health to 0 with `by_ped` as the source and deletes it (all guarded). `object` must be non-null, with
+     * `size` 0 or at least sizeof(KeroObjectInfoV1), a nonzero `model_key`, a finite `pos`; `by_ped` must exist, be
+     * a ped and not be dead, else KEROSENE_BAD_HANDLE (any living ped is accepted). The live entity is the stored
+     * handle when flags has HANDLE and it still exists, is an object of that model and is within about 3 m of
+     * `pos`; otherwise the pool object is found again by object_id/model/pos (about 2 m) and its handle resolved
+     * with GET_CLOSEST_OBJECT_OF_TYPE. Returns KEROSENE_OK when the object was broken, deleted or is already gone;
+     * KEROSENE_BAD_ARG (bad arguments); KEROSENE_BAD_HANDLE (by_ped); KEROSENE_NOT_FOUND (no object found at that
+     * place); KEROSENE_NOT_ACTIVE; KEROSENE_ERROR (still present, or a native unavailable/faulted). Unverified in
+     * game. */
+    int32_t(KEROSENE_CALL* world_object_break)(void* ctx, const KeroObjectInfoV1* object, KeroHandle by_ped);
 } KeroseneApiV1;
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
