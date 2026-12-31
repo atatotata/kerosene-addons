@@ -9,7 +9,7 @@ namespace camsweep {
 
 constexpr float kScanRadius = 24.f;        // metres: world_object_scan radius around a registered premise
 constexpr float kFloorDz = 3.0f;           // metres: same-floor tolerance (different floors are never mixed)
-constexpr float kShootRange = 30.f;        // metres (3D): how far a shooter may be from a camera
+constexpr float kShootRange = 45.f;        // metres (3D): how far a shooter may be from a camera
 constexpr float kScanIntervalS = 2.0f;     // seconds between two scan rounds
 constexpr int kMaxPremises = 12;           // registered indoor premises (spawn floors)
 constexpr int kMaxCameras = 64;            // tracked camera targets
@@ -60,8 +60,10 @@ inline bool premisesNear(float ax, float ay, float bx, float by, float az, float
     return std::sqrt(dx * dx + dy * dy) <= kPremiseNearM && sameFloor(az, bz);
 }
 
-// A gang fighter allowed to shoot out a camera: alive, on foot, partner gang (not truce/wanted cop), armed with
-// an ordinary gun, not busy with ammo, within kShootRange (3D, > 0) of the camera and on the camera's floor.
+// A gang fighter allowed to shoot out a camera: alive, on foot, partner gang (not truce/wanted cop), armedGun
+// (a tracked ordinary gun, or the fallback: an eligible on-foot partner whose hands may hold no weapon - the host
+// still breaks the object and only skips the visual shot), not busy with ammo, within kShootRange (3D, > 0) of the
+// camera and on the camera's floor.
 inline bool shooterEligible(bool alive, bool despawned, bool partnerGang, bool armedGun, bool inVehicle,
                             bool dropping, bool ally, bool animal, bool aaRole, bool truceCop, bool wantedCop,
                             bool ammoBusy, float dist, float camZ, float pedZ) {

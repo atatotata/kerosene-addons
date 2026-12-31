@@ -1854,7 +1854,7 @@ struct CamTarget {
 CamTarget g_camTargets[camsweep::kMaxCameras];
 uint32_t g_camDestroyed = 0, g_camFound = 0;
 bool g_camNoApiLogged = false, g_camUnsupportedLogged = false;
-double g_camLogAt = -1e9, g_camBreakLogAt = -1e9, g_camWarnAt = -1e9;
+double g_camLogAt = -1e9, g_camBreakLogAt = -1e9, g_camWarnAt = -1e9, g_camNoShooterLogAt = -1e9;
 int g_camPremiseCursor = 0, g_camSpawnCursor = 0;
 int g_camLogFoundCount = -1;
 void camSweepReset() {
@@ -1870,6 +1870,7 @@ void camSweepReset() {
     g_camLogAt = -1e9;
     g_camBreakLogAt = -1e9;
     g_camWarnAt = -1e9;
+    g_camNoShooterLogAt = -1e9;
     g_camPremiseCursor = 0;
     g_camSpawnCursor = 0;
     g_camLogFoundCount = -1;
@@ -17185,14 +17186,21 @@ void camScanStep(double now) {
     if (int(g_camFound) != g_camLogFoundCount && now - g_camLogAt >= 2.0) {
         g_camLogAt = now;
         g_camLogFoundCount = int(g_camFound);
-        logf(KEROSENE_LOG_INFO, "surveillance: %u camera(s) found near premises (%d premise(s), %u broken)",
-             g_camFound, g_camPremiseCount, g_camDestroyed);
+        int withHandle = 0;
+        for (const CamTarget& t : g_camTargets)
+            if (t.used && handleValid(t.handle)) ++withHandle;
+        logf(KEROSENE_LOG_INFO,
+             "surveillance: %u camera(s) found near premises (%d premise(s), %u broken, %u with handle)", g_camFound,
+             g_camPremiseCount, g_camDestroyed, unsigned(withHandle));
     }
 }
-// Each tick: up to kMaxBreaksPerPass fresh targets, each shot by the nearest eligible gang shooter. The host fires
-// the visual shot and removes/breaks the object; orders and tasks of the shooter are not touched.
+// Each tick: up to kMaxBreaksPerPass fresh targets, each shot by the nearest eligible gang shooter. First pass:
+// a partner fighter with a tracked ordinary gun; fallback pass: any on-foot partner fighter without a launcher or
+// bat/melee state (the host still breaks the object and only skips the visual shot when the hands hold no weapon).
+// The host removes/breaks the object; orders and tasks of the shooter are not touched.
 void camBreakStep(double now) {
     int attempts = 0;
+    int noShooter = 0;
     for (int ti = 0; ti < camsweep::kMaxCameras && attempts < camsweep::kMaxBreaksPerPass; ++ti) {
         CamTarget& t = g_camTargets[ti];
         if (!t.used || t.done) continue;
@@ -17200,22 +17208,34 @@ void camBreakStep(double now) {
         const KeroVec3 camPos{t.x, t.y, t.z};
         int best = -1;
         float bestD = 0.f;
-        for (int i = 0; i < int(g_fighters.size()); ++i) {
-            const Fighter& f = g_fighters[i];
-            const float d = dist3(f.pos, camPos);
-            const bool partnerGang = isPartnerFaction(f.faction) && !f.truceCop && !f.wantedCop;
-            const bool armedGun = f.gunHash != 0 && f.launcherHash == 0;
-            const bool ammoBusy = f.ammoEmptyAction != -1 || f.ammoMeleePending || f.ammoMeleeRetry;
-            if (!camsweep::shooterEligible(f.alive, f.despawned, partnerGang, armedGun, f.inVehicle, f.dropping,
-                                           f.allyAssist, f.animal, f.aaRole, f.truceCop, f.wantedCop, ammoBusy, d,
-                                           t.z, f.pos.z))
-                continue;
-            if (best < 0 || d < bestD) {
-                best = i;
-                bestD = d;
+        auto pick = [&](bool fallback) {
+            best = -1;
+            bestD = 0.f;
+            for (int i = 0; i < int(g_fighters.size()); ++i) {
+                const Fighter& f = g_fighters[i];
+                const float d = dist3(f.pos, camPos);
+                const bool partnerGang = isPartnerFaction(f.faction) && !f.truceCop && !f.wantedCop;
+                const bool armedGun = fallback
+                                          ? (f.launcherHash == 0 && !f.ammoMeleeGiven && !f.ammoMeleePending &&
+                                             !f.ammoMeleeRetry)
+                                          : (f.gunHash != 0 && f.launcherHash == 0);
+                const bool ammoBusy = f.ammoEmptyAction != -1 || f.ammoMeleePending || f.ammoMeleeRetry;
+                if (!camsweep::shooterEligible(f.alive, f.despawned, partnerGang, armedGun, f.inVehicle, f.dropping,
+                                               f.allyAssist, f.animal, f.aaRole, f.truceCop, f.wantedCop, ammoBusy, d,
+                                               t.z, f.pos.z))
+                    continue;
+                if (best < 0 || d < bestD) {
+                    best = i;
+                    bestD = d;
+                }
             }
+        };
+        pick(false);
+        if (best < 0) pick(true);  // fallback: on-foot partner without a launcher or bat/melee state
+        if (best < 0) {
+            ++noShooter;  // nobody can break it right now
+            continue;
         }
-        if (best < 0) continue;  // nobody can shoot it right now
         ++attempts;
         KeroObjectInfoV1 entry{};
         entry.size = sizeof(KeroObjectInfoV1);
@@ -17238,8 +17258,15 @@ void camBreakStep(double now) {
                      shooter.recruitNo, camModelName(t.model), double(bestD), g_camDestroyed);
             }
         } else if (rc == KEROSENE_NOT_FOUND || rc == KEROSENE_BAD_HANDLE) {
-            ++t.fails;  // handle gone: a rescan re-adds the camera if it is still there
+            // Handle gone or bad ped handle: same rate-limited warning as other failures (the host may be retrying
+            // handle resolution); a rescan re-adds the camera if it is still there.
+            ++t.fails;
             if (t.fails >= 2) t.done = true;
+            if (now - g_camWarnAt >= 5.0) {
+                g_camWarnAt = now;
+                logf(KEROSENE_LOG_WARNING, "surveillance: world_object_break answered rc %d for camera %s", int(rc),
+                     camModelName(t.model));
+            }
         } else {
             ++t.fails;
             if (now - g_camWarnAt >= 5.0) {
@@ -17249,6 +17276,13 @@ void camBreakStep(double now) {
             }
             if (t.fails >= 2) t.done = true;
         }
+    }
+    // Fresh cameras left without any eligible shooter this pass (rate-limited to one line per 5 s).
+    if (noShooter > 0 && now - g_camNoShooterLogAt >= 5.0) {
+        g_camNoShooterLogAt = now;
+        logf(KEROSENE_LOG_INFO,
+             "surveillance: %d fresh camera(s), no eligible shooter (need partner on foot, same floor, within %.0f m)",
+             noShooter, double(camsweep::kShootRange));
     }
 }
 void surveillancePass() {

@@ -1719,7 +1719,7 @@ aircraft once the launcher is tracked and in hand.
 
 ## CCTV camera sweep (0.5.13-dev, unverified in game)
 
-**Combat > Shoot CCTV cameras** is an optional toggle (default **off**, saved in `values.ini`, snapshotted at war start) and needs a host with the World API 1.22 object calls (`world_object_scan` and `world_object_break`). When it is on, partner gang peds that spawned inside a premises register that floor, and nearby gang peds on the same floor shoot out matching CCTV camera props found within 24 m of the premises, up to 2 per pass, without changing their combat orders. Cameras already gone are skipped, and the option does nothing when the host lacks the object API.
+**Combat > Shoot CCTV cameras** is an optional toggle (default **off**, saved in `values.ini`, snapshotted at war start) and needs a host with the World API 1.22 object calls (`world_object_scan` and `world_object_break`). When it is on, partner gang peds that spawned inside a premises register that floor, and gang peds on the same floor within 45 m of a matching CCTV camera prop found within 24 m of the premises shoot it out, up to 2 per pass, without changing their combat orders; if no gang ped carries a tracked gun, a nearby on-foot gang ped without a launcher or bat can still break the camera (the host skips the visual shot when the hands hold no weapon). Cameras already gone are skipped and the diagnostics log found cameras with handles, break failures and fresh cameras left without a shooter. The option does nothing when the host lacks the object API.
 
 ## Toggle combinations (0.5.13-dev)
 

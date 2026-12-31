@@ -28,7 +28,7 @@ int main() {
     // Constants are the documented ones.
     CHECK(sameValue(kScanRadius, 24.f));
     CHECK(sameValue(kFloorDz, 3.0f));
-    CHECK(sameValue(kShootRange, 30.f));
+    CHECK(sameValue(kShootRange, 45.f));
     CHECK(sameValue(kScanIntervalS, 2.0f));
     CHECK(sameValue(kMaxPremises, 12));
     CHECK(sameValue(kMaxCameras, 64));
@@ -114,9 +114,10 @@ int main() {
         a.wantedCop = true; CHECK(!a.eligible()); a.wantedCop = false;
         a.ammoBusy = true; CHECK(!a.eligible()); a.ammoBusy = false;
         a.dist = 0.f; CHECK(!a.eligible()); a.dist = -1.f; CHECK(!a.eligible()); a.dist = 10.f;
-        // Distance boundaries: > 0 and <= 30.
+        // Distance boundaries: > 0 and <= 45.
+        a.dist = 45.f; CHECK(a.eligible());
+        a.dist = 45.1f; CHECK(!a.eligible());
         a.dist = 30.f; CHECK(a.eligible());
-        a.dist = 30.01f; CHECK(!a.eligible());
         a.dist = 0.001f; CHECK(a.eligible());
         a.dist = 10.f;
         // Floor boundaries: sameFloor with the camera's z.
