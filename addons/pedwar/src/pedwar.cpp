@@ -160,7 +160,7 @@ int g_waves = 0;
 int g_waveInterval = 45;   // seconds, 20..120
 int g_waveSize = 4;
 // peds per wave, 1..8
-int g_maxAliveWave = 32;   // reinforcements stop at this many alive, cap 40
+int g_maxAliveWave = 32;   // reinforcements stop at this many alive, 4..KEROSENE_WORLD_PEDS_MAX (effective min with cap)
 int g_maxTotal = 40;
 // cap on owned peds at once, own range 8..512; the effective cap is also capped by the host's world-ped limit (default 48)
 int g_role = 0;
@@ -21687,7 +21687,7 @@ void KEROSENE_CALL onCameras(void*, int32_t value) { g_cameras = value ? 1 : 0; 
 void KEROSENE_CALL onWaves(void*, int32_t value) { g_waves = value ? 1 : 0; }
 void KEROSENE_CALL onWaveInterval(void*, int32_t value) { g_waveInterval = clampInt(value, 20, 120); }
 void KEROSENE_CALL onWaveSize(void*, int32_t value) { g_waveSize = clampInt(value, 1, 8); }
-void KEROSENE_CALL onMaxAliveWave(void*, int32_t value) { g_maxAliveWave = clampInt(value, 4, 40); }
+void KEROSENE_CALL onMaxAliveWave(void*, int32_t value) { g_maxAliveWave = clampInt(value, 4, KEROSENE_WORLD_PEDS_MAX); }
 void KEROSENE_CALL onMaxTotal(void*, int32_t value) { g_maxTotal = clampInt(value, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX); }
 void KEROSENE_CALL onCarWaves(void*, int32_t value) { g_carWaves = value ? 1 : 0; }
 void KEROSENE_CALL onCarInterval(void*, int32_t value) { g_carInterval = clampInt(value, 30, 180); }
@@ -25464,8 +25464,8 @@ void buildMenus() {
                                 g_waveInterval, 20, 120, 5, "%d s", onWaveInterval, nullptr));
         saveItem(g_api->add_int(ctx, g_reinfMenu, "Peds per wave", "How many peds each wave brings.",
                                 g_waveSize, 1, 8, 1, "%d", onWaveSize, nullptr));
-        saveItem(g_api->add_int(ctx, g_reinfMenu, "Max alive", "Waves stop while this many fighters are alive (cap 40).",
-                                g_maxAliveWave, 4, 40, 1, "%d", onMaxAliveWave, nullptr));
+        saveItem(g_api->add_int(ctx, g_reinfMenu, "Max alive", "Waves stop while this many fighters are alive (4-512, limited by Max total and the Kerosene world-ped limit).",
+                                g_maxAliveWave, 4, KEROSENE_WORLD_PEDS_MAX, 1, "%d", onMaxAliveWave, nullptr));
         addHeader(ctx, g_reinfMenu, "Car waves");
         if (hasCars()) {
             saveItem(g_api->add_toggle(ctx, g_reinfMenu, "Car waves",
@@ -25826,6 +25826,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     g_radius = clampInt(g_radius, 50, 300);
     g_engageRange = clampInt(g_engageRange, 20, 120);
+    g_maxAliveWave = clampInt(g_maxAliveWave, 4, KEROSENE_WORLD_PEDS_MAX);
     g_maxTotal = clampInt(g_maxTotal, KEROSENE_WORLD_PEDS_MIN, KEROSENE_WORLD_PEDS_MAX);
     g_escStepMin = clampInt(g_escStepMin, 1, 10);
     g_escMaxTier = clampInt(g_escMaxTier, 1, 4);

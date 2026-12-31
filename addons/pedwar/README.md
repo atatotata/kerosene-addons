@@ -403,7 +403,7 @@ Addons > Ped War
     Foot waves                       on/off (default off)
     Wave interval                    20-120 s (default 45)
     Peds per wave                    1-8 (default 4)
-    Max alive                        same limit the waves respect (default 32, cap 40)
+    Max alive                        same limit the waves respect (default 32, 4-512, limited by Max total and the Kerosene world-ped limit)
     ---- Car waves ----
     Car waves                        on/off (default off; needs the vehicle World API)
     Car interval                     30-180 s (default 60)
