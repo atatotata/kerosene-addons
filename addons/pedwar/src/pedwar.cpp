@@ -1856,7 +1856,7 @@ uint32_t g_camDestroyed = 0, g_camFound = 0;
 bool g_camNoApiLogged = false, g_camUnsupportedLogged = false;
 double g_camLogAt = -1e9, g_camBreakLogAt = -1e9, g_camWarnAt = -1e9, g_camNoShooterLogAt = -1e9;
 int g_camPremiseCursor = 0, g_camSpawnCursor = 0;
-int g_camLogFoundCount = -1;
+int g_camLogFoundCount = -1, g_camLogHandleCount = -1;
 void camSweepReset() {
     for (CamPremise& p : g_camPremises) p = CamPremise{};
     g_camPremiseCount = 0;
@@ -1874,6 +1874,7 @@ void camSweepReset() {
     g_camPremiseCursor = 0;
     g_camSpawnCursor = 0;
     g_camLogFoundCount = -1;
+    g_camLogHandleCount = -1;
 }
 bool effectiveSurgeGear() { return g_surgeGear.load() != 0; }
 // Worker-safe: atomics only. Partner (gang/local) faction types get the surge T4 override; law and animals keep
@@ -17182,13 +17183,14 @@ void camScanStep(double now) {
         }
     }
     g_camPremiseCursor = (g_camPremiseCursor + tried) % total;
-    // Discovery line: only when the number of cameras found this war changes, at most once per 2 s.
-    if (int(g_camFound) != g_camLogFoundCount && now - g_camLogAt >= 2.0) {
+    // Discovery line: only when the number of cameras found or resolved handles changes, at most once per 2 s.
+    int withHandle = 0;
+    for (const CamTarget& t : g_camTargets)
+        if (t.used && handleValid(t.handle)) ++withHandle;
+    if ((int(g_camFound) != g_camLogFoundCount || withHandle != g_camLogHandleCount) && now - g_camLogAt >= 2.0) {
         g_camLogAt = now;
         g_camLogFoundCount = int(g_camFound);
-        int withHandle = 0;
-        for (const CamTarget& t : g_camTargets)
-            if (t.used && handleValid(t.handle)) ++withHandle;
+        g_camLogHandleCount = withHandle;
         logf(KEROSENE_LOG_INFO,
              "surveillance: %u camera(s) found near premises (%d premise(s), %u broken, %u with handle)", g_camFound,
              g_camPremiseCount, g_camDestroyed, unsigned(withHandle));
@@ -17217,7 +17219,7 @@ void camBreakStep(double now) {
                 const bool partnerGang = isPartnerFaction(f.faction) && !f.truceCop && !f.wantedCop;
                 const bool armedGun = fallback
                                           ? (f.launcherHash == 0 && !f.ammoMeleeGiven && !f.ammoMeleePending &&
-                                             !f.ammoMeleeRetry)
+                                             !f.ammoMeleeRetry && !f.meleeFallback && !f.unarmed)
                                           : (f.gunHash != 0 && f.launcherHash == 0);
                 const bool ammoBusy = f.ammoEmptyAction != -1 || f.ammoMeleePending || f.ammoMeleeRetry;
                 if (!camsweep::shooterEligible(f.alive, f.despawned, partnerGang, armedGun, f.inVehicle, f.dropping,
