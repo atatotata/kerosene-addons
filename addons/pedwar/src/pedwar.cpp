@@ -1824,7 +1824,8 @@ std::atomic<int> g_surgeSpawned{0};  // surge-spawned fighters committed
 size_t g_surgeRearmCursor = 0;
 bool g_surgeRearmComplete = false;
 float g_surgeVehAngle = 0.0f, g_surgeAirAngle = 0.0f;
-// 0.5.13-dev CCTV camera sweep runtime state (UI fiber only; reset in addonInit, startWar and stopWar).
+// 0.5.13-dev CCTV camera sweep runtime state (UI fiber only; starts zeroed as static state, reset in startWar,
+// stopWar and addonShutdown).
 bool g_warCameras = false;  // setting on for this war (snapshotted in startWar)
 uint64_t g_camKeys[camsweep::kMaxCameraModels];
 const char* g_camKeyNames[camsweep::kMaxCameraModels] = {};
@@ -1840,7 +1841,8 @@ double g_camScanAt = 0.0;
 struct CamTarget {
     bool used = false;
     bool done = false;    // broken this war, or given up after repeated failures
-    bool broken = false;  // world_object_break answered OK: never a target again this war
+    bool broken = false;  // world_object_break answered OK: skipped while this slot is live; a stale slot can be
+                          // recycled if a later scan reports the prop present again
     uint64_t key = 0;     // object_id when nonzero, else handle/model/rounded pos
     uint32_t objectId = 0;
     uint64_t model = 0;
@@ -17036,8 +17038,10 @@ void camAddPremise(float x, float y, float z) {
 void camCheckPlayerPremise() {
     if (g_camPlayerChecked) return;
     if (!hasIndoorProbe() || !handleValid(g_player)) return;
+    const int st = indoorProbeState(g_player);
+    if (st == indoorexit::kUnknown) return;  // no definite answer yet: retry later (probe is cached and budgeted)
     g_camPlayerChecked = true;
-    if (indoorProbeState(g_player) != indoorexit::kInside) return;
+    if (st != indoorexit::kInside) return;
     KeroVec3 pp{};
     if (g_api->player_pos(g_api->context, &pp) != KEROSENE_OK) pp = g_zoneCentre;
     camAddPremise(pp.x, pp.y, pp.z);
