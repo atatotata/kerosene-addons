@@ -10,7 +10,7 @@ Compiled only; not yet tested in game.
 ### Changed
 
 - **Rebuilt for Kerosene 0.15.6, World API 1.22.** Re-vendored `include/kerosene_addon.h` byte-for-byte
-  from the fork's `integrate/kerosene-0.15.6` @ `8fd56d1` (ABI 1.22; upstream 0.15.6 left the addon
+  from the fork's `integrate/kerosene-0.15.6` @ `cc42822` (ABI 1.22; upstream 0.15.6 left the addon
   header unchanged) and the ViceHook SDK from 0.33.0 to 0.38.1 (Kerosene 0.15.6's `sdk/vicehook`).
   No native id, ViceHook signature or source behaviour changed: the 112 native ids and 47 native names
   this addon calls keep the same ids in the new SDK, `spawnPed` and `vh::invoke` are unchanged, and the

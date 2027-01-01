@@ -13,7 +13,7 @@ third-party material, which keeps its own terms.
   to the separate BodyShapeTakeover addon (see its `THIRD-PARTY.md`).
 - `include/kerosene_addon.h` is kept vendored unchanged from the Kerosene
   World-API fork (atatotata/Kerosene, branch `integrate/kerosene-0.15.6`, commit
-  `8fd56d110463a4ffc10f88da29ce67c2134afe92`; see `include/VENDORED.md`). It is a
+  `cc42822fecf49f7658b6c0edb46b29e1464d7573`; see `include/VENDORED.md`). It is a
   superset of stock Kerosene 0.15.0-alpha's addon API header (version 1.4; 1.3 by
   NaVAWU, 1.2 spawning by Kyuhl): the stock 1.4 fields come first, unchanged,
   and the fork's World API (ABI 1.22) is appended after them. From 0.3.0 Stat Editor

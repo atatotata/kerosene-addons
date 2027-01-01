@@ -14,7 +14,7 @@ Each addon is its own `.asi` built from the [Kerosene addon API](https://github.
   | Addon | Folder | Branch in `main` | Version |
   | --- | --- | --- | --- |
   | Ped War | `addons/pedwar` | `feat/wanted-5star-surge` | 0.5.13-dev |
-  | Bodyguards+ | `addons/bodyguards-plus` | `bodyguards-plus/fix/indoor-pursue-0122` | 0.1.25 |
+  | Bodyguards+ | `addons/bodyguards-plus` | `bodyguards-plus/fix/indoor-pursue-0122` | 0.1.27 |
   | Map ESP | `addons/mapesp` | `mapesp/feat/container-collect-020` | 0.2.0 |
   | Loot ESP | `addons/lootesp` | `update/kerosene-0.14.2` | 0.1.0 |
   | MapContrib | `addons/mapcontrib` | `update/kerosene-0.14.5` | 1.1.0 |
@@ -27,8 +27,8 @@ Each addon is its own `.asi` built from the [Kerosene addon API](https://github.
 
 ## Kerosene builds and addon ABI
 
-- Kerosene builds: [atatotata/Kerosene](https://github.com/atatotata/Kerosene) is the World API fork. **Ped War needs that fork, branch [`integrate/kerosene-0.15.0`](https://github.com/atatotata/Kerosene/tree/integrate/kerosene-0.15.0)** (fork addon ABI 1.21, on official Kerosene v0.15.0-alpha); on stock Kerosene it shows its World API requirement stub and stays inert.
-- All addons except Loot ESP are built against the ABI 1.21 header. The World API moved there, so they refuse fork builds with ABI 1.5 to 1.20, and the fork refuses addons built for those. Update Kerosene and the addons together.
+- Kerosene builds: [atatotata/Kerosene](https://github.com/atatotata/Kerosene) is the World API fork. **Ped War needs that fork, branch [`integrate/kerosene-0.15.6`](https://github.com/atatotata/Kerosene/tree/integrate/kerosene-0.15.6)** (fork addon ABI 1.22, on official Kerosene v0.15.6-alpha with ViceHook 0.38.1); on stock Kerosene it shows its World API requirement stub and stays inert.
+- All addons except Loot ESP are built against the ABI 1.22 header. The World API moved in ABI 1.21, so they refuse fork builds with ABI 1.5 to 1.20, and the fork refuses addons built for those. Update Kerosene and the addons together.
 - Map ESP's Auto-Collect, World Timers' reset actions, and the Body Shape Takeover and Stealth Sight addons also need the World API fork; the rest of those addons run on stock Kerosene.
 - Bodyguards+ targets stock Kerosene 0.13.1 or later (addon ABI 1.2). Map ESP, Loot ESP, MapContrib and Stat Editor report ABI 1.1 and load on stock Kerosene 0.14.2-alpha and later. Check each addon's README before installing.
 

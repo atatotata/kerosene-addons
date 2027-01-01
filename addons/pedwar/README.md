@@ -278,7 +278,7 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `integrate/kerosene-0.15.6` @ `8fd56d1`: our World API fork (addon ABI 1.22) on
+The current header comes from `atatotata/Kerosene` `integrate/kerosene-0.15.6` @ `cc42822`: our World API fork (addon ABI 1.22) on
 official Kerosene 0.15.6-alpha (upstream 0.15.6 left the addon header unchanged). Every official API 1.4 field comes first and unchanged, and the World API fields follow.
 The World API moved in ABI 1.21 (0.15.0 fork); ABI 1.22 (0.15.6 fork) added the object scan/break calls, so this build does not load on fork builds with ABI 1.5 to 1.20. The pinned commit is in
 `include\VENDORED.md`, and the release workflow builds the bundled Kerosene from that exact commit.
