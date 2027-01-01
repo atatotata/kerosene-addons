@@ -3,16 +3,16 @@
 Bodyguards+ is a standalone bodyguard squad addon for **stock Kerosene v0.14.5-alpha**. It hires, tasks and persists
 its own guards, and it is a Kerosene addon (reports addon ABI 1.2; every fork-only World-API field is optional and
 feature-detected, so no World API is required). Kerosene 0.14.5-alpha+ compatible (ABI 1.2 declared; loads on stock
-0.14.5 and the 1.21 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
+0.14.5 and the 1.22 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
 the addon API does.
 
-> **Untested pre-release.** This is v0.1.26; 0.1.26 has not been tested in game yet (0.1.23-0.1.25 had short live sessions; 0.1.22 was tested). It may crash, misbehave, or fail to
+> **Untested pre-release.** This is v0.1.27; 0.1.27 has not been tested in game yet (0.1.23-0.1.25 had short live sessions; 0.1.22 was tested). It may crash, misbehave, or fail to
 > spawn guards. Back up your Kerosene and save setup first, keep `mods\ViceHook.log` open, and expect to use the
 > Diagnostics kill switch. Treat it as a preview, not a finished feature.
 
 ## Requirements
 
-- **Kerosene 0.14.5-alpha or later recommended** (addon ABI **1.2** declared; stock Kerosene accepts that). Init requires only the stock ABI 1.2 fields it calls unconditionally (it does not demand the fork's API table size), so stock Kerosene 0.14.5 (ABI 1.3) and the 1.21 World-API fork both load; ViceHook `spawnPed` is only a defensive fallback for a table without `spawn_ped`.
+- **Kerosene 0.14.5-alpha or later recommended** (addon ABI **1.2** declared; stock Kerosene accepts that). Init requires only the stock ABI 1.2 fields it calls unconditionally (it does not demand the fork's API table size), so stock Kerosene 0.14.5 (ABI 1.3) and the 1.22 World-API fork both load; ViceHook `spawnPed` is only a defensive fallback for a table without `spawn_ped`.
 - **ViceHook**, the script hook Kerosene runs on. It comes with Kerosene; you do not install it separately to use the
   addon.
 - The game build this is made against: **GTA VI Xbox Series 1.0.2.1**, PE timestamp **1794606036**. Some combat data
@@ -22,7 +22,7 @@ the addon API does.
 ## Install
 
 1. Make sure stock Kerosene 0.14.5-alpha or later is installed and working.
-2. Unzip `kerosene-bodyguards-plus-v0.1.26.zip` **into the game folder**, so that the files land as:
+2. Unzip `kerosene-bodyguards-plus-v0.1.27.zip` **into the game folder**, so that the files land as:
    - `mods\BodyguardsPlus.asi`
    - (the addon writes its own data under `mods\Kerosene\addons\io.github.atatotata.bodyguardsplus\`)
 3. Start the game. The addon's data folder (`settings.ini`, `state.ini`) is created on first run.
@@ -206,7 +206,7 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 
 ## Troubleshooting
 
-- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.26 ready (Kerosene <ver>, ABI <host major>.<host
+- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.27 ready (Kerosene <ver>, ABI <host major>.<host
   minor>, game <build>)` (stock 0.14.5 hosts run ABI 1.3; the addon itself declares ABI 1.2). If that line is missing,
   the addon did not load: check the ABI, that Kerosene is 0.14.5-alpha or later, and that the `.asi` is directly in
   `mods\`.
@@ -220,14 +220,14 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 You need Visual Studio with the C++ desktop workload (x64 tools) and the Windows SDK.
 
 - `build.bat` builds `build\BodyguardsPlus.asi` with `/W4 /O2 /MT` (static CRT).
-- It uses the **vendored** addon header at `include\kerosene_addon.h` (World-API fork ABI 1.21 on upstream
-  Kerosene 0.15.0-alpha: official 1.4 fields first, then the fork World API) and the **vendored** ViceHook SDK at `third_party\vicehook\` (from
-  Kerosene v0.15.0-alpha, ViceHook 0.33.0; `ViceHook.lib` is regenerated from `ViceHook.def` into `build\`). No
+- It uses the **vendored** addon header at `include\kerosene_addon.h` (World-API fork ABI 1.22 on upstream
+  Kerosene 0.15.6-alpha: official 1.4 fields first, then the fork World API) and the **vendored** ViceHook SDK at `third_party\vicehook\` (from
+  Kerosene 0.15.6, ViceHook 0.38.1; `ViceHook.lib` is regenerated from `ViceHook.def` into `build\`). No
   external paths are needed.
 - Override with environment variables if you keep your own copies: `KEROSENE_INCLUDE` (a folder containing
   `kerosene_addon.h`) and `VICEHOOK_SDK` (a folder containing `inc\natives.h` and `ViceHook.def` or `ViceHook.lib`).
-- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.26.zip`, prints its SHA-256 and writes
-  `dist\kerosene-bodyguards-plus-v0.1.26.zip.sha256`.
+- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.27.zip`, prints its SHA-256 and writes
+  `dist\kerosene-bodyguards-plus-v0.1.27.zip.sha256`.
 
 The build can run on a clean machine because the SDK headers are vendored. It still needs a real Visual Studio C++
 toolchain; the GitHub-hosted `windows-latest` runner has one, but no CI workflow is shipped with this pre-release.

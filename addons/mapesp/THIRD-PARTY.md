@@ -14,18 +14,18 @@ repository.
     and `src/mapesp_link.h` (the built-in Map ESP feature) against the public
     addon API.
   - `include/kerosene_addon.h` is the Kerosene World API fork header: the stock
-    Kerosene 0.15.0-alpha addon API table (ABI 1.4; by NaVAWU,
+    Kerosene addon API table (ABI 1.4; its 1.3 part by NaVAWU,
     https://github.com/NaVAWU, from Kerosene pull request #30; 1.2 spawning by
-    Kyuhl, pull request #102) with the fork's extended World API tail appended
-    after the stock 1.4 fields (fork ABI minor 21). This addon still reports
-    ABI 1.1 and feature-detects every World API call.
+    Kyuhl, https://github.com/Kyuhl, pull request #102) with the fork's extended
+    World API tail appended after it (fork ABI minor 22, which adds
+    `world_object_scan` and `world_object_break` after `ped_indoors`). This
+    addon still reports ABI 1.1 and feature-detects every World API call.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
-- Upstream: https://github.com/0x000NULL/vicehook, release 0.33.0
-  (https://github.com/0x000NULL/vicehook/releases/tag/v0.33.0), as shipped in
-  Kerosene v0.15.0-alpha's `sdk/vicehook` (see
-  `third_party/vicehook/VERSION`).
+- Upstream: https://github.com/0x000NULL/vicehook, release 0.38.1
+  (https://github.com/0x000NULL/vicehook/releases/tag/v0.38.1), as shipped in
+  Kerosene 0.15.6's `sdk/vicehook` (see `third_party/vicehook/VERSION`).
 - Licence: MIT for ViceHook's own code, copyright (c) 2026 Ethan Aldrich.
   The full licence is in `third_party/vicehook/LICENSE`.
 - Vendored files: `third_party/vicehook/inc/main.h`,

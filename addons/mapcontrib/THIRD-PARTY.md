@@ -10,22 +10,22 @@ whole repository.
 - Copyright (c) 2026 ACDevkit and the Kerosene contributors.
 - Licence: MIT. The full notice is also appended to `LICENSE`.
 - Used material:
-  - `include/kerosene_addon.h` is the Kerosene v0.15.0-alpha addon API header
-    from the atatotata fork (`integrate/kerosene-0.15.0`, commit `590da4e`):
-    the stock ABI 1.4 table (Kerosene 0.15.0-alpha), its 1.3 part by NaVAWU
-    (https://github.com/NaVAWU, pull request #30) with ABI 1.2 spawn calls by
-    Kyuhl (https://github.com/Kyuhl, pull request #102), plus the fork's
-    World API tail (fork ABI 1.21, minor 21). See `include/VENDORED.md` for the
-    exact commits and hash. The addon reports and calls only stock ABI 1.1.
+  - `include/kerosene_addon.h` is the Kerosene 0.15.6 fork addon API header
+    (`integrate/kerosene-0.15.6`, commit `8fd56d1`): the stock ABI 1.4 table,
+    its 1.3 part by NaVAWU (https://github.com/NaVAWU, pull request #30) with
+    ABI 1.2 spawn calls by Kyuhl (https://github.com/Kyuhl, pull request #102),
+    plus the fork's World API tail (fork ABI 1.22, minor 22, which appends
+    `world_object_scan` and `world_object_break` after `ped_indoors`). See
+    `include/VENDORED.md` for the exact commit and hash. The addon reports and
+    calls only stock ABI 1.1.
   - The addon API (menus, items, ticks, jobs, log, notify) is called only
     through this public header.
 
 ## ViceHook SDK (MIT, with CC BY 4.0 native data)
 
-- Re-vendored for Kerosene **v0.15.0-alpha** from upstream tag
-  `v0.15.0-alpha` (commit `b811081`), `sdk/vicehook` at **ViceHook 0.33.0**
-  (the official release, https://github.com/0x000NULL/vicehook/releases/tag/v0.33.0);
-  no longer the `larp-support` branch.
+- Re-vendored for Kerosene **0.15.6** from its `sdk/vicehook` at **ViceHook
+  0.38.1** (the official release,
+  https://github.com/0x000NULL/vicehook/releases/tag/v0.38.1).
 - Licence: MIT for ViceHook's own code, copyright (c) 2026 Ethan Aldrich.
   The full licence is in `third_party/vicehook/LICENSE`.
 - Vendored files: `third_party/vicehook/LICENSE`, `NOTICE.md`, `VERSION`,

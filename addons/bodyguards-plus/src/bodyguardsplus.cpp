@@ -39,7 +39,7 @@ constexpr uint32_t kRequiredAbiMinor = 2u;
 const KeroseneApiV1* g_api = nullptr;
 void* g_ctx = nullptr;
 string g_dir;  // addon data folder, ends with a backslash
-const char* const kVersion = "0.1.26";  // the addon info version and the "ready" line (same string)
+const char* const kVersion = "0.1.27";  // the addon info version and the "ready" line (same string)
 
 // ---------------------------------------------------------------------------------------------------------------
 // strings, logging, files, ini

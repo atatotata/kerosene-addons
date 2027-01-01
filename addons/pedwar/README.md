@@ -32,14 +32,14 @@ aircraft and boats.
 ## What is Ped War?
 
 Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stages a faction war around the player.
-It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.15.0-alpha**
-(fork addon ABI **1.21**, minor 21; all stock API 1.4 fields come first and the World API is appended after them)
+It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.15.6-alpha**
+(fork addon ABI **1.22**, minor 22; all stock API 1.4 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
 Current version: **0.5.13-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
-still loads — it declares addon ABI minor 1, never the header's 21 — but every World API field fails
+still loads — it declares addon ABI minor 1, never the header's 22 — but every World API field fails
 `KEROSENE_API_HAS`, so its page shows only the World API requirement stub row and the addon stays inert. On
 older World API builds the Finite Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`)
 and ammo stays infinite there. On World API builds older than 1.9 (no `world_ped_limit`) the world-ped cap
@@ -278,9 +278,9 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `integrate/kerosene-0.15.0` @ `590da4e`: our World API fork (addon ABI 1.21) on
-official Kerosene v0.15.0-alpha. Every official API 1.4 field comes first and unchanged, and the World API fields follow.
-The World API moved in ABI 1.21, so this build does not load on fork builds with ABI 1.5 to 1.20. The pinned commit is in
+The current header comes from `atatotata/Kerosene` `integrate/kerosene-0.15.6` @ `8fd56d1`: our World API fork (addon ABI 1.22) on
+official Kerosene 0.15.6-alpha (upstream 0.15.6 left the addon header unchanged). Every official API 1.4 field comes first and unchanged, and the World API fields follow.
+The World API moved in ABI 1.21 (0.15.0 fork); ABI 1.22 (0.15.6 fork) added the object scan/break calls, so this build does not load on fork builds with ABI 1.5 to 1.20. The pinned commit is in
 `include\VENDORED.md`, and the release workflow builds the bundled Kerosene from that exact commit.
 
 Ped War is compiled against this header (rebuild required whenever the header changes, because the World API
@@ -2123,7 +2123,7 @@ every 5 s, spawn, car, air and transport events, and a war-end summary. See [Log
 ## Related projects
 
 - [Kerosene World API fork (atatotata/Kerosene)](https://github.com/atatotata/Kerosene) - the host build Ped War is
-  compiled against (`integrate/kerosene-0.15.0`).
+  compiled against (`integrate/kerosene-0.15.6`).
 - [Kerosene upstream (ACDevkit/Kerosene)](https://github.com/ACDevkit/Kerosene) - the free, open-source GTA VI
   trainer this addon plugs into; official site [kerosene.gg](https://kerosene.gg).
 - [Bodyguards+](https://github.com/atatotata/kerosene-bodyguards-plus) - bodyguard squad addon for Kerosene.

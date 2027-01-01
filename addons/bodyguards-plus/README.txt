@@ -1,10 +1,10 @@
 // Short install notes shipped inside the release zip.
-Bodyguards+ v0.1.26 - UNTESTED PRE-RELEASE
+Bodyguards+ v0.1.27 - UNTESTED PRE-RELEASE
 ===========================================
 
 A standalone bodyguard squad addon for stock Kerosene 0.14.5-alpha (addon ABI 1.2
 declared; optional World-API fields feature-detected). Kerosene 0.14.5-alpha+
-compatible: loads on stock 0.14.5 and the 1.21 fork.
+compatible: loads on stock 0.14.5 and the 1.22 fork.
 
 WARNING: This pre-release has not been tested in game. Back up your setup,
 keep mods\ViceHook.log open, and expect to use the Diagnostics kill switch.
@@ -12,9 +12,9 @@ keep mods\ViceHook.log open, and expect to use the Diagnostics kill switch.
 Requirements
 ------------
 - Kerosene 0.14.5-alpha or later recommended (ABI 1.2 declared; loads on
-  stock 0.14.5 and the 1.21 fork). Init requires only the stock ABI 1.2 fields
+  stock 0.14.5 and the 1.22 fork). Init requires only the stock ABI 1.2 fields
   it calls unconditionally, not the fork's full API table, so both stock
-  Kerosene and the 1.21 World-API fork work; ViceHook spawnPed is only a
+  Kerosene and the 1.22 World-API fork work; ViceHook spawnPed is only a
   defensive fallback for a table without spawn_ped.
 - ViceHook (ships with Kerosene).
 - GTA VI Xbox Series build 1.0.2.1 (PE timestamp 1794606036) under VIctory, offline.
@@ -41,6 +41,8 @@ reset settings and the saved squad.
 
 Notes
 -----
+- 0.1.27: rebuilt for Kerosene 0.15.6 (World API 1.22) with the ViceHook 0.38.1
+  SDK vendored with it; no behaviour change.
 - 0.1.23-0.1.26: guards hired near gang/hostile peds got the game's fear reaction
   (fleeing, dropped guns, ran off). A 0.25 s fear watch logs `fear:`; only real
   fear (fleeing, cowering, intimidated) acts: once a second, up to 30 times per
@@ -95,6 +97,6 @@ Notes
   The addon does not heal it, and a reclaim from state.ini adopts a down guard without healing it. 0.1.8 removed
   the two bleed-out status natives 0.1.6 used: they faulted.
 - Troubleshooting: see mods\ViceHook.log for the line
-  "Bodyguards+ 0.1.26 ready (...)".
+  "Bodyguards+ 0.1.27 ready (...)".
 
 Licence: MIT (see LICENSE). Third-party notices: see THIRD-PARTY.md.

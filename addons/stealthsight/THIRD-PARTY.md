@@ -5,14 +5,14 @@ this addon, and neither is redistributed beyond what this repository already ven
 
 ## Kerosene addon API header
 
-`include/kerosene_addon.h` — the Kerosene addon API (ABI 1.21 in this vendored copy). It declares the addon
+`include/kerosene_addon.h` — the Kerosene addon API (ABI 1.22 in this vendored copy). It declares the addon
 manifest, the `KeroseneApiV1` entry points (menu, settings persistence, World API), and the event/handle
 types the addon uses. Copyright belongs to the Kerosene project; used under the terms in that header.
 
 ## ViceHook SDK
 
 `third_party/vicehook/` — the ViceHook SDK headers (`inc/nativecaller.h`, `inc/natives.h`, `inc/main.h`,
-`inc/types.h`) and the import library definition used to link `ViceHook.lib`. Native ids and signatures
+`inc/types.h`) and the import library definition used to link `ViceHook.lib`; ViceHook 0.38.1 from Kerosene 0.15.6. Native ids and signatures
 come from `natives.h`; typed calls go through `vh::invoke` in `nativecaller.h`. Copyright belongs to the
 ViceHook project; used under the terms in those headers.
 

@@ -24,7 +24,7 @@ A standalone [Kerosene](https://kerosene.gg) addon that owns the **Body Shape** 
 - **Kerosene 0.14.5-alpha or later recommended.** The addon loads on stock Kerosene
   0.12/0.13/0.14.2/0.14.5 (addon ABI 1.0-1.3; stock 0.14.5's addon header is
   unchanged from 0.14.2) and on the World-API fork (ABI 1.7, 1.8, 1.10 and newer:
-  the vendored header is ABI 1.21). It reports addon ABI 1.0 to Kerosene and only
+  the vendored header is ABI 1.22). It reports addon ABI 1.0 to Kerosene and only
   calls newer API fields when they exist (`KEROSENE_API_HAS`).
 - **Kerosene World API 1.7** (the `integrate/kerosene-0.15.0` / merged World-API fork,
   ABI minor 7) is needed for the Body Shape editor and Remembered Takeover,
@@ -151,7 +151,7 @@ Carried over unchanged from Stat Editor 0.2.3:
 ## Compatibility
 
 - All World API calls are behind both a compiled-header ABI minor gate
-  (`KEROSENE_ADDON_ABI_MINOR >= 7/8/10`, the vendored header is 1.21) and a runtime
+  (`KEROSENE_ADDON_ABI_MINOR >= 7/8/10`, the vendored header is 1.22) and a runtime
   `KEROSENE_API_HAS` check, so the addon compiles cleanly against the stock Kerosene
   0.14.5-alpha (and 0.14.2) header (ABI 1.3) and degrades to "Needs Kerosene World
   API 1.7/1.8/1.10" rows and notify-only actions on hosts without the World API.
@@ -159,7 +159,7 @@ Carried over unchanged from Stat Editor 0.2.3:
   feature (Body Shape, Takeover, the copy actions); the World-API fork rebased on
   0.14.5 (ABI minor 21) enables Body Shape, Takeover and copy. Core Body Shape in
   0.14.5 is unchanged from the version this addon was written against.
-- Built against the ViceHook 0.33.0 SDK shipped with Kerosene 0.15.0-alpha.
+- Built against the ViceHook 0.38.1 SDK shipped with Kerosene 0.15.6.
 - It reports `abi_major = 1, abi_minor = 0` (the oldest addon API it needs) and
   requires only the stock ABI 1.0 fields (`register_tick`, `menu_create`,
   `add_toggle`, `add_int`, `add_float`, `add_info`, `log`).
@@ -194,7 +194,7 @@ Needs MSVC (x64) and the ViceHook SDK headers/lib (`third_party\vicehook\` is
 vendored). Run `build.bat` (honours `KEROSENE_INCLUDE` and `VICEHOOK_SDK` overrides,
 `/W4`). `package.ps1` builds and produces
 `dist\kerosene-bodyshape-takeover-v0.1.0.zip` (+ `.sha256`). The addon header in
-`include\kerosene_addon.h` is vendored from the Kerosene World-API fork (ABI 1.21,
+`include\kerosene_addon.h` is vendored from the Kerosene World-API fork (ABI 1.22,
 see `include\VENDORED.md`) with `tools\vendor-header.ps1`.
 
 ## Credits and licence

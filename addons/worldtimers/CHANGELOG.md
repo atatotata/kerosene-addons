@@ -2,6 +2,8 @@
 
 ## 0.1.0 - 2026-12-22
 
+- Compiled only, not tested in game: rebuilt for Kerosene 0.15.6, World API 1.22 (addon ABI 1.22, ViceHook SDK 0.38.1). No source change: the API and SDK changes are additive only. It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved.
+
 - Compiled only, not tested in game: rebuilt for the Kerosene 0.15.0 fork (addon ABI 1.21, ViceHook SDK 0.33.0). It does not load on older fork builds (ABI 1.5 to 1.20), because the World API moved. Update Kerosene and all addons together.
 
 - First scaffold of **World Timers** as a standalone Kerosene addon (v0.1.0,

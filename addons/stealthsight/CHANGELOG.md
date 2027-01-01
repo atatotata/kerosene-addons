@@ -1,3 +1,7 @@
+## Unreleased
+
+- Rebuilt for Kerosene 0.15.6, World API 1.22: re-vendored include/kerosene_addon.h (ABI 1.22, SHA-256 1D251405...) and the ViceHook 0.38.1 SDK from Kerosene 0.15.6. No source changes; version stays 0.2.0.
+
 # Changelog
 
 ## 0.2.0 — Lights at night and calm peds

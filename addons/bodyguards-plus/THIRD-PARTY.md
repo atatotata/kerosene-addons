@@ -7,11 +7,11 @@ third-party material, which keeps its own terms.
 
 - `src/bodyguardsplus.cpp` is ported from Kerosene's bodyguard code.
 - `include/kerosene_addon.h` is vendored unchanged from the Kerosene World-API
-  fork (atatotata/Kerosene, branch `integrate/kerosene-0.15.0`, commit
-  `590da4e76efdd78d017e1a06f01d8883fba70f99`; see `include/VENDORED.md`). It is a
-  superset of stock Kerosene 0.15.0-alpha's addon API header (version 1.4; 1.3 by NaVAWU, 1.2
+  fork (atatotata/Kerosene, branch `integrate/kerosene-0.15.6`, commit
+  `8fd56d110463a4ffc10f88da29ce67c2134afe92`; see `include/VENDORED.md`). It is a
+  superset of stock Kerosene 0.15.6-alpha's addon API header (version 1.4; 1.3 by NaVAWU, 1.2
   spawning by Kyuhl): the stock 1.4 fields come first, unchanged,
-  and the fork's World API (ABI 1.21) is appended after them.
+  and the fork's World API (ABI 1.22) is appended after them.
 
 Copyright (c) 2026 ACDevkit and the Kerosene contributors
 (https://github.com/ACDevkit/Kerosene, https://kerosene.gg).
@@ -23,7 +23,8 @@ Licensed under the MIT License; the full text is included at the end of
 `third_party/vicehook/` contains the parts of the ViceHook SDK this addon needs
 to build against: `inc/main.h`, `inc/nativecaller.h`, `inc/natives.h`,
 `inc/types.h`, `ViceHook.def`, `LICENSE`, `NOTICE.md` and `VERSION`, copied
-unchanged from Kerosene v0.15.0-alpha's `sdk/vicehook/` (ViceHook 0.33.0).
+unchanged from Kerosene 0.15.6's `sdk/vicehook/` (ViceHook 0.38.1, up from 0.33.0); see
+`include/VENDORED.md`.
 
 - ViceHook's own code is MIT, Copyright (c) 2026 Ethan Aldrich
   (https://github.com/0x000NULL/vicehook). See `third_party/vicehook/LICENSE`.

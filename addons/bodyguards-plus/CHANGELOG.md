@@ -3,6 +3,21 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.27] - 2026-12-31
+
+Compiled only; not yet tested in game.
+
+### Changed
+
+- **Rebuilt for Kerosene 0.15.6, World API 1.22.** Re-vendored `include/kerosene_addon.h` byte-for-byte
+  from the fork's `integrate/kerosene-0.15.6` @ `8fd56d1` (ABI 1.22; upstream 0.15.6 left the addon
+  header unchanged) and the ViceHook SDK from 0.33.0 to 0.38.1 (Kerosene 0.15.6's `sdk/vicehook`).
+  No native id, ViceHook signature or source behaviour changed: the 112 native ids and 47 native names
+  this addon calls keep the same ids in the new SDK, `spawnPed` and `vh::invoke` are unchanged, and the
+  new SDK only adds exports the addon does not use. `include/VENDORED.md` and `THIRD-PARTY.md` record
+  the new branch, commit, ABI and ViceHook version. The addon still declares ABI minor 2 and stays
+  compatible with stock Kerosene and older forks.
+
 ## [0.1.26] - 2026-12-29
 
 Compiled only; not yet tested in game.
