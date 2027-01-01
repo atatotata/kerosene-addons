@@ -6,7 +6,7 @@ feature-detected, so no World API is required). Kerosene 0.14.5-alpha+ compatibl
 0.14.5 and the 1.21 fork). It does not patch or hook core Kerosene, so it keeps working across new alphas as long as
 the addon API does.
 
-> **Untested pre-release.** This is v0.1.25; 0.1.23-0.1.25 have not been tested in game (0.1.22 was). It may crash, misbehave, or fail to
+> **Untested pre-release.** This is v0.1.26; 0.1.26 has not been tested in game yet (0.1.23-0.1.25 had short live sessions; 0.1.22 was tested). It may crash, misbehave, or fail to
 > spawn guards. Back up your Kerosene and save setup first, keep `mods\ViceHook.log` open, and expect to use the
 > Diagnostics kill switch. Treat it as a preview, not a finished feature.
 
@@ -22,7 +22,7 @@ the addon API does.
 ## Install
 
 1. Make sure stock Kerosene 0.14.5-alpha or later is installed and working.
-2. Unzip `kerosene-bodyguards-plus-v0.1.25.zip` **into the game folder**, so that the files land as:
+2. Unzip `kerosene-bodyguards-plus-v0.1.26.zip` **into the game folder**, so that the files land as:
    - `mods\BodyguardsPlus.asi`
    - (the addon writes its own data under `mods\Kerosene\addons\io.github.atatotata.bodyguardsplus\`)
 3. Start the game. The addon's data folder (`settings.ini`, `state.ini`) is created on first run.
@@ -78,12 +78,16 @@ aimed, follow, hold, bring, dismiss) and links to the detail pages after them.
   not moved). A same-interior stall (an enclosed complex, a gate) spends a move going in before giving up
   `stalled`; a target in a vehicle is not moved to. Two moves per episode, then the usual cooldown; targets
   beyond 1.5 x Pursuit Radius still end `out of range`. Untested in game.
-- **Fear near enemies (0.1.23-0.1.25)** - guards hired beside gang or hostile peds used to get the game's fear
+- **Fear near enemies (0.1.23-0.1.26)** - guards hired beside gang or hostile peds could get the game's fear
   reaction (flagged fleeing / responding to threat), drop their guns and run. A 0.25 s fear watch logs
-  `fear: <name> [flags] held ...` and, at most once a second up to 30 times per guard, clears the ped's flee
-  attributes (all 11 bits) and threat tier, clears its tasks, hardens it and orders it again; `fear cleared:`
-  is logged when the flags end. The same calm runs when a guard is enlisted and in `harden`. Untested in
-  game (0.1.24's mask was a no-op; 0.1.25 passes `0x7FF`).
+  `fear: <name> [flags] held ...`; only the three real fear flags (fleeing, cowering, intimidated) act:
+  at most once a second, up to 30 times per episode, it clears the ped's flee attributes (all 11 bits) and
+  threat tier, clears its tasks, hardens it and orders it again, and logs `fear cleared:` when they end.
+  "Responding to threat" alone is normal combat alertness (it was present almost all the time, even while
+  following) and is only logged, never acted on (0.1.26; before that, clears fired on it and interrupted
+  real fights). While a real fear flag is up, `flee probe:` lines record the script task status, the target's
+  state and the time since the last clear. The same calm runs when a guard is enlisted and in `harden`.
+  Untested in game; 0.1.25 live sessions showed guards still fleeing a gang target at 10-20 m.
 - **When You Go Inside (experimental)** - guards wait at the entrance or patrol a four-point loop while you are
   inside, with hysteresis on interior detection and a teleport guard. Default **off**.
 - **Climb & Vault (experimental)** - a stuck guard probes one aligned chest-height line of sight (250 ms throttle)
@@ -189,10 +193,12 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
   for that native); where the vote says same place, the guard keeps the pre-0.1.22 behaviour. The same-interior
   stall move does not depend on the interior test. No cross-map chases: a target more than 1.5 x Pursuit Radius
   from you still ends `out of range`.
-- **The fear fix (0.1.23-0.1.25) is unverified in game.** The four fear reads and the two calm calls
+- **The fear fix (0.1.23-0.1.26) is unverified in game.** The four fear reads and the two calm calls
   (`SET_PED_FLEE_ATTRIBUTES`, `_SET_ENTITY_THREAT_TIER`) are new natives for this addon; each is fault guarded,
   and a fault logs `native <name> ... faulted` and switches that native off for the session. The flee mask
   (11 bits, 0x7FF) and the threat tier meaning were read from the game's native code, not confirmed in play.
+  0.1.25 live sessions showed guards still fleeing a gang target at 10-20 m even while the clears ran; 0.1.26
+  no longer clears on threat response alone and adds the `flee probe:` lines to diagnose real fear.
 - Twelve hostiles are added per scan at most, with a foe list cap of 24.
 - Only one guard set at a time: the built-in Bodyguards or this addon.
 - Hardcoded combat ids are only valid for game build 1794606036; other builds fall back to unarmed/simple behaviour
@@ -200,7 +206,7 @@ guards. The addon does not hook or modify core Kerosene, so disabling it leaves 
 
 ## Troubleshooting
 
-- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.25 ready (Kerosene <ver>, ABI <host major>.<host
+- Open **`mods\ViceHook.log`**. On load the addon logs `Bodyguards+ 0.1.26 ready (Kerosene <ver>, ABI <host major>.<host
   minor>, game <build>)` (stock 0.14.5 hosts run ABI 1.3; the addon itself declares ABI 1.2). If that line is missing,
   the addon did not load: check the ABI, that Kerosene is 0.14.5-alpha or later, and that the `.asi` is directly in
   `mods\`.
@@ -220,8 +226,8 @@ You need Visual Studio with the C++ desktop workload (x64 tools) and the Windows
   external paths are needed.
 - Override with environment variables if you keep your own copies: `KEROSENE_INCLUDE` (a folder containing
   `kerosene_addon.h`) and `VICEHOOK_SDK` (a folder containing `inc\natives.h` and `ViceHook.def` or `ViceHook.lib`).
-- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.25.zip`, prints its SHA-256 and writes
-  `dist\kerosene-bodyguards-plus-v0.1.25.zip.sha256`.
+- `package.ps1` runs `build.bat`, assembles `dist\kerosene-bodyguards-plus-v0.1.26.zip`, prints its SHA-256 and writes
+  `dist\kerosene-bodyguards-plus-v0.1.26.zip.sha256`.
 
 The build can run on a clean machine because the SDK headers are vendored. It still needs a real Visual Studio C++
 toolchain; the GitHub-hosted `windows-latest` runner has one, but no CI workflow is shipped with this pre-release.

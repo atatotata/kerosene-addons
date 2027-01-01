@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.26] - 2026-12-29
+
+Compiled only; not yet tested in game.
+
+### Fixed
+
+- **Fear watch cleared tasks on "responding to threat" and interrupted real fights.** In the 12/28 18:25
+  live session (a Ped War battle) 1,462 of 1,464 `fear:` samples carried `responding-to-threat` (34 of them
+  while following with no target), so the watch ran 1,092 clearing cycles, spent the full 30-clear budget
+  110 times and cleared and re-tasked fighting guards once a second. 0.1.26 acts only on the three real
+  fear flags (fleeing, cowering, intimidated; `kFearActionMask` = 7). `responding-to-threat` alone is
+  logged with "threat response only, not clearing" (on flag change or every 30 s) and never clears tasks.
+  The clear budget (30, at most one a second) is now per real-fear episode and resets when the episode ends
+  instead of lasting the guard's whole life.
+
+### Added
+
+- **`flee probe:` diagnostics.** While a real fear flag is up, every 0.25 s sample logs up to 16 lines per
+  episode: held weapon, hp, script task status, in combat, speed, target hp / in combat / shooting /
+  distance, time since the last clear and clears so far. In the 12/28 20:04 session 11 fresh Stealth guards
+  pursuing one gang ped fled at 10-18 m with `combat 0`; the clears did not break it and all 11 dropped
+  the pursuit after 15 s (`no combat`). The probe shows what the game does across a clear.
+
 ## [0.1.25] - 2026-12-28
 
 Compiled only; not yet tested in game in this build (0.1.24 had one short session: no native faulted, 9
