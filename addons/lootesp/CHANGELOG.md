@@ -63,7 +63,7 @@ First public build. **Pre-release: not tested in game yet.**
 - The addon data folder gets a default `loot.txt` if none is installed.
 - Licensed **GPL-3.0-or-later** (c) 2026 atatotata: the scan, label rules and loot check are ported
   from worldsmith (GPL-3.0-or-later), which sets the licence of the whole addon. Source:
-  <https://github.com/atatotata/kerosene-lootesp>.
+  <https://github.com/atatotata/kerosene-addons/tree/main/addons/lootesp>.
 - Vendored ViceHook SDK headers and import library (`third_party/vicehook/`, MIT and CC BY 4.0) and
   the Kerosene addon header (`include/`, MIT), so the build needs only Visual Studio.
 - `package.ps1` builds and packs `dist/kerosene-lootesp-v0.1.0.zip` with a SHA-256 file.

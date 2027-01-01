@@ -176,7 +176,7 @@ powershell -ExecutionPolicy Bypass -File package.ps1
 
 - **LootEsp is licensed GPL-3.0-or-later**, copyright (c) 2026 atatotata. The full licence text is
   in `LICENSE`; third-party notices are in `THIRD-PARTY.md`.
-- **Source:** <https://github.com/atatotata/kerosene-lootesp>. The source for every release is
+- **Source:** <https://github.com/atatotata/kerosene-addons/tree/main/addons/lootesp>. The source for every release is
   published there, which satisfies the GPL's source-offer requirement for the release zip.
 - Code ported from **worldsmith** by worldsmithh
   (<https://github.com/worldsmithh/WorldSmithTrainerVI>, GPL-3.0-or-later): the object-pool scan,

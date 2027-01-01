@@ -7,27 +7,20 @@ Each addon is its own `.asi` built from the [Kerosene addon API](https://github.
 ## Repository layout
 
 - `addons/<short>/` holds one addon each: `src/`, `include/`, `third_party/`, `build.bat`, `package.ps1`, READMEs, CHANGELOG, LICENSE and the addon's original `.github/` files. The nested `.github/workflows` are kept as history only; GitHub runs the root workflows.
-- `main` contains every addon's chosen release branch, merged with `--allow-unrelated-histories` (the paths are disjoint), plus the root README, `.gitignore` and workflows.
-- Every other imported branch is namespaced `<addon>/<branch>`: `pedwar/main`, `pedwar/feat/law-scan`, `bodyguards-plus/master`, `bodyguards-plus/fix/writhe-fault`, `mapesp/update/kerosene-0.14.2`, and so on. History was rewritten per addon with `git filter-repo --to-subdirectory-filter addons/<short>`; tags from the old repos were not imported.
-- Branch in `main` per addon:
+- `main` contains every addon under `addons/<short>/`, merged with `--allow-unrelated-histories` (the paths are disjoint), plus the root README, `.gitignore` and workflows.
+- History was rewritten per addon with `git filter-repo --to-subdirectory-filter addons/<short>`; tags from the old repos were not imported.
+- The 0.14.5 rebuilds of Map ESP, Stat Editor, MapContrib and World Timers, and the first import of Body Shape Takeover and Stealth Sight, were applied as `git apply --directory=addons/<short>` patches from the standalone working copies, not merged as git histories.
 
-  | Addon | Folder | Branch in `main` | Version |
-  | --- | --- | --- | --- |
-  | Ped War | `addons/pedwar` | `feat/wanted-5star-surge` | 0.5.13-dev |
-  | Bodyguards+ | `addons/bodyguards-plus` | `bodyguards-plus/fix/indoor-pursue-0122` | 0.1.27 |
-  | Map ESP | `addons/mapesp` | `mapesp/feat/container-collect-020` | 0.2.0 |
-  | Loot ESP | `addons/lootesp` | `update/kerosene-0.14.2` | 0.1.0 |
-  | MapContrib | `addons/mapcontrib` | `update/kerosene-0.14.5` | 1.1.0 |
-  | Stat Editor | `addons/statedit` | `statedit/fix/focus-loop-030` | 0.3.1 |
-  | Body Shape Takeover | `addons/bodyshape` | `update/kerosene-0.14.5` | 0.1.0 |
-  | World Timers | `addons/worldtimers` | `update/kerosene-0.14.5` | 0.1.0 |
-  | Stealth Sight | `addons/stealthsight` | `stealthsight/feat/lights-calm-020` | 0.2.0 |
+## Branch policy
 
-  The 0.14.5 rebuilds of Map ESP, Stat Editor, MapContrib and World Timers, and the first import of Body Shape Takeover and Stealth Sight, were applied as `git apply --directory=addons/<short>` patches from the standalone working copies (`kerosene-mapesp` etc.), not merged as git histories.
+1. `main` is the only long-lived branch. Releases and CI run from it.
+2. Do each piece of work on a short-lived branch cut from `main`. Merge it back into `main`, then delete the branch.
+3. Old branches that were not merged into `main` are kept as tags named `archive/<branch>`, not as branches. To archive one, run `git tag archive/<branch> <branch>` and `git push origin archive/<branch>` before you delete the branch. Example: `archive/pedwar/feat/female-only`.
+4. Do not create new per-addon branches (`<addon>/<branch>`). That layout is retired.
 
 ## Kerosene builds and addon ABI
 
-- Kerosene builds: [atatotata/Kerosene](https://github.com/atatotata/Kerosene) is the World API fork. **Ped War needs that fork, branch [`integrate/kerosene-0.15.6`](https://github.com/atatotata/Kerosene/tree/integrate/kerosene-0.15.6)** (fork addon ABI 1.22, on official Kerosene v0.15.6-alpha with ViceHook 0.38.1); on stock Kerosene it shows its World API requirement stub and stays inert.
+- Kerosene builds: [atatotata/Kerosene](https://github.com/atatotata/Kerosene) is the World API fork. **Ped War needs that fork, branch [`main`](https://github.com/atatotata/Kerosene/tree/main)** (fork addon ABI 1.22, on official Kerosene v0.15.6-alpha with ViceHook 0.38.1); on stock Kerosene it shows its World API requirement stub and stays inert.
 - All addons except Loot ESP are built against the ABI 1.22 header. The World API moved in ABI 1.21, so they refuse fork builds with ABI 1.5 to 1.20, and the fork refuses addons built for those. Update Kerosene and the addons together.
 - Map ESP's Auto-Collect, World Timers' reset actions, and the Body Shape Takeover and Stealth Sight addons also need the World API fork; the rest of those addons run on stock Kerosene.
 - Bodyguards+ targets stock Kerosene 0.13.1 or later (addon ABI 1.2). Map ESP, Loot ESP, MapContrib and Stat Editor report ABI 1.1 and load on stock Kerosene 0.14.2-alpha and later. Check each addon's README before installing.
@@ -65,7 +58,7 @@ Releases are cut by pushing a tag named `<prefix>-v<version>` on a commit reacha
 
 ## Old standalone repositories
 
-Five of the addons used to live in their own GitHub repositories: [`kerosene-pedwar`](https://github.com/atatotata/kerosene-pedwar), [`kerosene-bodyguards-plus`](https://github.com/atatotata/kerosene-bodyguards-plus), [`kerosene-mapesp`](https://github.com/atatotata/kerosene-mapesp), [`kerosene-lootesp`](https://github.com/atatotata/kerosene-lootesp) and [`kerosene-mapcontrib`](https://github.com/atatotata/kerosene-mapcontrib). Those standalone repositories are left online so their existing releases and links keep working; Stat Editor, Body Shape Takeover, World Timers and Stealth Sight never had a published standalone GitHub repository. New development and releases happen in this monorepo.
+Five of the addons used to have their own GitHub repositories: Ped War, Bodyguards+, Map ESP, Loot ESP and MapContrib. Those standalone repositories are retired. Their history is imported into this repository under `addons/<short>/`, and new development and releases happen here. Do not use the old repositories for new work. Stat Editor, Body Shape Takeover, World Timers and Stealth Sight never had a standalone GitHub repository.
 
 ## Future cleanup
 

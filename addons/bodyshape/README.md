@@ -26,7 +26,7 @@ A standalone [Kerosene](https://kerosene.gg) addon that owns the **Body Shape** 
   unchanged from 0.14.2) and on the World-API fork (ABI 1.7, 1.8, 1.10 and newer:
   the vendored header is ABI 1.22). It reports addon ABI 1.0 to Kerosene and only
   calls newer API fields when they exist (`KEROSENE_API_HAS`).
-- **Kerosene World API 1.7** (the `integrate/kerosene-0.15.0` / merged World-API fork,
+- **Kerosene World API 1.7** (the atatotata/Kerosene World-API fork at `main`,
   ABI minor 7) is needed for the Body Shape editor and Remembered Takeover,
   **World API 1.8** (ABI minor 8) for exact NPC body copy, and **World API 1.10**
   (ABI minor 10) for the Copy Body from Model catalog picker. On stock Kerosene

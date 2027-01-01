@@ -88,7 +88,7 @@ Licences: LootEsp is GPL-3.0-or-later, (c) 2026 atatotata. Full text in
 LICENSE; third-party notices in THIRD-PARTY.md. It contains code ported from
 worldsmith by worldsmithh (GPL-3.0-or-later) and from Kerosene by ACDevkit and
 contributors (MIT), and vendors the ViceHook SDK (MIT; generated natives.h
-CC BY 4.0). Source code for this release: https://github.com/atatotata/kerosene-lootesp
+CC BY 4.0). Source code for this release: https://github.com/atatotata/kerosene-addons/tree/main/addons/lootesp
 - that satisfies the GPL source-offer requirement for this zip. Not affiliated
 with Rockstar Games or Take-Two. Story mode only.
 "@
@@ -168,7 +168,7 @@ LICENCES
   worldsmithh (GPL-3.0-or-later) and from Kerosene by ACDevkit and the
   Kerosene contributors (MIT), and vendors the ViceHook SDK (MIT; generated
   natives.h from the GTA VI NativeDB, CC BY 4.0).
-  Source code for this release: https://github.com/atatotata/kerosene-lootesp
+  Source code for this release: https://github.com/atatotata/kerosene-addons/tree/main/addons/lootesp
   - this satisfies the GPL source-offer requirement for the zip.
   Not affiliated with Rockstar Games or Take-Two. Story mode only.
 

@@ -1,7 +1,7 @@
 # Ped War — GTA VI NPC faction war addon for Kerosene (LarpCity / LCP)
 
-[![CI](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml/badge.svg)](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/atatotata/kerosene-pedwar)](https://github.com/atatotata/kerosene-pedwar/releases)
+[![CI](https://github.com/atatotata/kerosene-addons/actions/workflows/ci.yml/badge.svg)](https://github.com/atatotata/kerosene-addons/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/atatotata/kerosene-addons?filter=pedwar-v*)](https://github.com/atatotata/kerosene-addons/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Ped War** is a free, open-source **GTA VI** mod for the **Kerosene** trainer: an NPC faction war (gang war) addon
@@ -36,7 +36,7 @@ It is built against a custom Kerosene **World API** fork rebased on upstream Ker
 (fork addon ABI **1.22**, minor 22; all stock API 1.4 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
 Current version: **0.5.13-dev** (a development build; tagged releases are on the
-[Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
+[Releases](https://github.com/atatotata/kerosene-addons/releases) page; Ped War tags start with `pedwar-v`).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
 still loads — it declares addon ABI minor 1, never the header's 22 — but every World API field fails
@@ -188,12 +188,12 @@ World API fields are detected with `KEROSENE_API_HAS`.
 ## Install and quick start
 
 **Quick start:** download `PedWar-<version>-with-Kerosene-WorldAPI.zip` from
-[Releases](https://github.com/atatotata/kerosene-pedwar/releases), copy its contents into your emulator's `mods\`
+[Releases](https://github.com/atatotata/kerosene-addons/releases), copy its contents into your emulator's `mods\`
 folder (the one with `ViceHook.dll`), start the game and open **Addons > Ped War**, then press **Start War**.
 
 ### Download
 
-Grab a zip from [Releases](https://github.com/atatotata/kerosene-pedwar/releases):
+Grab a zip from [Releases](https://github.com/atatotata/kerosene-addons/releases) (Ped War tags start with `pedwar-v`):
 
 - **`PedWar-<version>.zip`** - just the addon. Use it when Kerosene with the
   World API is already installed and you only want Ped War or an update.
@@ -278,7 +278,7 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `integrate/kerosene-0.15.6` @ `cc42822`: our World API fork (addon ABI 1.22) on
+The current header comes from `atatotata/Kerosene` `main` @ `cc42822`: our World API fork (addon ABI 1.22) on
 official Kerosene 0.15.6-alpha (upstream 0.15.6 left the addon header unchanged). Every official API 1.4 field comes first and unchanged, and the World API fields follow.
 The World API moved in ABI 1.21 (0.15.0 fork); ABI 1.22 (0.15.6 fork) added the object scan/break calls, so this build does not load on fork builds with ABI 1.5 to 1.20. The pinned commit is in
 `include\VENDORED.md`, and the release workflow builds the bundled Kerosene from that exact commit.
@@ -2070,7 +2070,7 @@ model names and weapon hashes are embedded for that build; a different game buil
 
 ### How is Ped War different from Bodyguards+?
 
-[Bodyguards+](https://github.com/atatotata/kerosene-bodyguards-plus) is a separate Kerosene addon that hires a
+[Bodyguards+](../bodyguards-plus/README.md) is a separate Kerosene addon that hires a
 bodyguard squad which follows and fights for the player; it runs on stock Kerosene (addon ABI 1.2, no World API).
 Ped War goes the other way: it gives you no guards, it spawns NPC factions that fight each other around you. The two
 are separate `.asi` files and can be installed side by side; Ped War's ambient recruit and police-truce scans skip
@@ -2123,15 +2123,15 @@ every 5 s, spawn, car, air and transport events, and a war-end summary. See [Log
 ## Related projects
 
 - [Kerosene World API fork (atatotata/Kerosene)](https://github.com/atatotata/Kerosene) - the host build Ped War is
-  compiled against (`integrate/kerosene-0.15.6`).
+  compiled against (`main`).
 - [Kerosene upstream (ACDevkit/Kerosene)](https://github.com/ACDevkit/Kerosene) - the free, open-source GTA VI
   trainer this addon plugs into; official site [kerosene.gg](https://kerosene.gg).
-- [Bodyguards+](https://github.com/atatotata/kerosene-bodyguards-plus) - bodyguard squad addon for Kerosene.
-- [Map ESP](https://github.com/atatotata/kerosene-mapesp),
-  [Loot ESP](https://github.com/atatotata/kerosene-lootesp) and
-  [Map ESP Contributor](https://github.com/atatotata/kerosene-mapcontrib) - other Kerosene addons by the same author.
+- [Bodyguards+](../bodyguards-plus/README.md) - bodyguard squad addon for Kerosene.
+- [Map ESP](../mapesp/README.md),
+  [Loot ESP](../lootesp/README.md) and
+  [Map ESP Contributor](../mapcontrib/README.md) - other Kerosene addons by the same author.
 - [ViceHook](https://github.com/0x000NULL/vicehook) - the script hook Kerosene and Ped War run on.
-- [Ped War releases](https://github.com/atatotata/kerosene-pedwar/releases) and [CHANGELOG.md](CHANGELOG.md).
+- [Ped War releases](https://github.com/atatotata/kerosene-addons/releases) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits and legal
 
@@ -2147,4 +2147,4 @@ every 5 s, spawn, car, air and transport events, and a war-end summary. See [Log
 
 Ped War is MIT-licensed; see [LICENSE](LICENSE). Author: otattemita <otakun@outlook.com>.
 
-The optional with-Kerosene release zip bundles Kerosene (MIT, [LICENSE-Kerosene](https://github.com/ACDevkit/Kerosene/blob/master/LICENSE)) built from the custom World API fork (ABI 1.9) rebased on upstream 0.14.2-alpha. It is not an official Kerosene build.
+The optional with-Kerosene release zip bundles Kerosene (MIT, [LICENSE-Kerosene](https://github.com/ACDevkit/Kerosene/blob/master/LICENSE)) built from the custom World API fork (ABI 1.22, pinned commit in `include/VENDORED.md`) rebased on upstream 0.15.6-alpha. It is not an official Kerosene build.

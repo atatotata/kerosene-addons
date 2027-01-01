@@ -237,7 +237,7 @@ toolchain; the GitHub-hosted `windows-latest` runner has one, but no CI workflow
 - **Bodyguards+** - MIT, Copyright (c) 2026 atatotata. See `LICENSE`.
 - **Kerosene** - the addon is ported from Kerosene, MIT, Copyright (c) 2026 ACDevkit and the Kerosene contributors
   (https://github.com/ACDevkit/Kerosene, https://kerosene.gg). The addon header `include\kerosene_addon.h` is
-  vendored from the World-API fork (upstream 0.14.5-alpha plus the fork's World API).
+  vendored from the World-API fork (upstream 0.15.6-alpha plus the fork's World API, ABI 1.22).
 - **ViceHook** - MIT (own code), Copyright (c) 2026 Ethan Aldrich
   (https://github.com/0x000NULL/vicehook); the generated `natives.h` and native database are under CC BY 4.0.
 - **GTA VI NativeDB** - from ScriptHook VI (https://github.com/modpapi/scripthook-vi), CC BY 4.0.

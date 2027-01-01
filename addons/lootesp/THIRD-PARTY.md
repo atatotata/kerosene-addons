@@ -7,7 +7,7 @@
   (**GPL-3.0-or-later**). The full licence text is in `LICENSE` (verbatim copy of
   <https://www.gnu.org/licenses/gpl-3.0.txt>).
 - Source code for every release is published at
-  <https://github.com/atatotata/kerosene-lootesp>. Shipping this file and `LICENSE` next to the
+  <https://github.com/atatotata/kerosene-addons/tree/main/addons/lootesp>. Shipping this file and `LICENSE` next to the
   binary, with the source available there, satisfies the GPL's source-offer requirement for the
   release zip.
 

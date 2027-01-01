@@ -108,7 +108,7 @@ The page title and every row label are unchanged from 0.2.x.
   (header ABI 1.3) and against the vendored World-API fork header (ABI 1.22).
   Stat Editor is stats-only: it makes no World API calls, and no longer needs
   the fork.
-- Rebuilt for Kerosene 0.14.5-alpha: the vendored `include/kerosene_addon.h`
+- Rebuilt for Kerosene 0.15.6-alpha: the vendored `include/kerosene_addon.h`
   (fork header, ABI 1.22) and the ViceHook SDK (0.38.1, from 0.15.6)
   were re-vendored; no behaviour change, version stays 0.3.0.
 - Log prefix: `statedit:`.

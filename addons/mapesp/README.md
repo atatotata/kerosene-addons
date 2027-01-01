@@ -295,7 +295,7 @@ This finds `cl.exe` through `vswhere`, builds with `/W4`, and writes
 variables:
 
 ```
-set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; stock 0.14.5-alpha is ABI 1.3, the fork header is minor 21 - the addon still reports 1.1)
+set KEROSENE_INCLUDE=C:\path\to\kerosene\include      (contains kerosene_addon.h; stock 0.14.5-alpha is ABI 1.3, the fork header is minor 22 - the addon still reports 1.1)
 set VICEHOOK_SDK=C:\path\to\vicehook                  (contains inc\natives.h and lib\ViceHook.lib or ViceHook.def)
 build.bat
 ```
@@ -327,9 +327,9 @@ field (source id) is read and ignored. X/Y are already game-world coordinates.
   copyright (c) 2026 ACDevkit and the Kerosene contributors); see `LICENSE` and
   `THIRD-PARTY.md`.
 - Addon API header: the Kerosene fork header (stock 0.14.5-alpha 1.3 table, by
-  NaVAWU; 1.2 spawning by Kyuhl; World API tail appended, fork ABI minor 21).
+  NaVAWU; 1.2 spawning by Kyuhl; World API tail appended, fork ABI minor 22).
   This addon still reports ABI 1.1 - see the Requirements note above.
-- ViceHook SDK: 0.33.0 as shipped with Kerosene 0.15.0-alpha (MIT, copyright
+- ViceHook SDK: 0.38.1 as shipped with Kerosene 0.15.6-alpha (MIT, copyright
   (c) 2026 Ethan Aldrich); `natives.h` data from the ScriptHook VI GTA VI
   NativeDB, CC BY 4.0. See `third_party/vicehook/`.
 - Item hashes for auto-collect: Kerosene's item catalog (`data/items.txt`,

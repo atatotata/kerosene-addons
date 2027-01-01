@@ -11,7 +11,7 @@ whole repository.
 - Licence: MIT. The full notice is also appended to `LICENSE`.
 - Used material:
   - `include/kerosene_addon.h` is the Kerosene 0.15.6 fork addon API header
-    (`integrate/kerosene-0.15.6`, commit `cc42822`): the stock ABI 1.4 table,
+    (`main`, commit `cc42822`): the stock ABI 1.4 table,
     its 1.3 part by NaVAWU (https://github.com/NaVAWU, pull request #30) with
     ABI 1.2 spawn calls by Kyuhl (https://github.com/Kyuhl, pull request #102),
     plus the fork's World API tail (fork ABI 1.22, minor 22, which appends

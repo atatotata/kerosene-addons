@@ -41,8 +41,9 @@ have wanted_state_get); all under
 Addons > Ped War in the Kerosene menu. Manhunt toggle (off by default; build-validated only, not verified in game): during a police truce partner gangs actively hunt hostile law and holdouts, truce police and law factions hunt back, and with Ally assist on allies hunt hostile law out to 150 m. ABI 1.16 adds freecam_pos: in Fixed at start mode the zone centre can be the active creator/free camera X/Y with the player Z kept (expected, unverified in game), else the player position. Ally assist (off by default, 0.5.13-dev, build-validated only): a menu action or rebindable hotkey (default F9) calls up to 3/5/7 local allies from the gang model pools to fight ambient law enforcement surrounding the player; optional auto-offer note only; standalone or during a war; allies have their own companion blip and no When Empty/resupply; no interior/aiming signal, Keep allies in the search circle (off by default, needs Kerosene ABI 1.18 heat_area_get, unverified in game): when you are inside the police search circle the addon tries to keep allies inside it (spawning only; the host does not strictly enforce max_radius, inside/outside counts are logged). law AI reaction unverified in game. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
-Ped War is MIT-licensed. Source and releases:
-https://github.com/atatotata/kerosene-pedwar
+Ped War is MIT-licensed. Source:
+https://github.com/atatotata/kerosene-addons/tree/main/addons/pedwar
+Releases: https://github.com/atatotata/kerosene-addons/releases
 
 
 REQUIREMENTS
@@ -50,8 +51,8 @@ REQUIREMENTS
 
 - The LarpCity GTA VI emulator (or a compatible build) with ViceHook installed.
   Kerosene runs on ViceHook.
-- Kerosene with the World API: the custom World API fork (fork addon ABI 1.9),
-  rebased on upstream Kerosene 0.14.2-alpha. Stock Kerosene 0.14.2-alpha has no
+- Kerosene with the World API: the custom World API fork (fork addon ABI 1.22,
+  commit `cc42822`, branch `main`), rebased on upstream Kerosene 0.15.6-alpha. Stock Kerosene 0.14.2-alpha has no
   World API fields. On older World API builds (API 1.2/1.3 without the World
   API calls) the Finite Ammo / Ammo per Fighter / When Empty rows show as
   unavailable ("Needs Kerosene with ped_ammo_set (ABI 1.3)") and ammo stays
@@ -194,5 +195,5 @@ LICENCES
 Ped War: MIT (see LICENSE).
 Bundled Kerosene: MIT (see LICENSE-Kerosene). Kerosene is
 Copyright (c) the Kerosene contributors, upstream https://github.com/ACDevkit/Kerosene.
-Ped War's bundled Kerosene is built from the custom World API fork (fork ABI 1.9,
-rebased on upstream 0.14.2-alpha); it is not an official Kerosene build.
+Ped War's bundled Kerosene is built from the custom World API fork (fork ABI 1.22,
+pinned commit in include\VENDORED.md, rebased on upstream 0.15.6-alpha); it is not an official Kerosene build.

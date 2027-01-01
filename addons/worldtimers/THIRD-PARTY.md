@@ -11,7 +11,7 @@ repository.
 - Licence: MIT. The full notice is also appended to `LICENSE`.
 - Vendored material:
   - `include/kerosene_addon.h` is the addon API header of the Kerosene fork
-    with the World API (`kerosene-worldapi` branch `integrate/kerosene-0.15.6`, rebased on
+    with the World API (`kerosene-worldapi` branch `main`, rebased on
     upstream 0.15.6; ABI 1.22 overall in that fork), byte-copied from
     that fork. Its stock part is the
     Kerosene addon API header (ABI 1.4 table; 1.0 to 1.2 kept
